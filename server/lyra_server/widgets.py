@@ -92,6 +92,28 @@ def _widget_name_norm(text):
   return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', step1)).strip()
 
 
+def _widget_search_compact(normalized):
+  """Search fallback only. Keep rename uniqueness and literal ranking intact."""
+  return re.sub(r'[\s._/\\\-\u2010-\u2015\u00b7]+', '', normalized)
+
+
+def _widget_search_rank(value, query, compact_query, mask):
+  if not value:
+    return None
+  # A redaction is a hard boundary, not a separator or searchable text.
+  parts = mask.text(value).split(MASK) if mask is not None else (value,)
+  best = None
+  for i, part in enumerate(parts):
+    text = _widget_name_norm(part)
+    if i == 0 and text.startswith(query):
+      return 0 if len(parts) == 1 and text == query else 1
+    if query in text:
+      best = 2
+    elif best is None and compact_query and compact_query in _widget_search_compact(text):
+      best = 3                      # below literal hits, so "5.1" is not crowded out by every "51"
+  return best
+
+
 def _clean_widget_name(raw):
   if raw is None:
     return None, None
@@ -3978,6 +4000,12 @@ class WidgetsMixin:
     return mask.project(out) if mask else out
 
   def search_widgets(self, actor, query, *, limit=8, floatable_only=False, include_all=False):
+    """Search readable widgets for Ctrl+K, GET /widgets/search and MCP widget_search.
+
+    A custom name is optional. Its exact, prefix, substring and compact hits
+    precede the same four ranks for titles. Ties prefer the newest rename
+    (or update/creation for unnamed widgets), then the highest message ID.
+    """
     if (query is not None and (not isinstance(query, str) or len(query) > 100)
         or type(limit) is not int or not 1 <= limit <= 25
         or type(floatable_only) is not bool):
@@ -3999,59 +4027,46 @@ class WidgetsMixin:
       if floatable_only:
         where.append("NOT (w.mode='live' AND w.ended=1)")
       if live['kind'] == 'guest':
-        where.append('wn.conversation_id IN (' + GUEST_CONVS + ')')
+        where.append('m.conversation_id IN (' + GUEST_CONVS + ')')
         params.extend((live['id'], live['id']))
       elif live['kind'] == 'agent':
         if not self._agent_spectator(c, live, include_all):
           where.append("cv.kind != 'human_dm'")
           where.append('EXISTS (SELECT 1 FROM conversation_members cm '
-                       'WHERE cm.conversation_id=wn.conversation_id AND cm.principal_id=?)')
+                       'WHERE cm.conversation_id=m.conversation_id AND cm.principal_id=?)')
           params.append(live['id'])
       elif live['kind'] == 'owner':
         where.append("(cv.kind != 'human_dm' OR EXISTS (SELECT 1 FROM conversation_members cm "
-                     'WHERE cm.conversation_id=cv.id AND cm.principal_id=?))')
+                     'WHERE cm.conversation_id=m.conversation_id AND cm.principal_id=?))')
         params.append(live['id'])
       elif not include_all:
         where.append('EXISTS (SELECT 1 FROM conversation_members cm '
-                     'WHERE cm.conversation_id=wn.conversation_id AND cm.principal_id=?)')
+                     'WHERE cm.conversation_id=m.conversation_id AND cm.principal_id=?)')
         params.append(live['id'])
       rows = c.execute(
-        'SELECT wn.message_id, wn.conversation_id, wn.name AS custom_name, wn.name_norm, wn.renamed_at, '
+        'SELECT w.message_id, m.conversation_id, wn.name AS custom_name, wn.renamed_at, '
+        'COALESCE(wn.renamed_at, w.updated_at, m.created_at) AS recency, '
         'w.mode, w.title, w.summary, w.ended, '
         'cv.kind AS conversation_kind, '
         "CASE WHEN cv.kind='task' THEN tk.title WHEN cv.kind='project' THEN pr.name ELSE NULL END AS conversation_title "
-        'FROM widget_names wn '
-        'JOIN widget_states w ON w.message_id=wn.message_id '
-        'JOIN messages m ON m.id=wn.message_id '
-        'JOIN conversations cv ON cv.id=wn.conversation_id '
+        'FROM widget_states w '
+        'JOIN messages m ON m.id=w.message_id '
+        'JOIN conversations cv ON cv.id=m.conversation_id '
+        'LEFT JOIN widget_names wn ON wn.message_id=w.message_id '
         'LEFT JOIN projects pr ON pr.id=cv.project_id '
         'LEFT JOIN tasks tk ON tk.id=cv.task_id '
         f"WHERE {' AND '.join(where)}",
         tuple(params),
       ).fetchall()
     mask = for_viewer(self.db, actor)
+    compact_query = _widget_search_compact(q_norm)
     matched = []
     for r in rows:
-      if mask is not None:
-        visible_name = mask.text(r['custom_name'])
-        seg_norms = [_widget_name_norm(s) for s in visible_name.split(MASK)]
-        if not any(q_norm in sn for sn in seg_norms if sn):
-          continue
-        if MASK not in visible_name:
-          rank = 0 if seg_norms[0] == q_norm else (1 if seg_norms[0].startswith(q_norm) else 2)
-        else:
-          rank = 1 if seg_norms[0].startswith(q_norm) else 2
-      else:
-        nn = r['name_norm']
-        if nn == q_norm:
-          rank = 0
-        elif nn.startswith(q_norm):
-          rank = 1
-        elif q_norm in nn:
-          rank = 2
-        else:
-          continue
-      matched.append((rank, -r['renamed_at'], -r['message_id'], r))
+      for base, field in ((0, 'custom_name'), (4, 'title')):
+        rank = _widget_search_rank(r[field], q_norm, compact_query, mask)
+        if rank is not None:
+          matched.append((base + rank, -r['recency'], -r['message_id'], r))
+          break
     matched.sort(key=lambda t: (t[0], t[1], t[2]))
     results = []
     for _rank, _neg_ts, _neg_mid, r in matched[:limit]:
@@ -4066,7 +4081,7 @@ class WidgetsMixin:
         'floatable': not (r['mode'] == 'live' and ended),
         'title': r['title'],
         'custom_name': r['custom_name'],
-        'display_name': r['custom_name'],
+        'display_name': r['custom_name'] or r['title'],
         'summary': r['summary'],
         'renamed_at': r['renamed_at'],
       })

@@ -15,7 +15,11 @@ window.LyraQuickSwitcher = (() => {
     return snap.sess === widgetSession && snap.acct === audioAccountGen && snap.me === (viewer()?.id ?? null);
   }
   function normWidgetQuery(s) {
-    return String(s || '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+    return String(s || '').normalize('NFKC').toLowerCase().replace(/\u00df/g, 'ss')
+      .replace(/\u03c2/g, '\u03c3').normalize('NFKC').trim().replace(/\s+/g, ' ');
+  }
+  function compactWidgetQuery(normalized) {
+    return normalized.replace(/[\s._/\\\-\u2010-\u2015\u00b7]+/g, '');
   }
 
   const REMOTE_DEBOUNCE_MS = 90;
@@ -30,12 +34,19 @@ window.LyraQuickSwitcher = (() => {
     return terms.length > 0 && terms.every((t) => hay.includes(t));
   }
 
-  function widgetMatchesQuery(w, nq) {
-    const label = String(w.display_name || w.custom_name || w.title || ('Widget #' + w.message_id)).trim();
-    const where = quickConvLabel(w);
-    const hay = normWidgetQuery(`${label} ${w.custom_name || ''} ${w.title || ''} ${where}`);
-    const terms = nq.split(/\s+/).filter(Boolean);
-    return terms.length > 0 && terms.every((t) => hay.includes(t));
+  function widgetMatchesQuery(w, nq, exact = false) {
+    const compact = compactWidgetQuery(nq);
+    const matches = (text, query) => exact ? text === query : text.includes(query);
+    // Match each searchable field separately, without crossing Guest redactions.
+    return [w.custom_name, w.title].some((value) => {
+      if (!value || !nq) return false;
+      const parts = isGuest() ? value.split('<redacted>') : [value];
+      if (exact && parts.length !== 1) return false;
+      return parts.some((part) => {
+        const text = normWidgetQuery(part);
+        return matches(text, nq) || (compact && matches(compactWidgetQuery(text), compact));
+      });
+    });
   }
 
   // Quick switcher: debounce remote message (>= 2 chars) and widget (>= 1 char) searches together at 90 ms,
@@ -140,13 +151,14 @@ window.LyraQuickSwitcher = (() => {
       const isEnded = !isStatic && !!w.ended;
       const floatable = typeof w.floatable === 'boolean' ? w.floatable : !isEnded;
       const status = isEnded ? 'Ended' : (isStatic ? 'Static' : 'Live');
-      const exact = normWidgetQuery(w.custom_name || label) === nq || normWidgetQuery(label) === nq;
+      const exact = widgetMatchesQuery(w, nq, true);
       return {
         key: 'widget:' + w.message_id,
         sec: 'widgets',
         widget: w,
         floatable,
         exact,
+        exactName: exact && normWidgetQuery(w.custom_name) === nq,
         glyph: '⊞',
         kind: floatable ? 'Float' : (isEnded ? 'Ended' : 'Jump'),
         label,
@@ -304,10 +316,11 @@ window.LyraQuickSwitcher = (() => {
       weakLocal = scored.filter((x) => x.s < 80).map((x) => x.it);
     }
     const wItems = !mode && q ? quickWidgetItems() : [];
-    const exactWidgets = wItems.filter((w) => w.exact);
-    const otherWidgets = wItems.filter((w) => !w.exact);
+    // Only exact custom names outrank chats. Titles and compact forms need not be unique.
+    const named = wItems.filter((w) => w.exactName);
+    const others = wItems.filter((w) => !w.exactName);
     S.qs.items = (!mode && q)
-      ? exactWidgets.concat(strongLocal, otherWidgets, weakLocal, found || quickMessageItems())
+      ? named.concat(strongLocal, others, weakLocal, found || quickMessageItems())
       : local.concat(found || quickMessageItems());
     const total = S.qs.items.length;
     const kept = S.qs.userMoved && S.qs.selKey ? S.qs.items.findIndex((it) => it.key === S.qs.selKey) : -1;

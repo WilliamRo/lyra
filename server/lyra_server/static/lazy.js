@@ -82,7 +82,7 @@
     "quick-choices.js": "c9907fe9",
     "quick-refs.js": "af556bc4",
     "quick-switcher.css": "573b16fe",
-    "quick-switcher.js": "d44abcb0",
+    "quick-switcher.js": "d4c75624",
     "reaction-picker.css": "e7874ccd",
     "reaction-picker.js": "2a233820",
     "reactions.css": "45e891cc",

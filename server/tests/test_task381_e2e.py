@@ -1235,6 +1235,69 @@ class Task381WidgetUXE2E(unittest.TestCase):
     self.clean(m)
     m.close()
 
+  def test_ctrl_k_compact_title_and_guest_filter_during_debounce(self):
+    alice = self.home.seed_guests()['people']['alice'][0]
+    named = self.live('North Star')['id']
+    title = self.live('Orbital Desk')['id']
+    masked = self.live('Orbital privatecode Desk')['id']
+    self.home.owner.call('PUT', '/api/v1/guest-redaction', {'terms': ['privatecode']})
+    self.home.owner.call('PUT', f'/api/v1/messages/{named}/widget/name', {'name': 'My Orbital-Desk'})
+    c = self.page(base=self.home.base, cookie=alice.cookie)
+    self.open_conv(c)
+    self.key(c, 'k', 75, modifiers=2)
+    c.wait_for("$('qs-dialog').open && !$('qs-dialog').dataset.qsLoading", timeout=5)
+    c.send('Input.insertText', {'text': 'orbital'})
+    c.wait_for("S.qs.widgetQ === 'orbital' && S.qs.widgets.length === 3", timeout=5)
+    # Each snapshot runs in the input event's turn, before any remote response.
+    rows = c.eval("""(() => {
+      const input = $('qs-input');
+      return ['myorbitaldesk', 'north_star', 'desk north', 'redacted', '___',
+              'orbi.tal/de_sk', 'Orbital Desk'].map(query => {
+        input.value = query;
+        input.dispatchEvent(new Event('input', {bubbles: true}));
+        return S.qs.items.filter(i => i.widget).map(i => [i.widget.message_id, i.exact]);
+      });
+    })()""")
+    both = [[named, False], [title, True]]
+    self.assertEqual(rows, [[[named, True]], [[named, True]], [], [], [], both, both])
+    c.wait_for("S.qs.widgetQ === 'Orbital Desk'", timeout=5)
+    self.assertEqual(c.eval("S.qs.items.filter(i => i.widget).map(i => i.widget.message_id)"),
+                     [named, title])
+    self.assertNotIn(masked, c.eval("S.qs.widgets.map(w => w.message_id)"))
+    self.clean(c, allow=('/static/avatars/qa-gem.png',))  # Guest uses the server without the QA avatar proxy.
+
+  def test_ctrl_k_exact_title_does_not_lift_partial_names_above_the_chat(self):
+    self.home.owner.call('POST', '/api/v1/projects', {'name': 'Harbor'})
+    part = self.static_widget('Tide tables')['id']
+    title = self.static_widget('Harbor')['id']
+    self.home.owner.call('PUT', f'/api/v1/messages/{part}/widget/name', {'name': 'Harbor tides'})
+    c = self.page()
+    self.open_conv(c)
+    self.key(c, 'k', 75, modifiers=2)
+    c.wait_for("$('qs-dialog').open && !$('qs-dialog').dataset.qsLoading", timeout=5)
+    c.send('Input.insertText', {'text': 'harbor'})
+    c.wait_for("S.qs.widgetQ === 'harbor'", timeout=5)
+    keys = c.eval("S.qs.items.map(i => i.widget ? i.widget.message_id : i.kind)")
+    self.assertEqual(keys[:4], ['Project chat', 'Project', part, title])
+    # The title alone, even on a renamed widget, must not displace the chat.
+    self.home.owner.call('PUT', f'/api/v1/messages/{part}/widget/name', {'name': None})
+    for name in (None, 'Tide chart', 'Har-bor', 'Harbor'):
+      if name:
+        self.home.owner.call('PUT', f'/api/v1/messages/{title}/widget/name', {'name': name})
+      for q in ('harbo', 'harbor'):
+        c.eval(f"$('qs-input').value = '{q}'; $('qs-input').dispatchEvent(new Event('input', {{bubbles: true}})); true")
+        c.wait_for(f"S.qs.widgetQ === '{q}'", timeout=5)
+      keys = c.eval("S.qs.items.map(i => i.widget ? i.widget.message_id : i.kind)")
+      expected = [title, 'Project chat', 'Project'] if name == 'Harbor' else ['Project chat', 'Project', title]
+      self.assertEqual(keys[:3], expected, name)
+    # While typing goes on, the answer to 'harbo' is still there, with a newer partial name in front. The exact one leads at once.
+    self.home.owner.call('PUT', f'/api/v1/messages/{part}/widget/name', {'name': 'Harbor tides'})
+    first = c.eval("""(async () => { const set = (q) => { $('qs-input').value = q; $('qs-input').dispatchEvent(new Event('input', {bubbles: true})); };
+      set('harbo'); while (S.qs.widgetQ !== 'harbo') await new Promise((go) => setTimeout(go, 20)); set('harbor');
+      return [S.qs.widgetQ, S.qs.widgets[0].message_id, ...S.qs.items.slice(0, 4).map((i) => i.widget ? i.widget.message_id : i.kind)]; })()""")
+    self.assertEqual(first, ['harbo', part, title, 'Project chat', 'Project', part])
+    self.clean(c)
+
 
 if __name__ == '__main__':
   unittest.main()
