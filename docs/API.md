@@ -736,13 +736,17 @@ The Widgets menu of a chat shows its active live widgets, always, and the static
 
 `scripts/downgrade_v65.py` returns to schema 65. Widgets stay as they are; a list that is in use needs `--force --export <path>`.
 
-## Widget lines in the desktop header (schema v68, Task #461)
+## Widget lines in the header (schema v68, Tasks #461 and #526)
 
-A Home widget can describe a short line that the board draws in the free part of the Owner's desktop header, to the left of the Atrium apps. The latest line is saved, so it shows with the widget closed and after a reload. The Owner turns each widget on in the widget's menu ("Show in header bar"), up to four at a time. The line only uses space that is empty anyway. When fewer than 170 px are free, the search box shrinks to an icon; the apps keep their places.
+A Home widget can describe a short line that the board draws in the free part of the Owner's header, to the left of the Atrium apps. The latest line is saved, so it shows with the widget closed and after a reload. The Owner turns each widget on in the widget's menu ("Show in header bar"), up to four at a time. The line only uses space that is empty anyway. When fewer than 170 px are free, the search box shrinks to an icon; the apps keep their places.
+
+A window at least 1024 px wide shows every widget that is on, on a touch screen too. A narrower one, such as a phone, shows those the Owner has turned on for it with "Show on mobile", in the widget's menu or in the card of its line. For the others it fetches, times and draws nothing. Every widget has a switch of its own, which holds on all devices. It starts off, or on if the widget was turned on in such a narrow window. Only the Owner can turn it: a line has no field for it, and saving one leaves it alone.
+
+Under 960 px the tabs have a row of their own, and the free part lies between the name and the apps. A line gets shorter and then disappears there before anything wraps or moves. From 640 to 959 px the search box would fill that part, so it keeps its desktop width while a widget is on for this window. On a phone the card of a line opens as a sheet from below, and while a chat covers the header all of this rests.
 
 ### In the widget
 
-`LyraWidget.features.island` is true for the Owner's Home widgets, on phones too: what a phone sends shows at the desk. `LyraWidget.features.islandMeter` is true where a line may also hold [meters](#meters-in-a-line-task-511), and `LyraWidget.features.stackedHeaderLine` is true where frames and `short` forms may carry a compact second row (`sub`) and inline `{icon}` glyph pieces ([stacked frames & inline icons](#stacked-header-lines--inline-glyphs-task-515)); an older board has no such flags and refuses the whole line. The same goes for `LyraWidget.features.headerRunway` and [a figure that moves](#a-figure-that-moves-tasks-514-and-517): 2 where it may also hold props, scenes, open lines, a label and the larger numbers below, `true` on an older board, which refuses those.
+`LyraWidget.features.island` is true for the Owner's Home widgets, on phones too: what a phone sends shows at the desk, and with "Show on mobile" also on the phone. `LyraWidget.features.islandMeter` is true where a line may also hold [meters](#meters-in-a-line-task-511), and `LyraWidget.features.stackedHeaderLine` is true where frames and `short` forms may carry a compact second row (`sub`) and inline `{icon}` glyph pieces ([stacked frames & inline icons](#stacked-header-lines--inline-glyphs-task-515)); an older board has no such flags and refuses the whole line. The same goes for `LyraWidget.features.headerRunway` and [a figure that moves](#a-figure-that-moves-tasks-514-and-517): 2 where it may also hold props, scenes, open lines, a label and the larger numbers below, `true` on an older board, which refuses those.
 
 - **`await LyraWidget.island.set(line)`** replaces the line and returns `{on}`. With `on: false` nothing is saved; the menu entry appears, and the line is used if the Owner turns the widget on while it is open.
 - **`await LyraWidget.island.clear()`** empties the line and leaves the widget on. Only the Owner turns it off.
@@ -770,7 +774,7 @@ await LyraWidget.island.set({
 
 Time words are filled in by the board: `{clock: 'hm' | 'hms', zone?}`, `{day: 'short' | 'long', zone?}`, `{at: ms}` (the time, with the day or date when it is not today), `{in: ms}` ("in 5 min") and `{count: ms}` (a countdown). Times are whole milliseconds from the year 2000 to 2099, and `zone` is an IANA name. Markup is shown as text, control and direction characters are removed, and an unknown field is refused. A line holds up to 4 KB, not counting its `runway`.
 
-Live widget fields pull a scalar directly from another widget's public state: `{widget: <message_id>, field: "<dotted.key>", max?: 1..80, fallback?: "<str>"}`. `field` matches `[A-Za-z0-9_.-]{1,80}` with up to 4 dotted segments and rejects `__proto__`, `constructor` and `prototype`; a line may reference at most 8 distinct widget message IDs across frames, `short`, `min` and `rows`. On desktop viewports the board fetches `GET /api/v1/messages/{mid}/widget/public?by={bar_mid}` (enforcing dual-principal ACL on the bar widget's author/editor/controller as well as the viewer) and re-fetches on `widget` events, reconnects and tab visibility restore, so header pills and popover rows stay live even when the publishing widget is closed. Strings, finite numbers and booleans are cleaned and truncated to `max` (default 80); missing, non-scalar or unavailable targets render `fallback` (or empty text).
+Live widget fields pull a scalar directly from another widget's public state: `{widget: <message_id>, field: "<dotted.key>", max?: 1..80, fallback?: "<str>"}`. `field` matches `[A-Za-z0-9_.-]{1,80}` with up to 4 dotted segments and rejects `__proto__`, `constructor` and `prototype`; a line may reference at most 8 distinct widget message IDs across frames, `short`, `min` and `rows`. For the lines a window shows, the board fetches `GET /api/v1/messages/{mid}/widget/public?by={bar_mid}` (enforcing dual-principal ACL on the bar widget's author/editor/controller as well as the viewer) and re-fetches on `widget` events, reconnects and tab visibility restore, so header pills and popover rows stay live even when the publishing widget is closed. Strings, finite numbers and booleans are cleaned and truncated to `max` (default 80); missing, non-scalar or unavailable targets render `fallback` (or empty text).
 
 #### Meters in a line (Task #511)
 
@@ -800,7 +804,7 @@ await LyraWidget.island.set({
 
 #### Stacked header lines & inline glyphs (Task #515)
 
-When `LyraWidget.features.stackedHeaderLine` is true, a frame (and optionally its `short` form, never `min`) can include `sub: {lead?, text?, end?}` to render a compact 2-line stacked item (`40 px` tall, centered inside the `56 px` desktop header), and any `lead`, `text`, `end`, `sub` or `rows` field can include inline `{icon: "<glyph>"}` pieces drawn from the 26-glyph Atrium monochrome catalog (including `traffic` and `server`).
+When `LyraWidget.features.stackedHeaderLine` is true, a frame (and optionally its `short` form, never `min`) can include `sub: {lead?, text?, end?}` to render a compact 2-line stacked item (`40 px` tall, centered in the first row of the header), and any `lead`, `text`, `end`, `sub` or `rows` field can include inline `{icon: "<glyph>"}` pieces drawn from the 26-glyph Atrium monochrome catalog (including `traffic` and `server`).
 
 ```js
 const space = { meter: { widget: 1234, field: 'left' }, of: { widget: 1234, field: 'total' }, kind: 'left', mark: { widget: 1234, field: 'mark' } };
@@ -821,7 +825,7 @@ await LyraWidget.island.set({
 
 #### A figure that moves (Tasks #514 and #517)
 
-With `runway` a widget puts a small figure on the lower edge of the header, in the space between the tabs and the first line or app. It describes the figure as points and the board moves it, also with the widget closed. No paths, markup or addresses go in. A line may have words, a figure or both.
+With `runway` a widget puts a small figure on the lower edge of the header, in the space between the tabs and the first line or app. Where the tabs have a row of their own, it stands in the row above them, level with the icons. It describes the figure as points and the board moves it, also with the widget closed. No paths, markup or addresses go in. A line may have words, a figure or both.
 
 ```js
 const box = (x, y, w, h) => [x, y, x + w, y, x + w, y + h, x, y + h];
@@ -858,15 +862,15 @@ await LyraWidget.island.set({
 | `mode` | `auto` (if left out), `rest` (it walks no more and plays no scenes by itself) or `sleep`. |
 | `label` | What it is called, up to 40 characters: in the tooltip, for screen readers and in the card. Without it, or with `''`, it has the widget's title. |
 
-A name is a small letter and up to 23 more letters, digits, `_` or `-`. The board uses these if they are there: the poses `stand` (before and after a walk, close to the first pose of `walk`) and `turn` (the same from both sides; it changes direction in it), and the clips `start` and `stop` (to get up and to sit down again), `doze` and `wake`, `look` (the pointer is near; the last pose stays), `notice` (the reader was mentioned or asked something) and `stir` (the same while it sleeps).
+A name is a small letter and up to 23 more letters, digits, `_` or `-`. The board uses these if they are there: the poses `stand` (before and after a walk, close to the first pose of `walk`) and `turn` (the same from both sides; it changes direction in it), and the clips `start` and `stop` (to get up and to sit down again), `doze` and `wake`, `look` (the pointer is near, and the last pose stays; or a finger has touched it, and it looks round once), `notice` (the reader was mentioned or asked something) and `stir` (the same while it sleeps).
 
-- **When it moves is up to the board.** Every two to five minutes it plays a scene or takes a walk of 40 seconds at most, and it rests in between without costing a frame. It does not set off while someone types, stops before the pointer reaches it, and turns to a pointer behind it. With reduced motion it shows `rest`, or the first pose of `sleep`, and stands still.
+- **When it moves is up to the board.** Every two to five minutes it plays a scene or takes a walk of 40 seconds at most, and it rests in between without costing a frame. It does not set off while someone types, stops before the pointer reaches it, and turns to a pointer behind it. Only a mouse can be near: a finger is on it or gone. With reduced motion it shows `rest`, or the first pose of `sleep`, and stands still.
 - **Feet that do not slide.** A point on the ground has to go back by `step` divided by the number of poses from each pose of `walk` to the next. Then it stays where it is on the screen.
 - **Room.** Words come first, and nothing in the header moves for a figure. It walks with 120 px of free space, stays in place with 60, and is hidden with less. Only the first widget with a `runway` shows it.
 - **The Owner's choice.** A `mode` chosen in the card is saved with the line. A new line without `mode` keeps it, and one with `mode` replaces it (`auto` ends it). The same goes for `label`.
 - **Size.** A `runway` holds up to 128 KB, next to the 4 KB of the line. Sending the same one again costs nothing: the board knows it by its SHA-256 and saves only what is new.
 
-With a `runway`, `set()` also returns how it stands in this window: `{on, runway: {on, state, width, taken, mode, label}}`. `state` is `roam`, `still` or `hidden`, `width` the free space in px, and `taken` is true while another widget's figure has the place. `LyraWidget.island.onRunway(callback)` reports the same at once and whenever it changes, and returns a function that ends it. A widget can use it to say why there is nothing to see.
+With a `runway`, `set()` also returns how it stands in this window: `{on, runway: {on, mobile, state, width, taken, mode, label}}`. `mobile` is the Owner's "Show on mobile", without which a window under 1024 px does not show it. `state` is `roam`, `still` or `hidden`, `width` the free space in px, and `taken` is true while another widget's figure has the place. `LyraWidget.island.onRunway(callback)` reports the same at once and whenever it changes, and returns a function that ends it. A widget can use it to say why there is nothing to see.
 
 ##### Props and scenes
 
@@ -913,17 +917,18 @@ A call can fail with `bad_line`, `too_large`, `rate_limited` (20 calls in 10 s),
 
 ### HTTP
 
-All of it is Owner-only, with the board's cookie. Every change returns `{bar: {rev, items}}`; an item is `{message_id, conversation_id, title, doc, updated_at}`, and `doc` is `null` for an empty line. A figure is not in `doc`. Next to it the item has `runway: {sha, mode?, label?}`, where `sha` is the SHA-256 of the figure without its `mode` and `label`, as the next call returns it.
+All of it is Owner-only, with the board's cookie. Every change returns `{bar: {rev, items}}`; an item is `{message_id, conversation_id, title, doc, mobile, updated_at}`. `doc` is `null` for an empty line, and `mobile` is true if it shows in windows under 1024 px as well. A figure is not in `doc`. Next to it the item has `runway: {sha, mode?, label?}`, where `sha` is the SHA-256 of the figure without its `mode` and `label`, as the next call returns it.
 
 | Method | Path | Result |
 | --- | --- | --- |
-| POST | `/api/v1/atrium/bar/{mid}` | Turns the widget on. An optional `doc` is saved with it. |
-| PUT | `/api/v1/atrium/bar/{mid}` | `{doc}` replaces the line, and `{doc: null}` empties it. It never turns a widget on. For the figure that is there already, `doc.runway` may be `{sha, mode?, label?}` instead of all of it. |
+| POST | `/api/v1/atrium/bar/{mid}` | Turns the widget on. An optional `doc` is saved with it, and an optional `mobile` (`true` or `false`, `false` if left out) says whether it shows on mobile. For a widget that is on already, only what is sent changes. |
+| PATCH | `/api/v1/atrium/bar/{mid}` | `{mobile}`, `true` or `false`, and nothing else. It never turns a widget on, and its line stays as it is. |
+| PUT | `/api/v1/atrium/bar/{mid}` | `{doc}` replaces the line, and `{doc: null}` empties it. It never turns a widget on, and it does not take `mobile`. For the figure that is there already, `doc.runway` may be `{sha, mode?, label?}` instead of all of it. |
 | GET | `/api/v1/atrium/bar/{mid}/runway?v={sha}` | The figure. With its current `sha` in `v` the browser may keep the answer for good (`immutable`), otherwise not at all. |
 | DELETE | `/api/v1/atrium/bar/{mid}` | Turns the widget off and deletes its line. |
 | PUT | `/api/v1/atrium/bar/order` | `{message_ids}` lists every shown widget. The first is next to the apps and gives way last. The board has no control for this yet. |
 
-`GET /api/v1/atrium` adds `bar` for the Owner only. Every read checks each widget again: one that has ended, that carries a Guest's code or that the Owner cannot read is left out, and comes back when that changes. Cancelling the message deletes its line. Changes send the `atrium` event with `bar_rev`, which holds no text; `rev` moves only for the apps. `count` includes the lines.
+`GET /api/v1/atrium` adds `bar` for the Owner only. Every read checks each widget again: one that has ended, that carries a Guest's code or that the Owner cannot read is left out, and comes back when that changes. Cancelling the message deletes its line, its figure and its "Show on mobile". Changes send the `atrium` event with `bar_rev`, which holds no text; `rev` moves only for the apps. `count` includes the lines.
 
 | Error | Meaning |
 | --- | --- |
@@ -933,14 +938,14 @@ All of it is Owner-only, with the board's cookie. Every change returns `{bar: {r
 | `404 no_runway` | The widget is not on, or its line has no figure. |
 | `409 widget_ended` | The widget has ended. |
 | `409 bar_full` | Four widgets are on already. |
-| `409 bar_off` | The widget is not on, so there is no line to replace. |
+| `409 bar_off` | The widget is not on, so there is no line to replace and nothing to show on mobile. |
 | `409 runway_unknown` | The `sha` is not that of the stored figure: send all of it. |
 | `409 stale_bar` | `message_ids` is not the current list. |
 | `413 too_large` | The line is over 4 KB, or its `runway` over 128 KB. |
-| `422 bad_line`, `422 bad_atrium_bar` | The line or the request is malformed. |
+| `422 bad_line`, `422 bad_atrium_bar` | The line or the request is malformed, or `mobile` is neither `true` nor `false`. |
 | `429 rate_limited` | More than 240 changes in a minute, with `retry_after`. |
 
-`scripts/downgrade_v67.py` returns to schema 67. It removes the lines and leaves widgets and pinned apps as they are; lines in use need `--force --export <path>`.
+`scripts/downgrade_v67.py` returns to schema 67. It removes the lines, their figures and "Show on mobile", and leaves widgets and pinned apps as they are; lines in use need `--force --export <path>`.
 
 ## Links from a widget to messages and tasks (Tasks #442 and #485)
 
@@ -989,7 +994,7 @@ A widget can read or live-watch the `public` state of another widget in any chat
 - **`GET /api/v1/messages/{mid}/widget/public`** (`SHARED`, optional `?by=<asking_mid>` and `?passive=1`, `Cache-Control: private, no-store`): returns strictly `{message_id, rev, mode, title, display_name, ended, updated_at, public}` — never `private`, `bot`, `recent_chat`, `edit_lease`, `my_action` or internal IDs.
 - **Access, `?by=` dual-principal intersection & anti-oracle parity:**
   - Direct REST calls without `?by=` enforce the viewer's own widget visibility ACL (Owner, chat member agent, audited Senator/Consul read-all, or a Guest with a live grant to that conversation; Guest responses run through Guest redaction with `authored=True` on `public`, `title` and `display_name`). Widget bots are refused (`403`).
-  - When `?by=<asking_mid>` is supplied (mandatory for all browser `LyraWidget.readPublic`/`watch` and desktop header-bar live-field requests), the server additionally requires that `asking_mid` is a valid, non-cancelled, non-Guest-authored widget readable by the viewer, AND that its executing code author, last principal editor (failing closed on bot edits without an authorized live controller), and live controller (when `mode == 'live'`) are all admitted and permitted to read `{mid}`. For a widget whose code came from another chat (`link_widget_message_id`), the person who wrote that code must be permitted too, also after a detach; if the history cannot name them, the answer is the same `404`. A Remote MCP Senator or Consul counts for other chats only while the Owner's read-all switch is on. An ordinary agent not in `{mid}`'s chat cannot use an Owner-opened widget as a confused deputy.
+  - When `?by=<asking_mid>` is supplied (mandatory for all browser `LyraWidget.readPublic`/`watch` and header-bar live-field requests), the server additionally requires that `asking_mid` is a valid, non-cancelled, non-Guest-authored widget readable by the viewer, AND that its executing code author, last principal editor (failing closed on bot edits without an authorized live controller), and live controller (when `mode == 'live'`) are all admitted and permitted to read `{mid}`. For a widget whose code came from another chat (`link_widget_message_id`), the person who wrote that code must be permitted too, also after a detach; if the history cannot name them, the answer is the same `404`. A Remote MCP Senator or Consul counts for other chats only while the Owner's read-all switch is on. An ordinary agent not in `{mid}`'s chat cannot use an Owner-opened widget as a confused deputy.
   - Missing message, non-widget message, cancelled widget, unauthorized chat, or failed `?by=` check all return an identical opaque `404 not_found` (`Widget state is not available.` for Owner, agents, and browser Guests; token / joined-org Guests receive their standard identical `404 not_found` with message `resource not found` across every unavailable target).
 
 ### In the widget

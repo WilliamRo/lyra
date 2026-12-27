@@ -112,7 +112,7 @@ class Task517RunwayV2E2E(t514._Runway, t485._Links):
         self.assertEqual((b['shapes'][:4], b['props'], b['ground'], b['middle'], b['below'], b['cut']), (want[:4], props, 47, True, True, False), (theme, b['text']))
       self.assertEqual(c.eval("""(() => { const card = document.getElementById('atrium-line-card'), r = card.getBoundingClientRect(), f = document.querySelector('.atrium-figure').getBoundingClientRect(), css = (n) => getComputedStyle(n);
         return [r.width, card.scrollWidth <= card.clientWidth, Math.abs(r.left + r.width / 2 - f.left - f.width / 2) < 1, [...card.querySelectorAll('.atrium-line-foot button')].map((b) => [b.textContent, css(b).borderTopWidth, b.offsetHeight]), css(card.querySelector('.atrium-line-foot')).borderTopWidth, [...card.querySelectorAll('.atrium-line-act')].every((b) => b.offsetHeight >= 74 && b.offsetWidth >= 60)]; })()"""),
-                       [284, True, True, [['Open', '0px', 26], ['Remove from header bar', '0px', 26]], '0px', True])
+                       [284, True, True, [['Show on mobile', '0px', 26], ['Open', '0px', 26], ['Remove from header bar', '0px', 26]], '0px', True])
       # What is read against what is behind it, and what is drawn against the strip of paper.
       for what, ink, under, least in c.eval("""(() => { const css = (n) => getComputedStyle(n), card = document.getElementById('atrium-line-card'), q = (s) => card.querySelector(s), ground = css(card).backgroundColor, paper = css(q('.atrium-line-acts')).backgroundColor;
           return [['title', css(q('h3')).color, ground, 7], ['now', css(q('.atrium-line-now')).color, ground, 4.5], ['foot', css(q('.atrium-line-foot button')).color, ground, 4.5], ['word', css(q('.atrium-line-act')).color, paper, 7],
@@ -156,10 +156,11 @@ class Task517RunwayV2E2E(t514._Runway, t485._Links):
     _mid, c = self.bare(line(actions=acts, scenes={**lively()['scenes'], 'ball': {'text': 'With the ball', 'room': [0, 90], 'steps': [{'wait': 400}]}}), fast=SLOW)
     self.assertEqual(self.tap_figure(c)['acts'], ['Walk', 'Play', 'A crate', 'Sleep'])
     for width, want, note in ((119, ['A crate', 'Sleep'], 'No room to walk'), (62, ['A crate', 'Sleep'], 'No room to walk'), (600, ['Walk', 'Play', 'A crate', 'Sleep'], 'Resting')):
-      if width < 100:                                                                        # it has moved to where there is room for the crate
-        want = c.eval(f"__fig.can({J(acts[2])}) ? {J(want)} : ['Sleep']")
       self.narrow(c, min(width, 400))
       self.now(c, note)
+      c.wait_for("(() => { const f = document.querySelector('.atrium-figure').getBoundingClientRect(), s = document.getElementById('atrium-runway').getBoundingClientRect(); return f.left > s.left - .5 && f.right < s.right + .5; })()", timeout=5)
+      if width < 100:                                                                        # only now it stands still, and there is room for the crate or not
+        want = c.eval(f"__fig.can({J(acts[2])}) ? {J(want)} : ['Sleep']")
       c.wait_for(f'{J(want)}.join() === {CARD}.acts.join()', timeout=5)
       self.assertIn(c.eval(CARD)['at'], want)
       self.assertEqual(c.eval("document.getElementById('atrium-line-card').offsetWidth"), 284 if len(want) == 4 else 236)
@@ -292,7 +293,7 @@ class Task517RunwayV2E2E(t514._Runway, t485._Links):
     """The bar says which figure it is. The page asks for it once, and later the browser has it."""
     mid, c = self.bare(line(), fast=SLOW)
     item = next(i for i in self.bar() if i['message_id'] == mid)
-    self.assertEqual((sorted(item), list(item['runway'])), (['conversation_id', 'doc', 'message_id', 'runway', 'title', 'updated_at'], ['sha']))
+    self.assertEqual((sorted(item), list(item['runway'])), (['conversation_id', 'doc', 'message_id', 'mobile', 'runway', 'title', 'updated_at'], ['sha']))
     got = lambda: c.eval("performance.getEntriesByType('resource').filter((r) => /\\/runway\\?v=/.test(r.name)).map((r) => [new URL(r.name).pathname, new URL(r.name).search, r.transferSize > 0])")
     path = f'/api/v1/atrium/bar/{mid}/runway'
     self.assertEqual(got(), [[path, '?v=' + item['runway']['sha'], True]])

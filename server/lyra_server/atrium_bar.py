@@ -1,9 +1,10 @@
 # =============================================================================
-# atrium_bar.py: widget lines in the Owner's desktop header (Task #461).
+# atrium_bar.py: widget lines in the Owner's header (Task #461).
 #
 # A widget describes a short line, a figure that moves (Tasks #514 and #517), or both as data and the board draws it. The Owner
-# turns a widget on, and the latest line is kept here so that it shows with the widget closed. static/atrium.js (LyraAtrium.line)
-# and static/atrium-runway.js check the same rules in the browser; tests/js/fixtures/atrium_bar.json runs through both.
+# turns a widget on, and the latest line is kept here so that it shows with the widget closed. The Owner also says which of them
+# show in narrow windows, such as a phone's (Task #526). static/atrium.js (LyraAtrium.line) and static/atrium-runway.js check the
+# same rules in the browser; tests/js/fixtures/atrium_bar.json runs through both.
 # =============================================================================
 
 from functools import lru_cache
@@ -43,6 +44,7 @@ RUNWAY_SCENE_MS = 60_000              # without its walks
 RUNWAY_PROPS = 4                      # that are out at a time
 RUNWAY_HEAD = ('mode', 'label')       # what the Owner may change. The rest is the pack, which has a fingerprint
 RUNWAY_KEY = 'atrium_bar_runway:'     # + message number: a row of atrium_bar holds 4 KB, so a figure lies beside it in meta
+MOBILE_KEY = 'atrium_bar_mobile:'     # + message number: in meta only while the Owner wants the widget in narrow windows too
 BAR_RATE_PER_MIN = 240
 BAR_TOUCH_SEC = 3600                  # sending the same line again moves updated_at at most this often
 BAR_SORT_STEP = 1024
@@ -841,11 +843,19 @@ class AtriumBarMixin:
     else:
       c.execute('INSERT OR REPLACE INTO meta(key, value) VALUES (?,?)', (f'{RUNWAY_KEY}{mid}', runway))
 
+  @staticmethod
+  def _atrium_bar_set_mobile(c, mid, on):
+    """Show it in narrow windows too, or no longer. Return True when that is new."""
+    if on:
+      return c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES (?, '1')", (f'{MOBILE_KEY}{mid}',)).rowcount > 0
+    return c.execute('DELETE FROM meta WHERE key=?', (f'{MOBILE_KEY}{mid}',)).rowcount > 0
+
   def _atrium_bar_changed(self, c):
     """Tell the Owner's other tabs that something changed. The event carries no text, and atrium_rev stays as it is."""
-    # A figure goes with its widget, whether that was turned off, cancelled or has made room for another.
-    c.execute('DELETE FROM meta WHERE key GLOB ? AND NOT EXISTS (SELECT 1 FROM atrium_bar b WHERE meta.key=? || b.message_id)',
-              (RUNWAY_KEY + '*', RUNWAY_KEY))
+    # What lies in meta goes with its widget, whether that was turned off, cancelled or has made room for another.
+    for key in (RUNWAY_KEY, MOBILE_KEY):
+      c.execute('DELETE FROM meta WHERE key GLOB ? AND NOT EXISTS (SELECT 1 FROM atrium_bar b WHERE meta.key=? || b.message_id)',
+                (key + '*', key))
     c.execute("INSERT INTO meta(key, value) VALUES ('atrium_bar_rev', '1') "
               'ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER) + 1')
     self.events.append(c, 'atrium', rev=self._atrium_rev(c), count=self._atrium_total_item_count(c),
@@ -860,6 +870,7 @@ class AtriumBarMixin:
   _BAR_WIDGET_SQL = (
     'SELECT b.message_id, b.sort_key, b.doc_json, b.enabled_at, b.updated_at, w.title, w.ended, wn.name AS custom_name, '
     f"(SELECT value FROM meta WHERE key='{RUNWAY_KEY}' || b.message_id) AS runway_json, "
+    f"EXISTS (SELECT 1 FROM meta WHERE key='{MOBILE_KEY}' || b.message_id) AS mobile, "
     'w.original_creator_principal_id, w.author_principal_id, m.sender_id, m.conversation_id, m.state, '
     'oc.kind AS oc_kind, oc.handle AS oc_handle, oc.display_name AS oc_display_name, '
     'au.kind AS au_kind, au.handle AS au_handle, au.display_name AS au_display_name, '
@@ -903,6 +914,7 @@ class AtriumBarMixin:
         'title': row['custom_name'] if row['custom_name'] is not None else row['title'],
         'doc': doc,
         **({'runway': runway} if runway else {}),
+        'mobile': bool(row['mobile']),
         'updated_at': row['updated_at'],
       })
     return {'rev': self._atrium_bar_rev(c), 'items': items}
@@ -942,10 +954,20 @@ class AtriumBarMixin:
       c.execute('UPDATE atrium_bar SET updated_at=? WHERE message_id=?', (now, mid))
     return False
 
+  @staticmethod
+  def _atrium_bar_flag(data):
+    """What the Owner says about narrow windows: true, false, or None for nothing."""
+    if not isinstance(data, dict) or 'mobile' not in data:
+      return None
+    if type(data['mobile']) is not bool:
+      raise ApiError(422, 'bad_atrium_bar', 'mobile is true or false')
+    return data['mobile']
+
   def atrium_bar_on(self, actor, mid, data):
-    """Turn a widget on. Without "doc" the line stays as it is, or empty for a widget that was off."""
+    """Turn a widget on. Without "doc" the line stays as it is, or empty for a widget that was off. The same goes for "mobile"."""
     mid = _pos_int(mid, 'bad_message_id')
     doc = check_line(data['doc'], _sent_figure) if isinstance(data, dict) and data.get('doc') is not None else None
+    mobile = self._atrium_bar_flag(data)
 
     def change(c, live):
       now = self.now()
@@ -954,7 +976,8 @@ class AtriumBarMixin:
       if refusal is not None:
         raise refusal
       if row['sort_key'] is not None:
-        return 'doc' in data and self._atrium_bar_save(c, mid, doc, now)
+        saved = 'doc' in data and self._atrium_bar_save(c, mid, doc, now)
+        return (mobile is not None and self._atrium_bar_set_mobile(c, mid, mobile)) or saved
       rows = self._atrium_bar_rows(c, live)
       if len(rows) >= BAR_MAX_ON:                 # a widget that can no longer be shown does not hold a place
         for old, shown in rows:
@@ -967,9 +990,10 @@ class AtriumBarMixin:
       c.execute('INSERT INTO atrium_bar(message_id, sort_key, doc_json, enabled_at, updated_at) VALUES (?,?,?,?,?)',
                 (mid, last + BAR_SORT_STEP, words, now, now))
       self._atrium_bar_set_runway(c, mid, runway)
+      self._atrium_bar_set_mobile(c, mid, mobile)
       return True
 
-    return self._atrium_bar_write(actor, data, ('doc',), change)
+    return self._atrium_bar_write(actor, data, ('doc', 'mobile'), change)
 
   def atrium_bar_refresh(self, actor, mid, data):
     """Replace the line of a widget that is on; null empties it. A tab that has not heard it is off cannot turn it on."""
@@ -985,6 +1009,22 @@ class AtriumBarMixin:
       return self._atrium_bar_save(c, mid, doc, self.now())
 
     return self._atrium_bar_write(actor, data, ('doc',), change)
+
+  def atrium_bar_mobile(self, actor, mid, data):
+    """Show a widget that is on in narrow windows too, or no longer. Its line stays as it is, and like a refresh this never turns
+    a widget on. No line can ask for it: only the Owner's own controls call this."""
+    mid = _pos_int(mid, 'bad_message_id')
+    mobile = self._atrium_bar_flag(data)
+    if mobile is None:
+      raise ApiError(422, 'bad_atrium_bar', 'mobile is required: true or false')
+
+    def change(c, live):
+      row = c.execute(self._BAR_WIDGET_SQL % '' + 'WHERE w.message_id=?', (mid,)).fetchone()
+      if row is None or self._atrium_bar_refusal(c, live, row) is not None:
+        raise ApiError(409, 'bar_off', 'this widget is not in the header bar')
+      return self._atrium_bar_set_mobile(c, mid, mobile)
+
+    return self._atrium_bar_write(actor, data, ('mobile',), change)
 
   def atrium_bar_runway(self, actor, mid):
     """The figure of a widget that is on, as (its pack as JSON, the SHA-256 of that)."""

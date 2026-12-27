@@ -1843,7 +1843,7 @@
         keys() { return ask('keys'); },
       });
     }
-    // Header line (Task #461): a short text the board shows in the Owner's desktop header, also while the widget is closed.
+    // Header line (Task #461): a short text the board shows in the Owner's header, also while the widget is closed.
     // The widget describes it as data; only the Owner turns it on. set() resolves to { on }.
     let runwayNow = null;
     if (feat.island) {
@@ -1855,8 +1855,8 @@
             : promReject({ code: 'bad_line', message: 'A header line is an object that JSON can hold.' });
         },
         clear() { return callMedia('lw:island', { json: null }); },
-        // Task #514: how the widget's runway stands in this window: { on, state, width, taken, mode, label }. Known once set() has
-        // given one, and told again whenever it changes.
+        // Task #514: how the widget's runway stands in this window: { on, mobile, state, width, taken, mode, label }. Known once
+        // set() has given one, and told again whenever it changes.
         onRunway(cb) {
           if (typeof cb !== 'function') return () => {};
           subs.runway.push(cb);
@@ -2567,6 +2567,7 @@
     text: ['M3 4.25h10M3 8h10M3 11.75h6.5'],
     comment: ['M2.5 3.5h11v8H7l-3 2.5V11.5H2.5z'],
     header: ['M2.25 3h11.5v10H2.25z', 'M2.25 6.5h11.5', 'M9.25 4.75h2.5'],
+    phone: ['M6 1.9h4a1.5 1.5 0 0 1 1.5 1.5v9.2a1.5 1.5 0 0 1-1.5 1.5H6a1.5 1.5 0 0 1-1.5-1.5V3.4A1.5 1.5 0 0 1 6 1.9z', 'M7.3 11.9h1.4'],
     atrium: ['M2.75 2.75h4.25v4.25H2.75z', 'M9 2.75h4.25v4.25H9z', 'M2.75 9h4.25v4.25H2.75z', 'M9 9h4.25v4.25H9z'],
     rename: ['M11.2 2.6 13.4 4.8 5.6 12.6 2.8 13.2 3.4 10.4 11.2 2.6z', 'M9.6 4.2 11.8 6.4'],
     edit: ['M2.75 13.25h10.5', 'M9.9 2.6 12.4 5.1 6.1 11.4 3 12l.6-3.1z'],
@@ -6319,8 +6320,8 @@
       }
       answer(W, port, m.id, true, { result });
     }
-    // Task #461: the Owner's own widgets, on any screen: what a phone sends shows in the header at the desk. atrium.js
-    // checks the line, shows it and has it saved.
+    // Task #461: the Owner's own widgets, on any screen: what a phone sends shows in the header at the desk, and on the phone
+    // itself if the Owner wants it there (Task #526). atrium.js checks the line, shows it and has it saved.
     function islandOn(W) { return openOn(W) && typeof host.atrium === 'function' && !!host.atrium('can', true); }
     function islandCall(W, port, m) {
       const fail = (code, message) => answer(W, port, m.id, false, { error: { code, message } });
@@ -11016,14 +11017,16 @@
             el('button', { type: 'button', role: 'menuitem', class: cls, disabled: true,
               'aria-disabled': 'true', 'aria-label': o.tip ? `${label}. ${o.tip}` : label }, iconSpan, labelSpan));
         }
-        return el('button', { type: 'button', role: 'menuitem', class: cls, 'data-lw-act': o.act || null, onclick: () => {
+        const flips = typeof o.checked === 'boolean';
+        return el('button', { type: 'button', role: flips ? 'menuitemcheckbox' : 'menuitem', 'aria-checked': flips ? String(o.checked) : null,
+          class: cls, 'data-lw-act': o.act || null, onclick: () => {
           closeMenus(!!o.noAnchorFocus);
           if (!o.noAnchorFocus && anchor && anchor.isConnected) anchor.focus({ preventScroll: true });
           fn();
           if (o.noAnchorFocus && anchor && anchor.isConnected && !W.expanded && !W.floating && (!document.activeElement || document.activeElement === document.body)) {
             anchor.focus({ preventScroll: true });
           }
-        } }, iconSpan, labelSpan);
+        } }, iconSpan, labelSpan, flips ? el('span', { class: 'notify-switch', 'aria-hidden': 'true' }) : null);
       };
       const cid = convOf(W);
       const atriumOk = typeof host.atrium === 'function' && (W.remote
@@ -11031,12 +11034,15 @@
         : (W.scope === 'local' && host.atrium('can')));
       const atriumPinArg = W.remote ? { orgId: W.env.orgId, convId: cid, mid: W.mid } : W.mid;
       const inAtrium = atriumOk && !!host.atrium('pin', atriumPinArg);
-      // Only where the header can show it, and only once the widget has something for it, or to take it away again.
-      const lineItem = () => {
-        if (!islandOn(W) || !host.atrium('pin', { lines: true })) return null;
-        const on = host.atrium('pin', { line: W.mid });
-        return on || (W.lineSent && !ended) ? item('header', on ? 'Remove from header bar' : 'Show in header bar',
-          () => host.atrium('act', 'line', { mid: W.mid, on: !on }), { act: 'line', danger: on }) : null;
+      // Only once the widget has something for the header, or to take it away again. On any screen, as a phone may show it too.
+      const lineItems = () => {
+        const on = islandOn(W) && host.atrium('pin', { line: W.mid }), mobile = on && host.atrium('pin', { mobile: W.mid });
+        if (!on && !(islandOn(W) && W.lineSent && !ended)) return [];
+        return [
+          on ? item('phone', 'Show on mobile', () => host.atrium('act', 'mobile', { mid: W.mid, on: !mobile }), { act: 'line-mobile', checked: mobile }) : null,
+          item('header', on ? 'Remove from header bar' : 'Show in header bar',
+            () => host.atrium('act', 'line', { mid: W.mid, on: !on }), { act: 'line', danger: on }),
+        ];
       };
       const jumpToChat = () => {
         if (W.remote) { if (W.env && typeof W.env.jump === 'function') W.env.jump(W.mid, cid); }
@@ -11133,7 +11139,7 @@
             isGuestAuthor: Boolean((W.state && 'is_guest_author' in W.state) ? W.state.is_guest_author : W.m.widget.is_guest_author),
             anchor,
           }), { danger: inAtrium }) : null,
-        lineItem(),
+        ...lineItems(),
         canQuickList(W) ? item('list', W.m.widget.quick_listed ? 'Remove from chat widgets' : 'Add to chat widgets',
           () => setQuickListed(W.mid, !W.m.widget.quick_listed, W), { act: 'quick-list', active: !!W.m.widget.quick_listed }) : null,
         canRenameWidget(W) ? item('rename', 'Rename…', () => openRename(W)) : null,
@@ -11326,7 +11332,7 @@
         root.removeEventListener('resize', onDrop);
         for (const sh of scrollHosts) sh.removeEventListener('wheel', onDrop);
       };
-      const navItems = () => Array.from(menu.querySelectorAll('button[role="menuitem"]:not(:disabled)'))
+      const navItems = () => Array.from(menu.querySelectorAll('button:is([role="menuitem"], [role="menuitemcheckbox"]):not(:disabled)'))
         .filter((b) => !b.closest('[hidden]'));
       const syncPrimarySep = () => {
         if (!primarySep && shareMain.childElementCount) detailsBtn.before(primarySep = el('div', { class: 'ctx-sep', role: 'separator' }));

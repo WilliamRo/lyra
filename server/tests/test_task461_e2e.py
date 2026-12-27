@@ -201,7 +201,7 @@ class Task461E2E(_Line, unittest.TestCase):
     # Off again, from the card.
     self.tap_line(c, mid)
     c.wait_for("!!document.getElementById('atrium-line-card')", timeout=5)
-    self.click(c, '.atrium-line-foot button')
+    self.click(c, '.atrium-line-off')
     c.wait_for("!document.getElementById('atrium-line') && !document.getElementById('atrium-line-card')", timeout=8)
     self.assertEqual(self.bar(), [])
 
@@ -479,7 +479,7 @@ class Task461E2E(_Line, unittest.TestCase):
       c.wait_for(f"document.querySelector({J(self.card(mid))})?.classList.contains('is-expanded')", timeout=8)
     self.ready(c, mid)
     time.sleep(.4)
-    self.assertIsNone(self.seen(c))                                            # only a desktop header draws it
+    self.assertIsNone(self.seen(c))                                            # Task #526: not here unless the Owner wants it on mobile
     self.assertTrue(self.frame(c, 'List', 'LyraWidget.features.island'))
     c.eval(SPY)
     self.assertEqual(self.island(c, 'List', f"set({J(words('From the phone'))})"), {'on': True})
@@ -493,7 +493,7 @@ class Task461E2E(_Line, unittest.TestCase):
     self.island(c, 'List', f"set({J(words('Last'))})")
     c.eval("window.dispatchEvent(new Event('pagehide')); true")
     self.saved(mid, 'Last', timeout=3)
-    self.assertIsNone(self.menu(c, mid))                                       # a phone has no header to show it in
+    self.assertEqual(self.menu(c, mid), 'Remove from header bar')               # from a phone too
     self.assertEqual(c.console_problems(), [])
 
   # --- 4. Who may ------------------------------------------------------------------------------------------------

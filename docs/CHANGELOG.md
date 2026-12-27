@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Header-bar widgets on phones and tablets (Task #526, server and board, no schema change).** Every widget in the header
+  bar has a switch "Show on mobile", in its card and in the widget's own menu. A window of 1024 px or more shows all of
+  them, now on touch screens too. A narrower one shows those with the switch on, and for the others it fetches, times and
+  draws nothing. A line or a figure uses what is free in the first row of the header, so nothing wraps and nothing is
+  covered, and on a phone its card is a sheet. `PATCH /api/v1/atrium/bar/{mid}` turns the switch, for the Owner only. A
+  widget can read it in `onRunway` and never set it.
 - **Releases clean up after themselves (Task #489, release tool only, no schema change, no restart).** The database copy
   of a migration rehearsal is removed as soon as the rehearsal ends. After each committed release or rollback the target
   keeps the newest 5 release attempts and the newest 5 package snapshots, plus the snapshot rollback needs. Only folders

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Offline v68 -> v67. Stop Lyra before --yes. Chats, widgets, Atrium pins, state and images stay intact.
 
-Only the header bar lines (atrium_bar, Task #461) go away: which widgets are on, their order, their latest line and
-its figure (Task #514). If any widget is on, that needs --force and a private, exclusive --export file.
+Only the header bar lines (atrium_bar, Task #461) go away: which widgets are on, their order, their latest line, its
+figure (Task #514) and whether they show in narrow windows too (Task #526). If any widget is on, that needs --force
+and a private, exclusive --export file.
 """
 
 import argparse
@@ -66,7 +67,8 @@ def main(argv=None):
     check(c)
     lines = [dict(r) for r in c.execute(
       'SELECT message_id, sort_key, doc_json, enabled_at, updated_at, '
-      "(SELECT value FROM meta WHERE key='atrium_bar_runway:' || message_id) AS runway_json "
+      "(SELECT value FROM meta WHERE key='atrium_bar_runway:' || message_id) AS runway_json, "
+      "EXISTS (SELECT 1 FROM meta WHERE key='atrium_bar_mobile:' || message_id) AS mobile "
       'FROM atrium_bar ORDER BY sort_key, message_id')]
     print(f'widgets in the header bar: {len(lines)}')
     if not args.yes:
@@ -79,7 +81,7 @@ def main(argv=None):
       export_private({'schema_version': 68, 'atrium_bar': lines}, args.export)
     c.execute('DROP TRIGGER tr_atrium_bar_msg_cancelled')
     c.execute('DROP TABLE atrium_bar')
-    c.execute("DELETE FROM meta WHERE key='atrium_bar_rev' OR key GLOB 'atrium_bar_runway:*'")
+    c.execute("DELETE FROM meta WHERE key='atrium_bar_rev' OR key GLOB 'atrium_bar_runway:*' OR key GLOB 'atrium_bar_mobile:*'")
     c.execute("UPDATE meta SET value='67' WHERE key='schema_version'")
     c.execute('PRAGMA user_version=67')
     check(c)

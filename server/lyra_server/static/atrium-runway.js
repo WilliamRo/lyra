@@ -1,5 +1,5 @@
 // =============================================================================
-// atrium-runway.js: the figure that moves in the free part of the Owner's desktop header (Tasks #514 and #517).
+// atrium-runway.js: the figure that moves in the free part of the Owner's header (Tasks #514 and #517).
 //
 // A widget describes a figure as data: shapes, poses made of points, clips made of poses, and scenes made of clips and props.
 // This file checks it (section 1, the same rules as atrium_bar.py), gives it a fingerprint and moves it. One pose turns into
@@ -478,6 +478,7 @@
     quiet: 8000,                                 // no walk so soon after the pointer has left or the card has closed
     typing: 15000,                               // while someone types, a walk waits this long before it asks again
     near: 45000,                                 // a pointer that has not moved for so long no longer counts
+    touch: 1500,                                 // so long it keeps looking at a finger that has touched it
     notice: 60000                                // at most one notice in this time
   };
 
@@ -972,11 +973,11 @@
     // === 4.6 The pointer ===
 
     function close(t) { return seen !== null && t - seenAt < pace.near && Math.abs(seen - x - w / 2) <= w / 2 + NEAR; }
-    function behind() { return (seen - x - w / 2) * dir < -w / 4; }
+    function behind(at) { return (at - x - w / 2) * dir < -w / 4; }
 
     function react() {
       if (!near) return [settle];
-      if (behind()) return [rise, turnTo(-dir), settle, react];
+      if (behind(seen)) return [rise, turnTo(-dir), settle, react];
       looked = true;
       return clips.look ? play('look') : [];                                 // it keeps looking until the pointer has left
     }
@@ -996,10 +997,19 @@
         if (is !== 'asleep') cut(is === 'up' ? [settle] : [wait(900), settle]);
         return;
       }
-      if (near && (is === 'asleep' || !looked || !behind())) return;
+      if (near && (is === 'asleep' || !looked || !behind(seen))) return;
       near = true;
       looked = false;
       if (is !== 'asleep') cut(is === 'up' ? [settle, react] : [wait(260), react]);
+    }
+
+    // A finger cannot come closer first, it is there and gone again. So it never counts as near: what it has touched looks round
+    // at it once. px: where in the strip.
+    function touch(px) {
+      if (x === null || paused || scene || env.calm()) return;
+      if (is === 'asleep') { if (clips.stir) cut(play('stir').concat(breathe())); return; }
+      cut([settle, function () { return behind(px + lo) ? [rise, turnTo(-dir), settle] : []; }]
+        .concat(clips.look ? play('look').concat(wait(pace.touch)) : [], settle));
     }
 
     // === 4.7 What the board says ===
@@ -1119,7 +1129,7 @@
     }
 
     return {
-      box: box, btn: btn, show: show, place: place, point: point, hold: hold, notice: notice, can: can, act: act, pause: pause, refresh: wake,
+      box: box, btn: btn, show: show, place: place, point: point, touch: touch, hold: hold, notice: notice, can: can, act: act, pause: pause, refresh: wake,
       state: function () { return { is: is, text: scene ? scene.text : '' }; },
       destroy: function () { stop(); x = null; box.remove(); },
     };

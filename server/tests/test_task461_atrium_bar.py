@@ -189,7 +189,7 @@ class BarTests(_BarBase):
     self.assertEqual(self.app.events.latest_id(), since)
     out = self.on(first, line('One'))
     self.assertEqual(out, {'bar': {'rev': rev + 1, 'items': [
-      {'message_id': first, 'conversation_id': self.cid, 'title': 'Zones', 'doc': stored('One'), 'updated_at': self.clock.t}]}})
+      {'message_id': first, 'conversation_id': self.cid, 'title': 'Zones', 'doc': stored('One'), 'mobile': False, 'updated_at': self.clock.t}]}})
     self.assertEqual(self.bar(), out['bar'])
     self.assertEqual(self.o.last_headers['Cache-Control'], 'private, no-store')
     self.on(second)                                                                           # on before it has a line

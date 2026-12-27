@@ -313,7 +313,7 @@ class Task505WidgetWatchE2E(t461._Line, t485._Links):
     c.wait_for(f"{t461.CARD}?.rows?.[0] === 'DIV|Note|row-v2'", timeout=8)
     self.clean(c)
 
-    # Mobile viewport (!lineMq()): desktop header bar is hidden and makes ZERO /widget/public fetches.
+    # On a phone, where the Owner has not turned it on: nothing shows, and there are ZERO /widget/public fetches.
     mob = self.page(390, 844)
     mob.eval(FETCH_SPY)
     mob.eval(f'openConv({plain_conv}, {{ user: true }}), true')

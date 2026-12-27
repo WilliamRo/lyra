@@ -1277,13 +1277,12 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
   .atrium-drag-ghost-inner.is-lifted { transform: none; }
 }
 
-/* Header lines (Task #461): drawn over the empty part of the desktop header, so no other control moves. */
+/* Header lines (Task #461): drawn over the empty part of the header, so no other control moves. atrium.js gives them their
+   place in its first row. */
 .topbar:has(> .atrium-line) { position: relative; }
 .atrium-line {
   position: absolute;
   top: 0;
-  bottom: 0;
-  margin: auto 0;
   height: 40px;
   display: flex;
   align-items: center;
@@ -1502,7 +1501,7 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .atrium-drawn path[data-fill="muted"] { color: var(--muted); }
 .atrium-drawn path[data-edge] { stroke: var(--runway-under, var(--bg-2)); stroke-linejoin: round; paint-order: stroke; }
 .atrium-drawn path[data-open] { fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
-.atrium-prop { position: absolute; bottom: 0; left: 0; }
+.atrium-prop { position: absolute; bottom: var(--runway-floor, 0px); left: 0; }
 .topbar:has(> .atrium-runway) { position: relative; }
 .atrium-runway {
   position: absolute;
@@ -1511,9 +1510,11 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
   overflow: clip;
   pointer-events: none;
 }
+/* Above a row of tabs (up to 960 px): there it stands level with the lower edge of the icons beside it. */
+.atrium-runway.is-row { --runway-floor: 6px; bottom: auto; }
 .atrium-figure {
   position: absolute;
-  bottom: 0;
+  bottom: var(--runway-floor, 0px);
   left: 0;
   min-width: 0;
   min-height: 0;
@@ -1575,6 +1576,7 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
   border-radius: 14px;
   font: 500 12.5px/1 var(--font-ui);
 }
+.atrium-pop.is-line .atrium-line-shut { display: none; }
 .atrium-pop.is-line .atrium-line-row {
   display: flex;
   align-items: center;
@@ -1600,17 +1602,21 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .atrium-line-row:first-child > :is(.is-lead, .is-end) { color: var(--text); }
 .atrium-line-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  justify-content: space-between;
+  gap: 2px 8px;
   margin-top: 8px;
-  padding: 8px 6px 0 8px;
+  padding: 7px 2px 0;
   border-top: 1px solid var(--line);
   color: var(--muted);
   font-size: 12px;
 }
-.atrium-line-foot > span { flex: 1; }
+.atrium-line-foot > span { flex: 1 0 100%; padding: 0 6px 3px; }
+.atrium-line-foot > span:empty { display: none; }
 .atrium-pop.is-line .atrium-line-foot button { padding: 3px 6px; border-radius: 6px; color: var(--muted); }
 .atrium-pop.is-line .atrium-line-foot button:hover { color: var(--text); }
+.atrium-pop.is-line .atrium-line-mobile { display: flex; align-items: center; justify-content: space-between; gap: 8px; text-align: left; }
 /* The card of a figure (Task #517): what it can do, drawn with its own poses on a strip of paper with a ground to stand on. */
 .atrium-pop.is-line.is-figure { width: max(236px, 14px + var(--acts, 3) * 67.5px); padding: 7px; border-radius: 16px; }
 .is-figure .atrium-line-head { align-items: baseline; gap: 8px; padding: 3px 7px 8px; }
@@ -1653,10 +1659,49 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .is-figure .atrium-line-rows { padding-top: 5px; }
 .is-figure .atrium-line-foot { justify-content: space-between; margin: 0; padding: 5px 0 0; border: 0; }
 .atrium-pop.is-line.is-figure .atrium-line-foot button { height: 26px; padding: 0 7px; border: 0; border-radius: 7px; font: 400 12px/1 var(--font-ui); }
+.is-figure .atrium-line-mobile { flex: 1 0 100%; }
 /* When the apps fill the row, Search becomes an icon. The tabs keep the freed width as a margin: the apps are measured
    against the same room as before, so none is added or lost, and the line gets it. */
-@media (width >= 1024px) and (pointer: fine) {
-  .topbar.is-line-tight .search-trigger { width: 36px; min-width: 0; padding: 0; justify-content: center; }
+@media (width >= 960px) {
+  .topbar.is-line-tight { --search-icon: 36px; }
+  .topbar.is-line-tight .search-trigger { width: var(--search-icon); min-width: 0; padding: 0; justify-content: center; }
   .topbar.is-line-tight .search-trigger > :is(.search-label, kbd) { display: none; }
-  .topbar.is-line-tight .tabs { margin-right: calc(12rem - 36px); }
+  .topbar.is-line-tight .tabs { margin-right: calc(12rem - var(--search-icon)); }
 }
+@media (width >= 960px) and (pointer: coarse) { .topbar.is-line-tight { --search-icon: 44px; } }
+/* Task #526. Where the tabs have a row of their own, Search would fill the first one. With something on show there it is as wide
+   as at a desk, and the free part lies between the name and the apps, as on a phone. */
+@media (640px <= width < 960px) {
+  .topbar:has(> .atrium-line) > .search-trigger { max-width: 12rem; }
+  .topbar:has(> .atrium-line) > :is(.atrium-bar, .search-trigger) { margin-left: auto; }
+  .topbar:has(> .atrium-line) > :is(.atrium-bar + .search-trigger, .me-chip) { margin-left: 0; }
+}
+/* For a finger: a line and a figure take it in the whole height of their row, and everything in the card is 44 px high. */
+@media (max-width: 959px), (pointer: coarse) {
+  .atrium-line-item, .atrium-figure { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+  .atrium-line-item { min-width: 44px; justify-content: center; }
+  .atrium-line-item::after { content: ""; position: absolute; inset: calc((100% - 44px) / 2) 0; }
+  .atrium-figure::after { inset: min(0px, 100% - 44px + var(--runway-floor, 0px)) min(0px, (100% - 44px) / 2) calc(-1 * var(--runway-floor, 0px)); }
+  .atrium-pop.is-line .atrium-line-row { min-height: 44px; }
+  .atrium-pop.is-line .atrium-line-head .atrium-line-open { position: relative; height: 34px; padding: 0 16px; border-radius: 17px; font-size: 13px; }
+  .atrium-line-head .atrium-line-open::after { content: ""; position: absolute; inset: -6px 0; }
+  .atrium-pop.is-line .atrium-line-foot button,
+  .atrium-pop.is-line.is-figure .atrium-line-foot button { height: 44px; }
+}
+@media (hover: none) { .atrium-line-item:hover:not([aria-expanded="true"], :active) { background: none; } }
+/* On a phone the card is a sheet, and what it can do is a list. */
+.atrium-pop.is-line.is-sheet {
+  width: 100%;
+  padding: 14px max(14px, 50% - 280px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(14px, 50% - 280px, env(safe-area-inset-left));
+  border-radius: 18px 18px 0 0;
+  font-size: 14px;
+  line-height: 20px;
+}
+.is-sheet .atrium-line-head { align-items: center; min-height: 44px; margin-top: -6px; padding: 0 0 4px 8px; }
+.is-sheet .atrium-line-head h3 { font: 600 16px/22px var(--font-ui); }
+.atrium-pop.is-line.is-sheet .atrium-line-shut { display: flex; flex: none; align-items: center; justify-content: center; width: 44px; height: 44px; margin-left: -6px; border-radius: 12px; color: var(--muted); }
+.is-sheet .atrium-line-foot { flex-direction: column; align-items: stretch; gap: 0; padding-inline: 0; }
+.is-sheet .atrium-line-foot > * { flex: none; }
+.is-sheet .atrium-line-foot > span { padding: 4px 8px; }
+.atrium-pop.is-line.is-sheet .atrium-line-foot button { width: 100%; padding: 0 8px; border-radius: 9px; color: var(--text); font: 400 14px/20px var(--font-ui); text-align: left; }
+.atrium-pop.is-line.is-sheet .atrium-line-foot .atrium-line-off { color: var(--bad); }

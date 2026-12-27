@@ -2408,7 +2408,7 @@
     }
 
     function syncSheetScrollLock() {
-      var lock = isCompactAtrium() && popStack.some(function (p) { return p.el && p.el.classList && p.el.classList.contains('is-sheet'); });
+      var lock = isCompactAtrium() && popStack.concat(lineCard || []).some(function (p) { return p.el && p.el.classList && p.el.classList.contains('is-sheet'); });
       if (doc.documentElement && doc.documentElement.classList) {
         doc.documentElement.classList.toggle('atrium-sheet-open', lock);
       }
@@ -2550,8 +2550,9 @@
       var phone = isPhone();
       for (var i = 0; i < tb.children.length; i++) {
         var ch = tb.children[i];
-        if (ch === barEl || ch.hidden) continue;
+        if (ch.hidden) continue;
         var cs = css(ch);
+        if (ch === barEl) { used += cs ? px(cs.marginLeft) : 0; continue; }  // beside a narrow Search: that room is for the lines
         if (cs && (cs.display === 'none' || cs.position === 'absolute' || cs.position === 'fixed')) continue;
         var isTabs = !!(ch.classList && ch.classList.contains('tabs'));
         if (isTabs && phone) continue;                                      // a row of their own
@@ -4391,15 +4392,20 @@
     }
 
     function syncScrim() {
-      var need = popStack.length > 0 && isSheetPopover();
+      var first = popStack[0] || lineCard;
+      var need = !!first && isSheetPopover();
       if (need) {
         var hostEl = stageHost();
-        var firstPop = popStack[0] && popStack[0].el;
+        var firstPop = first.el;
         if (!scrimEl) {
           scrimEl = makeNode(doc, 'div', {
             class: 'atrium-scrim',
             'aria-hidden': 'true',
-            onclick: function () { closePopovers(true); setArranging(false); },
+            onclick: function () {
+              if (lineCard) { lineClose(true); return; }
+              closePopovers(true);
+              setArranging(false);
+            },
           });
         }
         if (firstPop && firstPop.parentNode === hostEl) {
@@ -6568,8 +6574,8 @@
     }
 
     // === Header lines (Task #461) ===
-    // Widgets the Owner has turned on, drawn over the empty part of the desktop header. The line is not part of the row's
-    // layout, so it never takes an app's place. What it says comes from the server, or from an open widget in this tab.
+    // Widgets the Owner has turned on, drawn over the empty part of the header. The line is not part of the row's layout, so
+    // it never takes an app's place. What it says comes from the server, or from an open widget in this tab.
     var LINE_ROOMY = 170;                                  // with less room than this, Search becomes an icon
     var LINE_SAVE_MS = 5000, LINE_SAVE_MAX_MS = 300000, LINE_GAP = 9;
     var bar = { rev: -1, items: [] };
@@ -6581,9 +6587,15 @@
     var lineBtns = new Map();                              // mid -> { btn, sig, spans }
     var lineFree = -1, lineShape = '', lineTight = { key: '', on: false }, lineSeq = 0;
     var lineFonts = false, lineAlone = false;
+    // Task #526: a window of 1024 px or more shows every widget of the bar, a narrower one those the Owner wants there as
+    // well. For the others nothing is fetched, timed or drawn in it.
+    var lineMedia = root.matchMedia ? root.matchMedia('(min-width: 1024px)') : null;
+    var lineIds = '';                                      // the widgets that are drawn
+    var lineAway = false, lineMissed = false;              // the header is not on show (on a phone a chat fills the screen); it missed news
+    var lineAsks = new Map();                              // mid -> { want, again }: a "Show on mobile" on its way to the server, and whether it was pressed again since
     // Task #514: at most one figure, that of the first widget that has one, in the strip between the tabs and the lines.
-    var RUN = { roam: 120, still: 60, gap: 12 };           // px of the strip to walk in and to sit in; px kept free beside it
-    var run = { mid: 0, state: 'hidden', width: 0 }, runFig = null, runCell = null, runLoading = null;
+    var RUN = { roam: 120, still: 60, gap: 12, near: 8 };  // px of the strip to walk in and to sit in; px kept free beside it, and in a short row
+    var run = { mid: 0, state: 'hidden', left: 0, width: 0 }, runFig = null, runCell = null, runLoading = null;
     // Task #517: a figure is large and hardly ever changes. A line only says which one it is, by its fingerprint: runway is
     // { sha, mode, label } in every line of this file, and the figures themselves are in runPacks.
     var runPacks = new Map();                              // sha -> { sha, data }
@@ -6591,7 +6603,7 @@
     var runTell = new Map();                               // mid -> { over, tell, sig }: open widgets that want to know how it stands
     var runCalls = null, runTyped = -Infinity, runFoot = 0;
     var runCalm = root.matchMedia ? root.matchMedia('(prefers-reduced-motion: reduce)') : null;
-    // Task #505: live public state cache for { widget, field } pieces in the Owner's desktop header bar.
+    // Task #505: live public state cache for { widget, field } pieces in the Owner's header bar.
     // Keyed by `${targetMid}:${barMid}` so each header-bar widget fetches with `?by=<barMid>` under its own dual-principal ACL.
     var lineWatchData = new Map();     // key -> { ok: boolean, pub: object | null }
     var lineWatchInflight = new Map(); // key -> Promise
@@ -6612,7 +6624,7 @@
 
     function collectLineWidgetRefs() {
       var refs = new Map();
-      bar.items.forEach(function (it) {
+      lineItems().forEach(function (it) {
         var barMid = Number(it && it.message_id);
         var docObj = lineDoc(it);
         if (!docObj || !Number.isSafeInteger(barMid) || barMid <= 0) return;
@@ -6625,7 +6637,8 @@
 
     function fetchLineWidget(targetMid, barMid) {
       var k = lineWatchKey(targetMid, barMid);
-      if (!isOwnerRole() || !lineMq() || !lineWatchRefs.has(k)) return;
+      if (!isOwnerRole() || !lineHere(barItem(barMid)) || !lineWatchRefs.has(k)) return;
+      if (lineAway) { lineMissed = true; return; }
       if (lineWatchInflight.has(k)) { lineWatchRefetch.add(k); return; }
       var gen = curGen(), sessGen = curSessionGen(), wGen = lineWatchGen;
       var p = host.api('GET', '/api/v1/messages/' + targetMid + '/widget/public?by=' + barMid).then(function (res) {
@@ -6642,7 +6655,7 @@
       }).finally(function () {
         if (lineWatchInflight.get(k) === p) lineWatchInflight.delete(k);
         if (lineWatchRefetch.delete(k) && gen === curGen() && sessGen === curSessionGen()
-            && wGen === lineWatchGen && lineWatchRefs.has(k) && lineMq()) {
+            && wGen === lineWatchGen && lineWatchRefs.has(k)) {
           fetchLineWidget(targetMid, barMid);
         }
       });
@@ -6650,7 +6663,7 @@
     }
 
     function syncLineWidgetRefs(forceAll) {
-      var next = isOwnerRole() && lineMq() ? collectLineWidgetRefs() : new Map();
+      var next = collectLineWidgetRefs();
       lineWatchRefs.forEach(function (_ref, k) {
         if (!next.has(k)) {
           lineWatchData.delete(k);
@@ -6666,13 +6679,13 @@
     }
 
     function refreshLineWidgets() {
-      if (!isOwnerRole() || !lineMq() || !lineWatchRefs.size) return;
+      if (!isOwnerRole() || !lineWatchRefs.size) return;
       lineWatchRefs.forEach(function (ref) { fetchLineWidget(ref.targetMid, ref.barMid); });
     }
 
-    var lineMedia = root.matchMedia ? root.matchMedia('(min-width: 1024px) and (pointer: fine)') : null;
-
-    function lineMq() { return !!(lineMedia && lineMedia.matches); }
+    function lineWide() { return !!(lineMedia && lineMedia.matches); }
+    function lineHere(it) { return !!it && (it.mobile === true || lineWide()); }
+    function lineItems() { return isOwnerRole() ? bar.items.filter(lineHere) : []; }
     function lineTopbar() { return typeof host.topbar === 'function' ? host.topbar() : doc.querySelector && doc.querySelector('.topbar'); }
     function lineClock() { return root.performance && root.performance.now ? root.performance.now() : Date.now(); }
 
@@ -6698,8 +6711,7 @@
         lineLast.forEach(function (last) { used = used || named(last.doc); });
         if (!used) runPacks.delete(sha);
       });
-      syncLineWidgetRefs(prevRev >= 0 && next.rev > prevRev);
-      lineSync(true);
+      lineSync(true, prevRev >= 0 && next.rev > prevRev);
     }
 
     // Only the lines have changed: the apps stay as they are, unless the answer says otherwise.
@@ -6718,7 +6730,7 @@
     }
 
     function barBusy() {
-      var busy = false;
+      var busy = lineAsks.size > 0;
       lineSaves.forEach(function (s) { busy = busy || s.busy; });
       return busy;
     }
@@ -6880,9 +6892,10 @@
       });
     }
 
+    // Turned on in a narrow window it is wanted there, or nothing would be seen of it.
     function lineSwitch(mid, on) {
       var last = lineLast.get(mid), gen = curGen(), sessGen = curSessionGen();
-      var body = on && last && !last.taint ? { doc: runWhole(last.doc) } : {};
+      var body = Object.assign(on && last && !last.taint ? { doc: runWhole(last.doc) } : {}, on && !lineWide() && { mobile: true });
       host.api(on ? 'POST' : 'DELETE', '/api/v1/atrium/bar/' + mid, on ? body : undefined).then(function (data) {
         if (gen !== curGen() || sessGen !== curSessionGen()) return;
         var cur = lineLast.get(mid);
@@ -6890,12 +6903,7 @@
         applyBar(data && data.bar);
         if (!on || !barItem(mid)) return;
         if (cur && cur.fresh && !cur.taint) lineSave(mid);
-        var place = lineBtns.get(mid), line = lineDoc(barItem(mid));
-        if ((!place || !place.btn.isConnected) && !(run.mid === mid && run.state !== 'hidden')) {
-          host.toast && host.toast(!line ? 'It is on. It shows as soon as the widget has something to say.'
-            : line.runway && run.mid !== mid && run.mid ? 'It is on, but another widget already uses the free part of the header.'
-              : 'It is on, but the header has no room for it right now.');
-        }
+        lineFound(mid);
       }, function (err) {
         if (gen !== curGen() || sessGen !== curSessionGen()) return;
         var full = errCode(err) === 'bar_full';
@@ -6905,16 +6913,83 @@
       });
     }
 
+    // It has just been turned on for this window. When there is nothing to be seen of it, say why.
+    function lineFound(mid) {
+      var place = lineBtns.get(mid), it = barItem(mid), line = it && lineDoc(it);
+      if (!it || !host.toast || (!lineAway && ((place && place.btn.isConnected) || (run.mid === mid && run.state !== 'hidden')))) return;
+      host.toast(!line ? 'It is on. It shows as soon as the widget has something to say.'
+        : lineAway ? 'It is on. The header shows it when you leave this chat.'
+          : line.runway && run.mid !== mid && run.mid ? 'It is on, but another widget already uses the free part of the header.'
+            : 'It is on, but the header has no room for it right now.');
+    }
+
+    function lineMobile(mid) {
+      var ask = lineAsks.get(mid), it = barItem(mid);
+      return ask ? ask.want : !!it && it.mobile === true;
+    }
+
+    // "Show on mobile", from the card or from the widget's menu. Only the Owner has it: a line has no field for it, and saving
+    // one leaves it alone. The switch turns at once. Whoever presses it again meanwhile gets what they pressed last.
+    function lineSetMobile(mid, on, fromMenu) {
+      var ask = lineAsks.get(mid), again = !!ask;
+      if (!ask) lineAsks.set(mid, ask = {});
+      Object.assign(ask, { want: on, menu: !!fromMenu, again: again });
+      if (!again) lineAskMobile(mid, ask);
+      if (lineCard) linePaintMobile();
+    }
+
+    function lineAskMobile(mid, ask) {
+      var on = ask.want, gen = curGen(), sessGen = curSessionGen(), left = function () { return gen !== curGen() || sessGen !== curSessionGen() || lineAsks.get(mid) !== ask; };
+      ask.again = false;
+      host.api('PATCH', '/api/v1/atrium/bar/' + mid, { mobile: on }).then(function (data) {
+        if (left()) return;
+        if (ask.again) { lineAskMobile(mid, ask); return; }
+        lineAsks.delete(mid);
+        applyBar(data && data.bar);
+        barNews();
+        if (on && !lineWide()) lineFound(mid);                               // at a desk the switch itself has said it, unless it was the menu
+        else if (barItem(mid) && (ask.menu || !lineWide()) && host.toast) {
+          host.toast(on ? 'It shows on mobile as well.' : 'It no longer shows on mobile.' + (ask.menu ? '' : ' The widget\u2019s own menu brings it back.'));
+        }
+      }, function (err) {
+        if (left()) return;
+        lineAsks.delete(mid);
+        if (lineCard) linePaintMobile();
+        host.toast && host.toast(errCode(err) === 'bar_off' ? 'This widget is no longer in the header bar.' : errMessage(err, 'Could not update the header bar.'), 'bad');
+        fetchBar();
+      });
+    }
+
     // --- 2. Room ---
 
+    // The first row of the header in layout px: where its free part begins and ends, how high it lies, and whether the tabs have
+    // a row of their own below it (up to 960 px). In front of the free part are the name and, if they are in this row, the tabs.
+    // These fill the row, so that whatever comes after them stands at its other end.
+    function lineFirstRow(tb) {
+      var box = tb.getBoundingClientRect(), zoom = box.width / tb.offsetWidth, search = doc.getElementById('qs-open');
+      var next = barEl && barEl.isConnected ? barEl : search, at = next.getBoundingClientRect(), mid = search.getBoundingClientRect();
+      var row = { start: 0, end: (at.left - box.left) / zoom, top: (mid.top - box.top) / zoom, height: mid.height / zoom, two: false }, past = false;
+      for (var n = tb.firstElementChild; n && n !== next; n = n.nextElementSibling) {
+        if (n === lineBox || (runFig && n === runFig.box)) continue;
+        var r = n.getBoundingClientRect(), tabs = n.classList.contains('tabs');
+        if (!(r.width > 0)) continue;
+        if (r.top >= at.bottom || r.bottom <= at.top) row.two = row.two || tabs;
+        else if (past) row.start += r.width / zoom + TABS_GAP;
+        else { row.start = Math.max(row.start, (r.left - box.left) / zoom + (tabs ? tabsSpan(n, r, zoom) : r.width / zoom)); past = tabs; }
+      }
+      return row;
+    }
+
     // The search box gives way only to the window, the pinned apps and the list of widgets, never to text or badges, so
-    // nothing moves while time passes or messages arrive. Open widgets do not count either.
+    // nothing moves while time passes or messages arrive. Open widgets do not count either. With the tabs in a row of their
+    // own atrium.css says how wide it is.
     function lineTightNow(tb) {
+      if (root.innerWidth < 960) return false;
       var curated = visibleCuratedEntries();
       var nav = tb.querySelector('.tabs');
       var tabs = nav ? Array.from(nav.querySelectorAll('.tab')).filter(function (t) { return t.getClientRects().length; }) : [];
       lineFonts = lineFonts || !doc.fonts || doc.fonts.status === 'loaded';       // later fonts are not the header's
-      var lines = bar.items.filter(function (it) { var line = lineDoc(it); return !(line && line.runway && !line.frames.length); });      // not for a figure alone
+      var lines = lineItems().filter(function (it) { var line = lineDoc(it); return !(line && line.runway && !line.frames.length); });      // not for a figure alone
       var key = [root.innerWidth, curated.length, lines.map(function (it) { return it.message_id; }).join(), tabs.length, lineFonts].join('/');
       if (key === lineTight.key) return lineTight.on;
       if (!lines.length) { lineTight = { key: key, on: false }; return false; }
@@ -6962,10 +7037,14 @@
     }
 
     // Called after every change that can give or take room, or change what is on. redraw: the lines themselves changed.
-    function lineSync(redraw) {
-      var tb = bar.items.length && isOwnerRole() && lineMq() ? lineTopbar() : null;
-      if (!tb || !(tb.offsetWidth > 0)) { removeLine(); return; }
-      syncLineWidgetRefs(false);
+    // again: so may what they read from other widgets.
+    function lineSync(redraw, again) {
+      var shown = lineItems(), ids = shown.map(function (it) { return it.message_id; }).join(), tb = ids ? lineTopbar() : null, back = lineAway;
+      lineAway = !!tb && !(tb.offsetWidth > 0);
+      if (!lineAway && lineMissed) { lineMissed = false; again = true; }
+      syncLineWidgetRefs(!!again);
+      if (!tb) { removeLine(); return; }
+      if (lineAway) { lineRest(tb); return; }
       if (!lineBox || !lineBox.isConnected) {
         lineBox = makeNode(doc, 'div', { id: 'atrium-line', class: 'atrium-line', role: 'group', 'aria-label': 'From your widgets' });
         lineProbe = makeNode(doc, 'div', { class: 'atrium-line is-probe', 'aria-hidden': 'true' });
@@ -6975,16 +7054,24 @@
       }
       if (!ro && !rowMo) watchRow(tb);
       lineSearchIcon(tb, lineTightNow(tb));
-      var nav = tb.querySelector('.tabs'), next = barEl && barEl.isConnected ? barEl : doc.getElementById('qs-open');
-      var zoom = tb.getBoundingClientRect().width / tb.offsetWidth;
-      var gain = nav ? parseFloat(root.getComputedStyle(nav).marginRight) || 0 : 0;
-      var free = Math.floor((rowRoom() || 0) + gain - (next === barEl ? barEl.offsetWidth + 8 : 0));
-      lineBox.style.right = Math.round(tb.clientWidth - (next.getBoundingClientRect().left - tb.getBoundingClientRect().left) / zoom + 8) + 'px';
-      if (redraw || free !== lineFree || lineAlone !== !barEl) { lineFree = free; lineDraw(); }
+      var row = lineFirstRow(tb), free = Math.round(row.end - row.start) - (row.two ? 2 : 3) * TABS_GAP;      // tabs beside it get one more
+      lineBox.style.right = Math.round(tb.clientWidth - row.end + TABS_GAP) + 'px';
+      lineBox.style.top = row.top + row.height / 2 - 20 + 'px';
+      if (redraw || back || free !== lineFree || ids !== lineIds || lineAlone !== !barEl) { lineFree = free; lineIds = ids; lineDraw(); }
       else {
         runSync();
         linePlaceCard();
       }
+    }
+
+    // A chat that fills a phone hides the header, and so does the keyboard there. Meanwhile nothing runs, and afterwards
+    // everything is where it was.
+    function lineRest(tb) {
+      lineClose(false);
+      root.clearTimeout(lineTimer);
+      lineTimer = 0;
+      runSync();
+      if (!ro && !rowMo) watchRow(tb);
     }
 
     // --- 3. Drawing ---
@@ -6992,7 +7079,7 @@
     // What every widget would show now, in its three sizes.
     function lineViews(now) {
       var out = [];
-      bar.items.forEach(function (it) {
+      lineItems().forEach(function (it) {
         var line = lineDoc(it), frame = line && lineFrameAt(line, now);
         if (!frame) return;
         out.push({ it: it, line: line, frame: frame, forms: lineForms(frame) });
@@ -7160,7 +7247,7 @@
     }
 
     function lineDraw() {
-      if (!lineBox) return;
+      if (!lineBox || lineAway) return;
       // Taking a button away in the middle of a press would lose its click.
       if (lineBox.querySelector('.atrium-line-item:active')) {
         if (!lineHeld) lineHeld = root.setTimeout(function () { lineHeld = 0; lineDraw(); }, 150);
@@ -7266,7 +7353,8 @@
     function lineArm(now) {
       root.clearTimeout(lineTimer);
       lineTimer = 0;
-      if (!lineBox || doc.hidden || !(lineCard || bar.items.some(function (it) { var line = lineDoc(it); return !!line && line.frames.length > 0; }))) return;
+      var shown = lineItems();
+      if (!lineBox || lineAway || doc.hidden || !(lineCard || shown.some(function (it) { var line = lineDoc(it); return !!line && line.frames.length > 0; }))) return;
       var quick = false, wait = 5000;
       var look = function (pieces) { quick = quick || pieces.some(function (p) { return p.clock === 'hms' || p.count; }); };
       lineBtns.forEach(function (c) {
@@ -7276,7 +7364,7 @@
       });
       if (lineCard) lineCard.texts.forEach(function (s) { look(s.pieces); });
       wait = Math.min(wait, quick ? 1000 - now % 1000 : 60000 - now % 60000);
-      bar.items.forEach(function (it) {
+      shown.forEach(function (it) {
         var line = lineDoc(it);
         if (!line) return;
         line.frames.forEach(function (f) { if (f.from > now) wait = Math.min(wait, f.from - now); });
@@ -7286,7 +7374,7 @@
     }
 
     function lineTick() {
-      if (!lineBox) return;
+      if (!lineBox || lineAway) return;
       var now = Date.now();
       if (lineShapeOf(lineViews(now), now) !== lineShape) { lineDraw(); return; }
       lineBtns.forEach(function (c) {
@@ -7320,24 +7408,30 @@
       var title = makeNode(doc, 'h3');
       var note = makeNode(doc, 'span', figure ? { class: 'atrium-line-now', role: 'status' } : null);
       var open = makeNode(doc, 'button', { type: 'button', class: 'atrium-line-open', text: 'Open', onclick: function () { lineOpenWidget(barItem(mid)); } });
-      var off = makeNode(doc, 'button', { type: 'button', text: 'Remove from header bar', onclick: function () {
+      var small = makeNode(doc, 'button', { type: 'button', role: 'switch', class: 'atrium-line-mobile', onclick: function () { lineSetMobile(mid, !lineMobile(mid)); } }, [
+        makeNode(doc, 'span', { text: 'Show on mobile' }), makeNode(doc, 'span', { class: 'notify-switch', 'aria-hidden': 'true' }),
+      ]);
+      var off = makeNode(doc, 'button', { type: 'button', class: 'atrium-line-off', text: 'Remove from header bar', onclick: function () {
         lineClose(true);
         lineSwitch(mid, false);
       } });
+      var shut = makeNode(doc, 'button', { type: 'button', class: 'atrium-line-shut', 'aria-label': 'Close', onclick: function () { lineClose(true); } }, [makeCloseSvg(doc, 16)]);      // on a sheet
       // Words: what they are about, their rows, and how old they are. A figure: what it can do, drawn with its own poses.
       var el = makeNode(doc, 'div', { id: 'atrium-line-card', class: 'atrium-pop is-line' + (figure ? ' is-figure' : ''), role: 'dialog', tabindex: '-1' }, figure ? [
-        makeNode(doc, 'div', { class: 'atrium-line-head' }, [title, note]),
+        makeNode(doc, 'div', { class: 'atrium-line-head' }, [title, note, shut]),
         acts,
         rows,
-        makeNode(doc, 'div', { class: 'atrium-line-foot' }, [open, off]),
+        makeNode(doc, 'div', { class: 'atrium-line-foot' }, [small, open, off]),
       ] : [
-        makeNode(doc, 'div', { class: 'atrium-line-head' }, [ico, title, open]),
+        makeNode(doc, 'div', { class: 'atrium-line-head' }, [ico, title, open, shut]),
         rows,
-        makeNode(doc, 'div', { class: 'atrium-line-foot' }, [note, off]),
+        makeNode(doc, 'div', { class: 'atrium-line-foot' }, [note, small, off]),
       ]);
-      lineCard = { mid: mid, figure: !!figure, el: el, rows: rows, acts: acts, ico: ico, title: title, note: note, icon: null, texts: [], held: 0 };
+      lineCard = { mid: mid, figure: !!figure, el: el, rows: rows, acts: acts, ico: ico, title: title, note: note, small: small, icon: null, texts: [], held: 0 };
       stageHost().appendChild(el);
       linePaintCard(now);
+      syncScrim();
+      syncSheetScrollLock();
       runHold();
       lineCardEvents('addEventListener');
       (acts.firstChild || open).focus({ preventScroll: true });
@@ -7364,6 +7458,8 @@
       root.clearTimeout(card.held);
       lineCardEvents('removeEventListener');
       card.el.remove();
+      syncScrim();
+      syncSheetScrollLock();
       if (hung) {
         hung.btn.setAttribute('aria-expanded', 'false');
         hung.btn.removeAttribute('aria-controls');
@@ -7378,6 +7474,7 @@
     function lineOutside(ev) {
       var t = ev.target;
       if (!lineCard || !t || lineCard.el.contains(t) || (lineBox && lineBox.contains(t)) || (runFig && runFig.box.contains(t))) return;
+      if (t === scrimEl) return;                                             // its own click closes the sheet, so the tap goes no further
       if (ev.type === 'focusin' && t === doc.body) return;
       lineClose(false);
     }
@@ -7400,7 +7497,7 @@
       ev.preventDefault();
       ev.stopPropagation();
       if (k === 'Tab') return;
-      var btns = Array.from(lineCard.el.querySelectorAll('button')), idx = btns.indexOf(doc.activeElement), down = k === 'ArrowDown' || k === 'ArrowRight';
+      var btns = Array.from(lineCard.el.querySelectorAll('button')).filter(function (b) { return b.getClientRects().length; }), idx = btns.indexOf(doc.activeElement), down = k === 'ArrowDown' || k === 'ArrowRight';
       var next = k === 'Home' ? 0 : k === 'End' ? btns.length - 1 : lineCard.figure && !flat ? lineCardRow(btns, idx, down)
         : down ? (idx + 1) % btns.length : (idx <= 0 ? btns.length : idx) - 1;
       btns[next].focus({ preventScroll: true });
@@ -7420,6 +7517,8 @@
       return best;
     }
 
+    function linePaintMobile() { lineCard.small.setAttribute('aria-checked', String(lineMobile(lineCard.mid))); }
+
     // Rows are kept and only their text changes, so neither the focus nor a press gets lost.
     function linePaintCard(now) {
       var card = lineCard, cell = lineCardCell();
@@ -7437,6 +7536,7 @@
       card.el.setAttribute('aria-label', title);
       cell.btn.setAttribute('aria-expanded', 'true');
       cell.btn.setAttribute('aria-controls', card.el.id);
+      linePaintMobile();
       var list = lineRows(view.line, now);
       var leads = list.some(function (r) { return r.lead; });
       list.forEach(function (r, i) {
@@ -7490,9 +7590,11 @@
     function linePlaceCard() {
       var cell = lineCardCell(), card = lineCard;
       if (!cell || !cell.btn.isConnected) return;
-      if (!card.figure) { positionPopover(card.el, cell.btn, true); return; }
-      if (card.wide !== root.innerWidth) { card.wide = root.innerWidth; card.spot = cell.btn.getBoundingClientRect(); }
-      positionPopover(card.el, { getBoundingClientRect: function () { return card.spot; } }, 'middle');
+      if (card.figure) {
+        if (card.wide !== root.innerWidth) { card.wide = root.innerWidth; card.spot = cell.btn.getBoundingClientRect(); }
+        positionPopover(card.el, { getBoundingClientRect: function () { return card.spot; } }, 'middle');
+      } else positionPopover(card.el, cell.btn, true);
+      syncSheetScrollLock();
     }
 
     function lineOpenWidget(it) {
@@ -7535,23 +7637,25 @@
     // Its strip lies over the header between the last tab and the first line, app or the search box. Words come first: the
     // lines have taken their room when this is measured. Nothing in the header ever moves for a figure.
     function runSync() {
-      var tb = lineBox && lineTopbar(), it = null, left = 0, width = 0;
-      if (tb) it = bar.items.find(function (i) { var l = lineDoc(i); return !!(l && l.runway); }) || null;
+      var tb = lineBox && lineTopbar(), it = null, left = 0, width = 0, row = null;
+      if (tb) it = lineItems().find(function (i) { var l = lineDoc(i); return !!(l && l.runway); }) || null;
       if (!it) { runDrop(); return; }
       var line = lineDoc(it), pack = runPacks.get(line.runway.sha) || null;
       if (pack) runAsked = null;
       else {
-        runFetch(it.message_id, line.runway.sha);
+        if (!lineAway) runFetch(it.message_id, line.runway.sha);
         pack = run.mid === it.message_id ? runPack : null;                   // the one from before stays until the new one is here
       }
-      if (pack && tb.offsetWidth > 0) {                                      // a header that is not shown has no room
-        var nav = tb.querySelector('.tabs'), box = tb.getBoundingClientRect(), zoom = box.width / tb.offsetWidth;
-        var next = lineBox.firstElementChild || (barEl && barEl.isConnected ? barEl : doc.getElementById('qs-open'));
-        if (nav) left = (nav.getBoundingClientRect().left - box.left) / zoom + tabsSpan(nav, nav.getBoundingClientRect(), zoom);
-        left = Math.ceil(left) + RUN.gap;
-        width = Math.max(0, Math.floor((next.getBoundingClientRect().left - box.left) / zoom) - RUN.gap - left);
+      if (pack && !lineAway) {                                               // a header that is not on show has no room
+        var box = tb.getBoundingClientRect(), zoom = box.width / tb.offsetWidth, words = lineBox.firstElementChild;
+        row = lineFirstRow(tb);
+        var gap = row.two ? RUN.near : RUN.gap, end = words ? (words.getBoundingClientRect().left - box.left) / zoom : row.end;
+        left = Math.ceil(row.start) + gap;
+        width = Math.max(0, Math.floor(end) - gap - left);
       }
-      run = { mid: it.message_id, width: width, state: !pack || width < Math.max(RUN.still, pack.data.size[0]) ? 'hidden' : width < RUN.roam ? 'still' : 'roam' };
+      // Resize can place the card before the strip settles. Measure again when the strip changes, not when the figure walks.
+      if (lineCard && lineCard.figure && (run.left !== left || run.width !== width)) lineCard.wide = 0;
+      run = { mid: it.message_id, left: left, width: width, state: !pack || width < Math.max(RUN.still, pack.data.size[0]) ? 'hidden' : width < RUN.roam ? 'still' : 'roam' };
       runPack = pack;
       runReport();
       if (run.state === 'hidden') { runHide(); return; }
@@ -7565,6 +7669,10 @@
         runShown = shown;
         runFig.show(Object.assign({}, pack.data, { sha: pack.sha, mode: line.runway.mode }), runName(it, line));
       }
+      // Above a row of tabs it stands level with the icons beside it, not on the tabs.
+      runFig.box.classList.toggle('is-row', row.two);
+      runFig.box.style.top = row.two ? row.top + 'px' : '';
+      runFig.box.style.height = row.two ? row.height + 'px' : '';
       runFig.place(left, width, run.state === 'roam');
       runFig.pause(!!doc.hidden);
       runFoot = box.bottom + 40 * zoom;
@@ -7616,7 +7724,12 @@
       runCell = { btn: runFig.btn, view: null };
       runFig.btn.setAttribute('aria-haspopup', 'dialog');
       runFig.btn.setAttribute('aria-expanded', 'false');
-      runFig.btn.addEventListener('click', function () { linePress(run.mid, true); });
+      var finger = false;
+      runFig.btn.addEventListener('pointerdown', function (ev) { finger = ev.pointerType !== 'mouse'; });
+      runFig.btn.addEventListener('click', function (ev) {
+        linePress(run.mid, true);
+        if (finger && ev.detail > 0 && lineCard) runFig.touch(runAt(ev));
+      });
       runFig.btn.addEventListener('keydown', function (ev) {
         if (ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey || ['ArrowLeft', 'ArrowRight', 'Home', 'End'].indexOf(ev.key) === -1) return;
         ev.preventDefault();
@@ -7651,7 +7764,7 @@
 
     function runDrop() {
       runHide();
-      run = { mid: 0, state: 'hidden', width: 0 };
+      run = { mid: 0, state: 'hidden', left: 0, width: 0 };
       runPack = runAsked = null;
       runShown = '';
       if (runFig) {
@@ -7667,12 +7780,17 @@
       if (runFig) runFig.hold(arranging || !!(lineCard && lineCard.figure) || (runFig.btn === doc.activeElement && runFig.btn.matches(':focus-visible')));
     }
 
-    // Only the header and a little below it count. Everywhere else the pointer costs one comparison.
+    // Only the header and a little below it count. Everywhere else the pointer costs one comparison. Only a mouse is ever near:
+    // a finger is on it or gone, and nothing says when it has left.
     function runPointer(ev) {
       if (run.state === 'hidden') return;
-      if (ev.type !== 'pointermove' || ev.pointerType === 'touch' || ev.clientY > runFoot) { runFig.point(null); return; }
+      runFig.point(ev.type !== 'pointermove' || ev.pointerType !== 'mouse' || ev.clientY > runFoot ? null : runAt(ev));
+    }
+
+    // Where in its strip that was.
+    function runAt(ev) {
       var box = runFig.box.getBoundingClientRect();
-      runFig.point((ev.clientX - box.left) * runFig.box.offsetWidth / (box.width || 1));
+      return (ev.clientX - box.left) * runFig.box.offsetWidth / (box.width || 1);
     }
 
     // The badges on the Chats tab count what waits for the reader: messages that mention them and questions to them. The figure
@@ -7690,7 +7808,7 @@
     // How it stands in this window, for the widget: it may say why there is nothing to see.
     function runState(mid) {
       var it = barItem(mid), line = it && lineDoc(it), mine = run.mid === mid;
-      return { on: !!it, state: mine ? run.state : 'hidden', width: run.width, taken: !!it && !mine && run.mid > 0,
+      return { on: !!it, mobile: !!it && it.mobile === true, state: mine ? run.state : 'hidden', width: run.width, taken: lineHere(it) && !mine && run.mid > 0,
         mode: (line && line.runway && line.runway.mode) || 'auto', label: (line && line.runway && line.runway.label) || '' };
     }
 
@@ -7783,6 +7901,8 @@
       barFetching = barAgain = false;
       lineSeq += 1;
       lineTight = { key: '', on: false };
+      lineAsks.clear();
+      lineAway = lineMissed = false;
       removeLine();
     }
 
@@ -7967,7 +8087,7 @@
     function onWidgetEvent(d) {
       if (!d) return;
       var mid = Number(d.message_id);
-      if (isOwnerRole() && lineMq() && mid > 0 && !d.record_op && typeof d.quick_listed !== 'boolean') {
+      if (isOwnerRole() && mid > 0 && !d.record_op && typeof d.quick_listed !== 'boolean') {
         lineWatchRefs.forEach(function (ref) {
           if (ref.targetMid === mid || ref.barMid === mid) fetchLineWidget(ref.targetMid, ref.barMid);
         });
@@ -8020,6 +8140,7 @@
     function fromWidget(action, info) {
       if (!info) return;
       if (action === 'line') { if (isOwnerRole()) lineSwitch(Number(info.mid), !!info.on); return; }
+      if (action === 'mobile') { if (isOwnerRole()) lineSetMobile(Number(info.mid), !!info.on, true); return; }
       if (info.remote && !isOwnerRole()) return;
       var run = function () {
         if (action === 'pin') {
@@ -8223,6 +8344,7 @@
           }
           positionPopover(p.el, p.anchor);
         }
+        linePlaceCard();
         syncScrim();
         syncPopoverKeyListener();
         syncModalFallbackIsolation();
@@ -8249,6 +8371,7 @@
         }
         if (pk.el) positionPopover(pk.el, pk.anchor);
       }
+      linePlaceCard();
       syncScrim();
       syncSheetScrollLock();
       if (barEl) scheduleRender();
@@ -8258,9 +8381,9 @@
         var pk = popStack[k];
         if (pk.el) positionPopover(pk.el, pk.anchor);
       }
+      linePlaceCard();
       syncScrim();
       syncSheetScrollLock();
-      linePlaceCard();
     }
     function onFedOrgState(ev) {
       var det = ev && ev.detail;
@@ -8304,7 +8427,7 @@
       if (k === 'rt') return onRuntimes(a);
       if (k === 'act') return fromWidget(a, b);
       if (k === 'line') return lineFromWidget(a);
-      if (k === 'pin') return a && a.line ? !!barItem(a.line) : a && a.lines ? lineMq() : isPinned(a);
+      if (k === 'pin') return a && a.line ? !!barItem(a.line) : a && a.mobile ? lineMobile(Number(a.mobile)) : isPinned(a);
       if (k === 'iconFor') return iconFor(a);
       if (k === 'open') return isOverlayOpen();
       if (k === 'esc') return handleEscape();

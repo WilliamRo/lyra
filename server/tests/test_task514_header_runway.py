@@ -305,7 +305,7 @@ class Task514FigureE2E(_Runway, t485._Links):
     c.eval(FAST)
     self.show(c, mid)
     self.assertEqual(self.frame(c, 'Figure', '[LyraWidget.features.headerRunway, Object.isFrozen(LyraWidget.island), Object.keys(LyraWidget.island).join()]'), [2, True, 'set,clear,onRunway'])
-    off = {'on': False, 'state': 'hidden', 'width': 0, 'taken': False, 'mode': 'auto', 'label': ''}
+    off = {'on': False, 'mobile': False, 'state': 'hidden', 'width': 0, 'taken': False, 'mode': 'auto', 'label': ''}
     self.assertEqual(self.frame(c, 'Figure', '__boot'), {'on': False, 'runway': off})
     self.assertEqual(self.frame(c, 'Figure', 'told'), [off])
     self.assertIsNone(c.eval("document.getElementById('atrium-runway')"))
@@ -407,7 +407,7 @@ class Task514FigureE2E(_Runway, t485._Links):
     self.key(c, 'Enter')
     c.wait_for("!!document.getElementById('atrium-line-card')", timeout=5)
     self.assertEqual(c.eval(CARD)['at'], 'Walk')
-    for key, want in (('Tab', 'Walk'), ('ArrowRight', 'Nod'), ('ArrowRight', 'Sleep'), ('ArrowDown', 'Remove from header bar'), ('ArrowLeft', 'Open'), ('ArrowUp', 'Walk'),
+    for key, want in (('Tab', 'Walk'), ('ArrowRight', 'Nod'), ('ArrowRight', 'Sleep'), ('ArrowDown', 'Show on mobile'), ('ArrowDown', 'Remove from header bar'), ('ArrowLeft', 'Open'), ('ArrowUp', 'Show on mobile'), ('ArrowUp', 'Nod'), ('ArrowLeft', 'Walk'),
                       ('ArrowUp', 'Open'), ('ArrowDown', 'Walk'), ('ArrowLeft', 'Remove from header bar'), ('Home', 'Walk'), ('End', 'Remove from header bar'), ('ArrowRight', 'Walk')):
       self.key(c, key)
       self.assertEqual(c.eval(CARD)['at'], want, key)
