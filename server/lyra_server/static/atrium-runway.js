@@ -165,10 +165,31 @@
 
     // --- Props, and the scenes they come up in (Task #517) ---
 
+    function brush(v, pen, at) {
+      only(v, ['shape', 'reach', 'aim', 'pressure', 'timing'], at);
+      var last = fig.shapes.length - 1, i = whole(v.shape, 0, last, at + '.shape'), count = pen.strokes.length;
+      if (fig.shapes[i].open || !pen.ms) bad(at + ': needs a closed shape and timed strokes');
+      var out = { shape: i, reach: whole(v.reach, 1, 48, at + '.reach') };
+      if (v.aim != null) {
+        var aim = list(v.aim, 2, 2, at + '.aim').map(function (k) { return whole(k, 0, last, at + '.aim'); });
+        if (aim[0] > aim[1] || (aim[0] <= i && i <= aim[1])) bad(at + '.aim: an ordered range excluding the brush');
+        out.aim = aim;
+      }
+      function rows(key, high, limit) {
+        var here = at + '.' + key;
+        if (v[key] != null) out[key] = list(v[key], count, count, here).map(function (row) {
+          return list(row, 2, high, here).map(function (n) { return whole(n, 1, limit, here); });
+        });
+      }
+      rows('pressure', 24, 16);
+      rows('timing', 2, 20000);
+      return out;
+    }
+
     // A thing beside the figure: drawn like the figure itself, or written stroke by stroke.
     function prop(v, at) {
       var written = !!v && typeof v === 'object' && !Array.isArray(v) && v.strokes != null;
-      only(v, written ? ['size', 'fill', 'width', 'strokes', 'ms', 'back'] : ['size', 'shapes', 'poses', 'loop', 'back'], at);
+      only(v, written ? ['size', 'fill', 'width', 'strokes', 'ms', 'brush', 'back'] : ['size', 'shapes', 'poses', 'loop', 'back'], at);
       var out = { size: size(v.size, [1, 200], [1, 48], at + '.size') }, box = out.size.map(function (n) { return n * grid; });
       if (written) {
         var pen = { open: true };
@@ -178,6 +199,7 @@
         if (pen.width) out.width = pen.width;
         out.strokes = list(v.strokes, 1, 80, at + '.strokes').map(function (s, i) { return outline(s, box, 0, at + '.strokes[' + i + ']', true); });
         if (v.ms != null) out.ms = whole(v.ms, 200, MAX.clipMs, at + '.ms');       // all at once if left out
+        if (v.brush != null) out.brush = brush(v.brush, out, at + '.brush');
       } else {
         out.shapes = shapes(v.shapes, 8, at + '.shapes');
         out.poses = poses(v.poses, 12, out.shapes, box, at + '.poses');
@@ -423,6 +445,77 @@
     return svg;
   }
 
+  // Two edges of a brush mark, in grid units. A nearly stationary nib has no direction yet.
+  function ribbon(line) {
+    var left = [], right = [];
+    function pair(x, y) { return x.toFixed(2) + ' ' + y.toFixed(2); }
+    line.forEach(function (p, i) {
+      var a = line[i - 1] || p, b = line[i + 1] || p, dx = b[0] - a[0], dy = b[1] - a[1];
+      var r = p[2] / (2 * (Math.hypot(dx, dy) || 1));
+      left.push(pair(p[0] - dy * r, p[1] + dx * r));
+      right.push(pair(p[0] + dy * r, p[1] - dx * r));
+    });
+    return left.length < 2 ? '' : 'M' + left.concat(right.reverse()).join('L') + 'Z';
+  }
+
+  // Trace each polyline and its pressure samples on the same distance axis. Cache the finished
+  // strokes once. On every frame only the unfinished one needs a new outline.
+  function brushTrack(prop, grid, fine) {
+    var brush = prop.brush, total = 0, completed = '', next = 0;
+    function ink(line) {
+      if (brush.pressure) return ribbon(line);
+      if (line.length < 2) return '';
+      var points = [];
+      line.forEach(function (v) { points.push(v[0], v[1]); });
+      return curve(points, 0, points.length, fine, true);
+    }
+    var strokes = prop.strokes.map(function (s, i) {
+      var length = 0, distances = [0], widths = brush.pressure ? brush.pressure[i] : [prop.width || grid, prop.width || grid];
+      for (var j = 2; j < s.length; j += 2) {
+        length += Math.hypot(s[j] - s[j - 2], s[j + 1] - s[j - 1]);
+        distances.push(length);
+      }
+      function sample(u) {
+        var at = u * length, k = 1, v = u * (widths.length - 1), n = Math.min(widths.length - 2, Math.floor(v));
+        while (k + 1 < distances.length && distances[k] < at) k++;
+        var t = (at - distances[k - 1]) / (distances[k] - distances[k - 1] || 1);
+        function xy(a) { return s[a - 2] + (s[a] - s[a - 2]) * t; }
+        return [xy(2 * k), xy(2 * k + 1), widths[n] + (widths[n + 1] - widths[n]) * (v - n)];
+      }
+      var fractions = distances.map(function (d) { return d / (length || 1); });
+      if (brush.pressure) {
+        widths.forEach(function (_, k) { fractions.push(k / (widths.length - 1)); });
+        fractions = Array.from(new Set(fractions)).sort(function (a, b) { return a - b; });
+      }
+      var points = fractions.map(sample), time = brush.timing ? brush.timing[i] : [length || 1, 12 * grid], start = total;
+      total += time[0] + time[1];
+      return { from: start, end: start + time[0], till: total, points: points, full: ink(points),
+        trace: function (u) {
+          var p = sample(u), line = points.filter(function (_, k) { return fractions[k] < u; });
+          return { tip: p, path: ink(line.concat([p])) };
+        } };
+    });
+    return function (share) {
+      // Approach the first stroke from the authored pose without a snap.
+      var lead = Math.min(.05, 180 / prop.ms);
+      if (share < lead) return { tip: strokes[0].points[0], path: '', weight: ease(share / lead) };
+      var t = Math.min(1, (share - lead) / (1 - lead)) * total;
+      if (next && t < strokes[next - 1].end) { completed = ''; next = 0; }
+      while (next < strokes.length && t >= strokes[next].end) completed += strokes[next++].full;
+      var here = strokes[next], last = strokes[next - 1];
+      if (here && t >= here.from) {
+        var fraction = (t - here.from) / (here.end - here.from);
+        var part = here.trace(brush.timing ? ease(fraction) : fraction);
+        return { tip: part.tip, path: completed + part.path };
+      }
+      // Between two strokes lift the nib without depositing any ink.
+      var a = last.points[last.points.length - 1], b = here ? here.points[0] : a;
+      var u = ease((t - last.end) / (last.till - last.end));
+      var lift = here ? 3 * grid * Math.sin(Math.PI * u) : 0;
+      return { path: completed, tip: [a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1]) - lift], weight: here ? 1 : 1 - u };
+    };
+  }
+
   // === 3. The way of a prop ===
 
   // How fast a value changes at each of its points, coming in and going out. The way is smooth, never swings past a point where
@@ -527,8 +620,54 @@
 
     // === 4.1 On the screen ===
 
+    var aimed = [], guided = [];
+
+    // Deform a closed outline from its root (the seam between its first and last points)
+    // to the current nib. Only the rendered paths change, never the pose used for the next clip.
+    function guide(brush, tx, ty, weight, grid) {
+      var i = brush.shape, a = cuts[i], b = cuts[i + 1] - 2;
+      var ox = (now[a] + now[b]) / 2, oy = (now[a + 1] + now[b + 1]) / 2;
+      var dx = tx - ox, dy = ty - oy, span = Math.hypot(dx, dy), limit = brush.reach * grid;
+      if (!weight || span > limit || span < .01) return;
+      // A short reach bends more. Retain the authored root width and taper to the nib.
+      var width = Math.min(4 * grid, Math.hypot(now[b] - now[a], now[b + 1] - now[a + 1])) || grid;
+      var bow = Math.min(16 * grid, Math.sqrt(Math.max(0, limit * limit - span * span)) * .61) * Math.min(1, span / (8 * grid));
+      var nx = -dy / span, ny = dx / span, line = [];
+      var near = Math.min(7.6 * grid, nx * bow * .74), far = Math.min(10.65 * grid, nx * bow * .97);
+      // Blend to the authored spine at either end of the track.
+      function spine(f, axis) {
+        var p = f * (b - a) / 4, k = Math.floor(p), l = a + 2 * k + axis, r = b - 2 * k + axis;
+        return ((now[l] + now[r]) * (1 - p + k) + (now[l + 2] + now[r - 2]) * (p - k)) / 2;
+      }
+      for (var j = 0; j <= 24; j++) {
+        var u = j / 24, v = 1 - u, bend = 3 * u * v * bow;
+        var px = ox + dx * u + 3 * u * v * (near * v + far * u);
+        var py = oy + dy * u + ny * bend - 7 * u * u * v * grid;
+        line.push([px * weight + (1 - weight) * spine(u, 0),
+                   py * weight + (1 - weight) * spine(u, 1),
+                   width * (1 - .19 * u) * Math.min(1, 6 * v)]);
+      }
+      paths[i].setAttribute('d', ribbon(line));
+      guided.push(i);
+      if (!brush.aim) return;
+      var first = brush.aim[0], end = brush.aim[1], cx = 0, cy = 0, count = 0;
+      for (var k = cuts[first]; k < cuts[first + 1]; k += 2) { cx += now[k]; cy += now[k + 1]; count++; }
+      cx /= count;
+      cy /= count;
+      var angle = Math.max(-19, Math.min(19, (ty - cy) / grid * (tx < cx ? -1.2 : 1.2))) * weight;
+      var follow = 'rotate(' + angle.toFixed(2) + ' ' + cx + ' ' + cy + ')';
+      for (var m = first; m <= end; m++) {
+        paths[m].setAttribute('transform', follow);
+        aimed.push(paths[m]);
+      }
+    }
+
     function paint(t) {
-      if (dirty) paths.forEach(function (path, k) { path.setAttribute('d', curve(now, cuts[k], cuts[k + 1], fine, data.shapes[k].open)); });
+      while (aimed.length) aimed.pop().removeAttribute('transform');
+      function draw(path, k) { path.setAttribute('d', curve(now, cuts[k], cuts[k + 1], fine, data.shapes[k].open)); }
+      if (dirty) paths.forEach(draw);
+      else guided.forEach(function (k) { draw(paths[k], k); });
+      guided.length = 0;
       dirty = false;
       btn.style.transform = 'translateX(' + (x - lo).toFixed(2) + 'px)';
       var turned = flip === 1 ? '' : 'scaleX(' + flip.toFixed(3) + ')';
@@ -669,7 +808,10 @@
       var prop = data.props[name], grid = data.grid || 1, drawn = prop.poses && flatten(prop.poses), size = prop.size;
       var out = sheet(doc, [0, 0].concat(size), grid, inks(prop)), node = out.svg, origin = scene.x, d = scene.d, fade = prop.strokes ? FADE_WRITTEN : FADE;
       var at = spot.concat(0), on = null, left = 0, look = '', points = drawn && drawn.poses.rest.slice(), was = [], aim = [], to = null, since = 0;
-      var long = prop.strokes && prop.strokes.map(length), all = long && long.reduce(function (a, b) { return a + b; }, 0), said = '';
+      var long = !prop.brush && prop.strokes && prop.strokes.map(length), all = long && long.reduce(function (a, b) { return a + b; }, 0), said = '';
+
+      var track = prop.brush && brushTrack(prop, grid, fine), mark = null;
+      if (track && prop.brush.pressure) out.paths[0].removeAttribute('data-open');
 
       function length(s) { for (var sum = 12 * grid, i = 2; i < s.length; i += 2) sum += Math.hypot(s[i] - s[i - 2], s[i + 1] - s[i - 1]); return sum; }   // 12 px for lifting the pen
 
@@ -678,6 +820,12 @@
 
       // What has been written up to a share of the whole, the last stroke as far as the pen has got.
       function write(share) {
+        if (track) {
+          mark = track(share);
+          mark.finished = share >= 1;
+          if (mark.path !== said) out.paths[0].setAttribute('d', said = mark.path);
+          return;
+        }
         var rest = share * all, done = [];
         for (var i = 0; i < long.length && rest > 0; i++) {
           var s = prop.strokes[i];
@@ -722,7 +870,7 @@
           else if (to) mix(was, drawn.poses[to], ease((t - since) / POSE_MS), points);
           if (to) draw();
           if (typeof to === 'string' && t - since >= POSE_MS) to = null;
-          if (prop.ms) write((t - me.born) / prop.ms);
+          if (prop.ms && !(track && mark && mark.finished)) write((t - me.born) / prop.ms);
           return !!on || !!to || !!left || t - me.born < Math.max(prop.ms || 0, FADE);
         },
         paint: function (t) {
@@ -731,6 +879,10 @@
           var next = 'translate(' + px.toFixed(2) + 'px, ' + (-at[1]).toFixed(2) + 'px)' + (d > 0 ? '' : ' scaleX(-1)') + (at[2] ? ' rotate(' + at[2].toFixed(1) + 'deg)' : '');
           if (next !== look) node.style.transform = look = next;
           node.style.opacity = shade.toFixed(3);
+          if (mark && !left && d === 1 && flip === 1 && !at[2] && t - me.born < prop.ms) {
+            guide(prop.brush, (origin + at[0] - x) * grid + mark.tip[0],
+              (data.size[1] - size[1] - at[1]) * grid + mark.tip[1], mark.weight == null ? 1 : mark.weight, grid);
+          }
         },
         born: t,
       };
@@ -1046,6 +1198,7 @@
       btn.style.width = data.size[0] + 'px';
       btn.style.height = data.size[1] + 'px';
       paths = lay(doc, svg, data.grid || 1, data.shapes);
+      guided.length = aimed.length = 0;
       turns.clear();
       round = 0;
       if (!was) {

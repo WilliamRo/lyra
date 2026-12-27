@@ -511,10 +511,31 @@ def _mode(value, clips, where):
 
 # --- 1.2 What is there only for a while: props, and the scenes they come up in (Task #517) ---
 
-def _prop(value, grid, where):
+def _brush(value, shapes, pen, where):
+  """A flexible shape that follows the nib, with optional stroke weights and timing."""
+  _only(value, ('shape', 'reach', 'aim', 'pressure', 'timing'), where)
+  i = _whole(value.get('shape'), 0, len(shapes) - 1, f'{where}.shape')
+  if shapes[i].get('open') or 'ms' not in pen:
+    _bad(f'{where}: needs a closed shape and timed strokes')
+  out = {'shape': i, 'reach': _whole(value.get('reach'), 1, 48, f'{where}.reach')}
+  if value.get('aim') is not None:
+    a, b = [_whole(v, 0, len(shapes) - 1, f'{where}.aim') for v in _list(value['aim'], 2, 2, f'{where}.aim')]
+    if a > b or a <= i <= b:
+      _bad(f'{where}.aim: an ordered range excluding the brush')
+    out['aim'] = [a, b]
+  count = len(pen['strokes'])
+  for key, high, limit in (('pressure', 24, 16), ('timing', 2, 20000)):
+    if value.get(key) is not None:
+      at = f'{where}.{key}'
+      out[key] = [[_whole(v, 1, limit, at) for v in _list(row, 2, high, at)]
+                  for row in _list(value[key], count, count, at)]
+  return out
+
+
+def _prop(value, grid, shapes, where):
   """A thing beside the figure: drawn like the figure itself, or written stroke by stroke."""
   written = isinstance(value, dict) and value.get('strokes') is not None
-  _only(value, ('size', 'fill', 'width', 'strokes', 'ms', 'back') if written else ('size', 'shapes', 'poses', 'loop', 'back'), where)
+  _only(value, ('size', 'fill', 'width', 'strokes', 'ms', 'brush', 'back') if written else ('size', 'shapes', 'poses', 'loop', 'back'), where)
   out = {'size': _size(value.get('size'), (1, 200), (1, 48), f'{where}.size')}
   box = [n * grid for n in out['size']]
   if written:
@@ -524,6 +545,8 @@ def _prop(value, grid, where):
                       for i, s in enumerate(_list(value['strokes'], 1, 80, f'{where}.strokes'))]
     if value.get('ms') is not None:                # all at once if left out
       out['ms'] = _whole(value['ms'], 200, RUNWAY_CLIP_MS, f'{where}.ms')
+    if value.get('brush') is not None:
+      out['brush'] = _brush(value['brush'], shapes, out, f'{where}.brush')
   else:
     out['shapes'] = _shapes(value.get('shapes'), 8, f'{where}.shapes')
     out['poses'] = _poses(value.get('poses'), 12, out['shapes'], box, f'{where}.poses')
@@ -671,7 +694,7 @@ def _runway(value, where):
       _bad(f'{where}.night: needs a clip with the name sleep')
     out['night'] = _hours(value['night'], f'{where}.night')
   if value.get('props') is not None:
-    out['props'] = {name: _prop(prop, grid, f'{where}.props.{name}') for name, prop in _names(value['props'], 96, f'{where}.props').items()}
+    out['props'] = {name: _prop(prop, grid, out['shapes'], f'{where}.props.{name}') for name, prop in _names(value['props'], 96, f'{where}.props').items()}
   if value.get('scenes') is not None:
     out['scenes'] = {name: _scene(scene, clips, out.get('props', {}), f'{where}.scenes.{name}')
                      for name, scene in _names(value['scenes'], 96, f'{where}.scenes').items()}

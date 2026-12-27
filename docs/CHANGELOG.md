@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Stroke tracking in the header (Task #533, no schema change).** A timed written prop can guide a flexible outline
+  as it draws. Optional width profiles, stroke timing and tilt share the same pen position. Include the new
+  `brush` field only when `LyraWidget.features.headerRunway >= 4`.
+
 - **Recurring wakeups (Task #529, schema 73, MCP 1.2.5).** Agents can set daily or weekly schedules
   in a named time zone. By default the latest missed run is eligible for six hours. The Owner can
   review recent runs in `/wakeups`, pause or resume a schedule, and cancel one run or the entire

@@ -304,7 +304,7 @@ class Task514FigureE2E(_Runway, t485._Links):
     c = self.page()
     c.eval(FAST)
     self.show(c, mid)
-    self.assertEqual(self.frame(c, 'Figure', '[LyraWidget.features.headerRunway, Object.isFrozen(LyraWidget.island), Object.keys(LyraWidget.island).join()]'), [3, True, 'set,clear,onRunway'])
+    self.assertEqual(self.frame(c, 'Figure', '[LyraWidget.features.headerRunway, Object.isFrozen(LyraWidget.island), Object.keys(LyraWidget.island).join()]'), [4, True, 'set,clear,onRunway'])
     off = {'on': False, 'mobile': False, 'state': 'hidden', 'width': 0, 'taken': False, 'mode': 'auto', 'label': ''}
     self.assertEqual(self.frame(c, 'Figure', '__boot'), {'on': False, 'runway': off})
     self.assertEqual(self.frame(c, 'Figure', 'told'), [off])
