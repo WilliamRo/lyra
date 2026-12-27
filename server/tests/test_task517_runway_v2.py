@@ -40,6 +40,7 @@ BALLS = ('scenes', 'play', 'steps', 0, 'props', 'ball')
 NAMES = ('7', 'Rest', '', 'a' * 25, 'a b', 'ab\n', '__proto__')
 # Every row is one mistake in FULL.
 WRONG = [
+  (('shapes', 2, 'fill'), 'Under'), (('props', 'ball', 'shapes', 0, 'fill'), 'under '),
   *[(('label',), v) for v in ('a' * 41, 5, ['Cube'], {'text': 'Cube'}, True)],
   *[(('shapes', 2, k), v) for k, v in (('edge', True), ('open', 2), ('open', 'yes'), ('open', False), ('width', 0), ('width', 17), ('width', .5), ('width', '1'), ('dash', 3))],
   (('shapes', 0, 'width'), 2), (('shapes', 0, 'open'), True), (('poses', 'up', 2), [16, 8]), (('poses', 'up', 2), [16, 8, 22]), (('poses', 'up', 2), [16, 8, 22, 6, 18, 9]), (('poses', 'up', 2, 0), 25),
@@ -71,6 +72,18 @@ WRONG = [
 
 class V2RuleTests(unittest.TestCase):
   browser, SAID = t461.RuleTests.browser, t514.RunwayRuleTests.SAID
+
+  def test_under_on_figures_and_props(self):
+    """Both validators keep the ground colour on plain and edged fills, open lines and a writing pen."""
+    fig = copy.deepcopy(FULL)
+    for shape in fig['shapes'] + fig['props']['ball']['shapes']:
+      shape['fill'] = 'under'
+    fig['props']['sum']['fill'] = 'under'
+    doc = line(fig)
+    checked = check_line(doc)
+    self.assertEqual(checked['runway']['shapes'], fig['shapes'])
+    self.assertEqual(checked['runway']['props'], fig['props'])
+    self.assertEqual(self.browser('done(line.check(%s));' % J(doc)), checked)
 
   def test_both_sides_refuse_in_the_same_words(self):
     self.assertIsNone(refusal(line(FULL)))

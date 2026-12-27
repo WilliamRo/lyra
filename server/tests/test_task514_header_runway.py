@@ -304,7 +304,7 @@ class Task514FigureE2E(_Runway, t485._Links):
     c = self.page()
     c.eval(FAST)
     self.show(c, mid)
-    self.assertEqual(self.frame(c, 'Figure', '[LyraWidget.features.headerRunway, Object.isFrozen(LyraWidget.island), Object.keys(LyraWidget.island).join()]'), [2, True, 'set,clear,onRunway'])
+    self.assertEqual(self.frame(c, 'Figure', '[LyraWidget.features.headerRunway, Object.isFrozen(LyraWidget.island), Object.keys(LyraWidget.island).join()]'), [3, True, 'set,clear,onRunway'])
     off = {'on': False, 'mobile': False, 'state': 'hidden', 'width': 0, 'taken': False, 'mode': 'auto', 'label': ''}
     self.assertEqual(self.frame(c, 'Figure', '__boot'), {'on': False, 'runway': off})
     self.assertEqual(self.frame(c, 'Figure', 'told'), [off])
@@ -327,7 +327,7 @@ class Task514FigureE2E(_Runway, t485._Links):
     self.strip(c, 'roam')
     self.assertEqual(self.frame(c, 'Figure', 'told.length'), n)                              # it no longer listens
     self.assertEqual(self.frame(c, 'Figure', f"code(LyraWidget.island.set({J(line(runway=figure(shapes=[{'fill': 'red'}] * 4)))}))"),
-                     'bad_line: runway.shapes[0].fill: ink, ink2, mark, accent, ok, warn, muted')
+                     'bad_line: runway.shapes[0].fill: ink, ink2, mark, accent, ok, warn, muted, under')
     self.assertRegex(self.frame(c, 'Figure', "code(LyraWidget.island.set({ v: 1, runway: 'x'.repeat(150000) }))"), '^too_large: ')
     # The largest line there is: 4 KB of words and 128 KB of figure.
     full = line(runway=wide_figure(40, 134, 3), frames=[{'from': 1767225600000 + i, 'text': 'x' * 80, 'lead': 'y' * 80, 'end': 'z' * 80} for i in range(12)], rows=[{'text': 'x' * 64, 'end': 'z' * 74}] * 3)

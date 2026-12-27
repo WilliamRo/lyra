@@ -17,7 +17,7 @@
   // === 1. What a figure may hold ===
 
   var MAX = { bytes: 131072, clipMs: 20000, sceneMs: 60000, slow: 4, fast: 40, props: 4 };      // a walk, in px a second
-  var FILLS = ['ink', 'ink2', 'mark', 'accent', 'ok', 'warn', 'muted'];
+  var FILLS = ['ink', 'ink2', 'mark', 'accent', 'ok', 'warn', 'muted', 'under'];
   var MODES = ['auto', 'rest', 'sleep'];
   var LOOPS = ['walk', 'sleep'];                                             // clips that go round; every other clip is played once
   var NAME_RE = /^[a-z][A-Za-z0-9_-]{0,23}$/;                                // never like a number: a browser would put such keys first

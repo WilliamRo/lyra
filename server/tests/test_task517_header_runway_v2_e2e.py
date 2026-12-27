@@ -150,6 +150,44 @@ class Task517RunwayV2E2E(t514._Runway, t485._Links):
       self.assertEqual([p[:2] for p in at], [[text, canvas], [text, 'none'], ['none', text], ['none', text]])
     self.clean(c)
 
+  def test_under_matches_each_ground(self):
+    """The same drawing uses the header behind it, the paper in the card and Canvas in forced colours."""
+    doc = line()
+    fig = doc['runway']
+    fig['shapes'][3:5] = [{'fill': 'under'}, {'fill': 'under', 'open': True, 'width': 1}]
+    fig['props']['crate']['shapes'] = [{'fill': 'under', 'edge': True}, {'fill': 'under', 'open': True, 'width': 2}]
+    fig['scenes']['crate']['steps'][0]['wait'] = 10000
+    _mid, c = self.bare(doc, fast=SLOW)
+    self.tap_figure(c)
+    self.act(c, 'A crate')
+    c.wait_for("!!document.querySelector('.atrium-prop path[data-open]')", timeout=5)
+    look = """(() => {
+      const paint = (selector) => [...document.querySelectorAll(selector + '[data-fill="under"]')].map((p) => {
+        const s = getComputedStyle(p); return [s.color, s.fill, s.stroke, s.strokeWidth];
+      });
+      const ground = (selector) => getComputedStyle(document.querySelector(selector)).backgroundColor;
+      return [[ground('.topbar'), paint('.atrium-figure path'), paint('.atrium-prop path')],
+              [ground('.atrium-line-acts'), paint('.atrium-line-act:first-child svg > path'), paint('.atrium-line-act svg > g > path')]];
+    })()"""
+    grounds = []
+    for theme in ('light', 'dark', 'forced'):
+      if theme == 'forced':
+        c.send('Emulation.setEmulatedMedia', {'features': [{'name': 'forced-colors', 'value': 'active'}]})
+        self.assertTrue(c.eval("matchMedia('(forced-colors: active)').matches"))
+      else:
+        c.eval(f"document.documentElement.dataset.theme = '{theme}', true")
+      header, card = c.eval(look)
+      if theme != 'forced':
+        self.assertNotEqual(header[0], card[0])
+        grounds.append((header[0], card[0]))
+      else:
+        self.assertEqual(header[0], card[0])
+      for ground, drawing, prop in (header, card):
+        self.assertEqual(drawing, [[ground, ground, 'none', '1px'], [ground, 'none', ground, '1px']], theme)
+        self.assertEqual(prop, [[ground, ground, ground, '2.8px'], [ground, 'none', ground, '2px']], theme)
+    self.assertNotEqual(grounds[0], grounds[1])
+    self.clean(c)
+
   def test_only_what_there_is_room_for(self):
     """The card follows the header while it is open. A button that goes takes the keys to its neighbor, not out of the card."""
     acts = [{'text': 'Walk', 'go': 'far'}] + ACTS[1:]

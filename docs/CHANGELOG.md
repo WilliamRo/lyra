@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Background-coloured details on header figures (Task #530, server and board, no schema change).** Figures and props
+  can use `fill: 'under'` for shapes and fine lines that match the header or the preview behind them. Check
+  `LyraWidget.features.headerRunway >= 3` before using it.
 - **Header-bar widgets on phones and tablets (Task #526, server and board, no schema change).** Every widget in the header
   bar has a switch "Show on mobile", in its card and in the widget's own menu. A window of 1024 px or more shows all of
   them, now on touch screens too. A narrower one shows those with the switch on, and for the others it fetches, times and

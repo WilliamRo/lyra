@@ -1499,6 +1499,7 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .atrium-drawn path[data-fill="ok"] { color: var(--ok); }
 .atrium-drawn path[data-fill="warn"] { color: var(--warn); }
 .atrium-drawn path[data-fill="muted"] { color: var(--muted); }
+.atrium-drawn path[data-fill="under"] { color: var(--runway-under, var(--bg-2)); }
 .atrium-drawn path[data-edge] { stroke: var(--runway-under, var(--bg-2)); stroke-linejoin: round; paint-order: stroke; }
 .atrium-drawn path[data-open] { fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
 .atrium-prop { position: absolute; bottom: var(--runway-floor, 0px); left: 0; }
@@ -1537,6 +1538,7 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 @media (prefers-reduced-motion: reduce) { .atrium-figure { animation: none; } }
 @media (forced-colors: active) {
   .atrium-drawn path[data-fill] { color: CanvasText; }
+  .atrium-drawn path[data-fill="under"] { color: Canvas; }
   .atrium-drawn path[data-edge] { stroke: Canvas; }
 }
 
