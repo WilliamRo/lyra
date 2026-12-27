@@ -34,7 +34,8 @@ TOOL_SCOPE = {
   'widget_state': 'read_all', 'widget_audit': 'read_all', 'widget_collaborators': 'own', 'widget_bot': 'own', 'widget_chat_list': 'read_all', 'widget_send': 'own',
   'widget_rename': 'own', 'widget_code': 'own', 'widget_list': 'read_all', 'widget_search': 'read_all',
   'widget_action': 'own', 'widget_reject': 'own', 'widget_chat_send': 'own',
-  'atrium': 'own', 'widget_records': 'read_all', 'widget_inspect': 'read_all', 'wakeup': 'own',
+  'atrium': 'own', 'widget_records': 'read_all', 'widget_inspect': 'read_all',
+  'widget_source': 'read_all', 'widget_media': 'read_all', 'wakeup': 'own',
   'list_skills': 'read_all', 'get_skill': 'read_all', 'propose_skill': 'own', 'edit_skill': 'own',
   'archive_skill': 'own', 'review_skill_proposal': 'own',
   'list_conversations': 'read_all', 'read_conversation': 'read_all', 'list_tasks': 'read_all',
@@ -165,7 +166,7 @@ class McpReadAllTests(unittest.TestCase):
   # --- tests -----------------------------------------------------------------
 
   def test_all_56_tools_are_classified(self):
-    self.assertEqual(len(_HANDLERS), 65)
+    self.assertEqual(len(_HANDLERS), 67)
     self.assertEqual(set(TOOL_SCOPE), set(_HANDLERS))
 
   def test_memory_delta_member_scope_project_ack_and_behind_only_hints(self):
@@ -334,8 +335,10 @@ class McpReadAllTests(unittest.TestCase):
     fields = {'slug': 'hidden-project', 'title': 'Hidden project guide', 'when_to_use': 'Only here', 'body': 'Manual'}
     skill = self.app.skill_add(self.app.owner_principal(), True, {**project, **fields})['skill']
     target = {'skill_id': skill['id'], 'expected_version': 1}
+    w_att = self.app.upload_attachment(self.app.owner_principal(), PNG_1X1, filename='board.png',
+                                       conversation_id=self.proj_cid, declared_type='image/png')
     widget = dict(mode='live', title='Test', summary='Summary', html='<b>Board</b>',
-                  controller_principal_id=self.legacy['id'])
+                  controller_principal_id=self.legacy['id'], media_attachment_ids=[w_att['id']])
     st, sent = self._owner('POST', f'/api/v1/conversations/{self.proj_cid}/widgets', widget)
     self.assertEqual(st, 201, sent)
     mid = sent['message']['id']
@@ -345,6 +348,9 @@ class McpReadAllTests(unittest.TestCase):
     sec = {
       'widget_records': ({'message_id': mid, 'op': 'list'}, lambda r: r['records'][0]['title'] == 'hidden record'),
       'widget_inspect': ({'message_id': mid}, lambda r: 'Board' in r.get('text', '')),
+      'widget_source': ({'message_id': mid}, lambda r: r['html'] == '<b>Board</b>' and r['media_count'] == 1),
+      'widget_media': ({'message_id': mid, 'op': 'get', 'attachment_id': w_att['id']},
+                       lambda r: r['attachment_id'] == w_att['id'] and r['inline'] is True),
       'widget_state': ({'message_id': mid}, lambda r: r['title'] == 'Test' and r['private'] is None),
       'widget_audit': ({'message_id': mid}, lambda r: bool(r['entries'])),
       'widget_chat_list': ({'message_id': mid}, lambda r: r['messages'][0]['body'] == 'hidden line'),
@@ -633,6 +639,14 @@ class McpReadAllTests(unittest.TestCase):
     commit between the check and the read."""
     self._appoint()
     self.assertEqual(self._grant(True)[0], 200)
+    w_att = self.app.upload_attachment(self.app.owner_principal(), PNG_1X1, filename='lock.png',
+                                       conversation_id=self.proj_cid, declared_type='image/png')
+    st_w, sent_w = self._owner('POST', f'/api/v1/conversations/{self.proj_cid}/widgets', {
+      'mode': 'static', 'title': 'Lock Widget', 'summary': 'Lock summary',
+      'html': '<p>LockCheck</p>', 'media_attachment_ids': [w_att['id']],
+    })
+    self.assertEqual(st_w, 201, sent_w)
+    w_mid = sent_w['message']['id']
     seen = []
     real_eff, real_note = self.app.mcp_read_all_effective, self.app.note_mcp_read_all
     lock = self.app.db.lock
@@ -654,7 +668,10 @@ class McpReadAllTests(unittest.TestCase):
                          ('get_comment_thread', {'thread_id': self.thread_id}),
                          ('get_task_timeline', {'task_id': self.task['id']}), ('list_tasks', {}),
                          ('get_task', {'task_id': self.task['id']}), ('get_memory_snapshot', {}),
-                         ('list_memory', {'scope': 'project', 'project_id': self.proj['id']})]:
+                         ('list_memory', {'scope': 'project', 'project_id': self.proj['id']}),
+                         ('widget_source', {'message_id': w_mid}),
+                         ('widget_media', {'message_id': w_mid, 'op': 'list'}),
+                         ('widget_media', {'message_id': w_mid, 'op': 'get', 'attachment_id': w_att['id']})]:
         seen.clear()
         self._ok(name, args)
         with self.subTest(tool=name):

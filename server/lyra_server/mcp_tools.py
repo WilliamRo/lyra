@@ -448,11 +448,49 @@ _WIDGET_INSPECT_TOOLS = (
   ),
 )
 
+WIDGET_SOURCE_MIN_CHARS = 1024
+WIDGET_SOURCE_DEFAULT_CHARS = 65536
+WIDGET_SOURCE_MAX_CHARS = 262144
+
+_WIDGET_READ_TOOLS = (
+  _tool_schema(
+    'widget_source',
+    'Read-only access to a readable HTML widget\'s complete HTML/CSS/JS source bundle. Supports chunked reading '
+    'by zero-based Unicode character offset (never splitting multi-byte UTF-8 characters) and optional 64-hex '
+    'sha256 pinning (409 bundle_changed if the code changed mid-read). Never exposes widget_private_states or '
+    'credentials. Unavailable to Guests.',
+    ('message_id',),
+    message_id=_pos_int_schema(),
+    offset={'type': 'integer', 'minimum': 0, 'default': 0,
+            'description': 'Zero-based Unicode character offset into the HTML source.'},
+    max_chars={'type': 'integer', 'minimum': WIDGET_SOURCE_MIN_CHARS, 'maximum': WIDGET_SOURCE_MAX_CHARS,
+               'default': WIDGET_SOURCE_DEFAULT_CHARS,
+               'description': 'Maximum Unicode characters to return in this chunk (1024 to 262144, default 65536).'},
+    sha256={'type': 'string', 'pattern': '^[a-fA-F0-9]{64}$',
+            'description': 'Optional 64-hex bundle_sha256 pin; returns 409 bundle_changed with current_sha256 if updated.'},
+  ),
+  _tool_schema(
+    'widget_media',
+    'Read-only access to images bound to a readable HTML widget. '
+    'op="list" (default) returns the widget\'s bound media manifest; '
+    'op="get" requires attachment_id (strictly verified as bound to message_id in widget_attachments) and returns '
+    'raster images as a native MCP image content block alongside structured metadata (variant: "view" default for '
+    'op="get", "thumb", or "orig", bounded by the inline attachment size cap). Unavailable to Guests.',
+    ('message_id',),
+    message_id=_pos_int_schema(),
+    op={'type': 'string', 'enum': ['list', 'get'], 'default': 'list'},
+    attachment_id={**_pos_int_schema(), 'description': 'Bound widget media attachment ID (required when op="get").'},
+    variant={'type': 'string', 'enum': ['view', 'thumb', 'orig'],
+             'description': 'Image variant for op="get" only (omitted for op="list"): view (default), thumb, or orig.'},
+  ),
+)
+
 
 MCP_TOOLS = (
   *_SKILL_TOOLS,
   *_WIDGET_TOOLS,
   *_WIDGET_INSPECT_TOOLS,
+  *_WIDGET_READ_TOOLS,
   *_RECORD_TOOLS,
   *_ATRIUM_TOOLS,
   # --- Core conversations, delivery queue & tasks (9) ----------------------
@@ -2147,10 +2185,239 @@ def _h_widget_inspect(app, principal, args):
   return 200, {}, _tool_ok(meta)
 
 
+def _h_widget_source(app, principal, args):
+  _check_allowed_args('widget_source', args, frozenset({'message_id', 'offset', 'max_chars', 'sha256'}))
+  if principal['kind'] == 'guest':
+    raise ApiError(403, 'widget_source_forbidden', 'widget_source is not available to Guests')
+  if principal['kind'] != 'agent':
+    raise ApiError(403, 'agent_required')
+  mid = _req_int(args, 'message_id')
+  offset = _opt_int(args, 'offset', minimum=0)
+  offset = 0 if offset is None else offset
+  max_chars = _opt_int(args, 'max_chars', minimum=WIDGET_SOURCE_MIN_CHARS, maximum=WIDGET_SOURCE_MAX_CHARS)
+  max_chars = WIDGET_SOURCE_DEFAULT_CHARS if max_chars is None else max_chars
+  sha256 = _opt_str(args, 'sha256')
+  with app.db.lock:  # one boundary: eligibility, metadata, bundle read, and audit (Task #242)
+    ra = _read_all(app, principal)
+    w = app._widget(app.db.conn, principal, mid, include_all=ra)
+    try:
+      bundle = app.widget_bundle(principal, mid, include_all=ra, sha256=sha256)
+    except ApiError as exc:
+      if exc.status == 409 and exc.code == 'bundle_changed':
+        # 409 bundle_changed returns current_sha256 for an authorized widget; audit read-all access.
+        _note_reads(app, principal, ra, read_scope.message_convs(app, [mid]) if ra else (), 'widget_source')
+      raise
+    media_count = len(app._widget_media_ids(app.db.conn, mid))
+    _note_reads(app, principal, ra, read_scope.message_convs(app, [mid]) if ra else (), 'widget_source')
+  full_html = bundle['html']
+  total_chars = len(full_html)
+  total_bytes = len(full_html.encode('utf-8'))
+  chunk = full_html[offset:offset + max_chars]
+  returned_chars = len(chunk)
+  end_offset = offset + returned_chars
+  has_more = end_offset < total_chars
+  return 200, {}, _tool_ok({
+    'message_id': mid,
+    'rev': w['rev'],
+    'title': w['title'],
+    'bundle_sha256': bundle['sha256'],
+    'format_version': bundle['format_version'],
+    'total_chars': total_chars,
+    'total_bytes': total_bytes,
+    'offset': offset,
+    'returned_chars': returned_chars,
+    'next_offset': end_offset if has_more else None,
+    'has_more': has_more,
+    'media_count': media_count,
+    'html': chunk,
+  })
+
+
+def _h_widget_media(app, principal, args):
+  _check_allowed_args('widget_media', args, frozenset({'message_id', 'op', 'attachment_id', 'variant'}))
+  if principal['kind'] == 'guest':
+    raise ApiError(403, 'widget_media_forbidden', 'widget_media is not available to Guests')
+  if principal['kind'] != 'agent':
+    raise ApiError(403, 'agent_required')
+  mid = _req_int(args, 'message_id')
+  op = _opt_str(args, 'op')
+  op = 'list' if op is None else op
+  if op not in ('list', 'get'):
+    raise JsonRpcError(200, -32602, "op must be 'list' or 'get'")
+
+  if op == 'list':
+    _check_allowed_args('widget_media list', args, frozenset({'message_id', 'op'}))
+    with app.db.lock:  # one boundary: eligibility, manifest read, and audit (Task #242)
+      ra = _read_all(app, principal)
+      res = app.widget_media_list(principal, mid, include_all=ra)
+      _note_reads(app, principal, ra, read_scope.message_convs(app, [mid]) if ra else (), 'widget_media')
+    media = res['media']
+    return 200, {}, _tool_ok({
+      'message_id': mid,
+      'widget_message_id': res['widget_message_id'],
+      'rev': res['rev'],
+      'count': len(media),
+      'media': media,
+    })
+
+  aid = _req_int(args, 'attachment_id')
+  variant = _opt_str(args, 'variant')
+  variant = 'view' if variant is None else variant
+  if variant not in ('view', 'thumb', 'orig'):
+    raise JsonRpcError(200, -32602, "variant must be 'view', 'thumb', or 'orig'")
+
+  # Phase 1: authorize viewer + strict (mid, aid) widget_attachments binding before off-lock disk/Pillow I/O.
+  with app.db.lock:
+    initial_ra = _read_all(app, principal)
+    first = app._widget_media_row(app.db.conn, principal, mid, aid, include_all=initial_ra)
+    if first['removed_at'] is not None:
+      raise ApiError(410, 'attachment_removed', 'This file was removed')
+    first_meta = dict(first)
+    pos_row = app.db.conn.execute(
+      'SELECT position FROM widget_attachments WHERE widget_message_id=? AND attachment_id=?',
+      (mid, aid),
+    ).fetchone()
+    first_pos = pos_row[0] if pos_row is not None else None
+
+  # Phase 2: read bytes / render WebP variant completely outside app.db.lock.
+  try:
+    (app.settings.attachments_path / first_meta['storage_relpath']).stat()
+  except OSError:
+    raise ApiError(410, 'attachment_gone', 'No longer available') from None
+
+  inline_cap = app.settings.mcp_inline_attachment_bytes
+  raw = None
+  delivered_mime = None
+  delivered_variant = None
+  preview = False
+  note = None
+  io_row = None
+
+  if variant == 'orig':
+    if first_meta['size_bytes'] <= inline_cap:
+      io_row, orig_bytes, _is_webp = app.read_widget_media(principal, mid, aid, include_all=initial_ra, variant='orig')
+      if len(orig_bytes) <= inline_cap:
+        raw, delivered_mime, delivered_variant = orig_bytes, io_row['mime_type'], 'orig'
+    if raw is None:
+      io_row, view_bytes, view_webp = app.read_widget_media(principal, mid, aid, include_all=initial_ra, variant='view')
+      if len(view_bytes) <= inline_cap:
+        raw = view_bytes
+        delivered_mime = 'image/webp' if view_webp else io_row['mime_type']
+        delivered_variant = 'view' if view_webp else 'orig'
+        if view_webp:
+          preview = True
+          note = 'original exceeds the inline limit; returning view preview'
+      else:
+        io_row, thumb_bytes, thumb_webp = app.read_widget_media(
+          principal, mid, aid, include_all=initial_ra, variant='thumb',
+        )
+        if len(thumb_bytes) <= inline_cap:
+          raw = thumb_bytes
+          delivered_mime = 'image/webp' if thumb_webp else io_row['mime_type']
+          delivered_variant = 'thumb' if thumb_webp else 'orig'
+          if thumb_webp:
+            preview = True
+            note = 'original exceeds the inline limit; returning thumbnail preview'
+        else:
+          note = (f'image exceeds the {inline_cap} byte inline limit and cannot be sent inline; '
+                  f'fetch /api/v1/messages/{mid}/widget/media/{aid} directly if needed')
+  elif variant == 'view':
+    io_row, view_bytes, view_webp = app.read_widget_media(principal, mid, aid, include_all=initial_ra, variant='view')
+    if len(view_bytes) <= inline_cap:
+      raw = view_bytes
+      delivered_mime = 'image/webp' if view_webp else io_row['mime_type']
+      delivered_variant = 'view' if view_webp else 'orig'
+    else:
+      io_row, thumb_bytes, thumb_webp = app.read_widget_media(
+        principal, mid, aid, include_all=initial_ra, variant='thumb',
+      )
+      if len(thumb_bytes) <= inline_cap:
+        raw = thumb_bytes
+        delivered_mime = 'image/webp' if thumb_webp else io_row['mime_type']
+        delivered_variant = 'thumb' if thumb_webp else 'orig'
+        if thumb_webp:
+          preview = True
+          note = 'view variant exceeds the inline limit; returning thumbnail preview'
+      else:
+        note = (f'image exceeds the {inline_cap} byte inline limit and cannot be sent inline; '
+                f'fetch /api/v1/messages/{mid}/widget/media/{aid} directly if needed')
+  else:  # variant == 'thumb'
+    io_row, thumb_bytes, thumb_webp = app.read_widget_media(
+      principal, mid, aid, include_all=initial_ra, variant='thumb',
+    )
+    if len(thumb_bytes) <= inline_cap:
+      raw = thumb_bytes
+      delivered_mime = 'image/webp' if thumb_webp else io_row['mime_type']
+      delivered_variant = 'thumb' if thumb_webp else 'orig'
+    else:
+      note = (f'thumbnail exceeds the {inline_cap} byte inline limit and cannot be sent inline; '
+              f'fetch /api/v1/messages/{mid}/widget/media/{aid} directly if needed')
+
+  # Phase 3: revalidate credential, read-all, binding, and log content-free audit under one app.db.lock.
+  binding_cols = ('conversation_id', 'storage_relpath', 'sha256', 'mime_type')
+  with app.db.lock:
+    ra = _read_all(app, principal)
+    if initial_ra and not ra:
+      raise ApiError(403, 'not_member', 'read access changed')
+    row2 = app._widget_media_row(app.db.conn, principal, mid, aid, include_all=ra)
+    if row2['removed_at'] is not None:
+      raise ApiError(410, 'attachment_removed', 'This file was removed')
+    cur_binding = tuple(row2[k] for k in binding_cols)
+    if cur_binding != tuple(first_meta[k] for k in binding_cols):
+      raise ApiError(403, 'attachment_forbidden', 'read access changed')
+    if io_row is not None and cur_binding != tuple(io_row[k] for k in binding_cols):
+      raise ApiError(403, 'attachment_forbidden', 'read access changed')
+    pos_row2 = app.db.conn.execute(
+      'SELECT position FROM widget_attachments WHERE widget_message_id=? AND attachment_id=?',
+      (mid, aid),
+    ).fetchone()
+    position = pos_row2[0] if pos_row2 is not None else first_pos
+    _note_reads(app, principal, ra, [row2['conversation_id']], 'widget_media')
+
+  meta = {
+    'message_id': mid,
+    'widget_message_id': mid,
+    'id': row2['id'],
+    'attachment_id': row2['id'],
+    'position': position,
+    'filename': row2['filename'],
+    'mime_type': row2['mime_type'],
+    'size_bytes': row2['size_bytes'],
+    'sha256': row2['sha256'],
+    'conversation_id': row2['conversation_id'],
+    'created_at': row2['created_at'],
+    'url': f'/api/v1/messages/{mid}/widget/media/{row2["id"]}',
+    'requested_variant': variant,
+    'kind': 'image',
+    'inline': raw is not None,
+  }
+  if raw is not None:
+    meta['variant'] = delivered_variant
+    meta['delivered_mime_type'] = delivered_mime
+    meta['delivered_bytes'] = len(raw)
+    if preview:
+      meta['preview'] = True
+    if note:
+      meta['note'] = note
+    return 200, {}, _tool_ok_blocks(meta, [{
+      'type': 'image',
+      'data': base64.b64encode(raw).decode('ascii'),
+      'mimeType': delivered_mime,
+    }])
+  meta['variant'] = None
+  meta['delivered_mime_type'] = None
+  meta['delivered_bytes'] = 0
+  if note:
+    meta['note'] = note
+  return 200, {}, _tool_ok_blocks(meta, [])
+
+
 _HANDLERS = {
   **{t['name']: _widget_handler(t) for t in _WIDGET_TOOLS},
   **{t['name']: _skill_handler(t) for t in _SKILL_TOOLS},
   'widget_inspect': _h_widget_inspect,
+  'widget_source': _h_widget_source,
+  'widget_media': _h_widget_media,
   'widget_records': _h_widget_records,
   'atrium': _h_atrium,
   'wakeup': _h_wakeup,
