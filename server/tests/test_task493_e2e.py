@@ -369,6 +369,24 @@ class Task493JoinedOrgTouchSelectionE2E(t335.Task335E2E):
     sel_en = c.eval("({ text: String(window.getSelection()).trim(), menu: !!document.querySelector('.ext-msg-menu:not([hidden])') })")
     self.assertEqual(sel_en, {'text': 'Federated', 'menu': False}, sel_en)
 
+    # Dismiss through the joined controller even when the composer gets no document selectionchange.
+    c.wait_for("!$('comment-pill').hidden")
+    c.eval("""window.blockChanges = true;
+      window.addEventListener('selectionchange', e => { if (blockChanges) e.stopImmediatePropagation(); }, true);
+      true""")
+    t482._tap(c, *self.board_point(c, '.ext-composer textarea'))
+    c.wait_for("getSelection().isCollapsed && $('comment-pill').hidden", timeout=1)
+    c.eval('blockChanges = false; document.activeElement.blur(); true')
+    pt_en = self._word_point(c, row_sel, 'Federated')
+    t482._double_tap(c, pt_en['x'], pt_en['y'])
+    c.wait_for("!$('comment-pill').hidden")
+    t482._tap(c, pt_en['x'], pt_en['y'])
+    c.wait_for("!!document.querySelector('.ext-msg-menu [data-act=copy-selection]')")
+    c.eval("getSelection().removeAllRanges(); true")
+    c.wait_for("!document.querySelector('.ext-msg-menu') && $('comment-pill').hidden", timeout=1)
+    t482._double_tap(c, pt_en['x'], pt_en['y'])
+    c.wait_for("!$('comment-pill').hidden")
+
     # 2. Tap on selection (simulating iOS collapsing selection between pointerdown and pointerup)
     #    -> opens .ext-msg-menu with Copy AND Comment..., while #comment-pill stays hidden.
     t482._touch(c, 'Start', (pt_en['x'], pt_en['y']))
@@ -430,6 +448,8 @@ class Task493JoinedOrgTouchSelectionE2E(t335.Task335E2E):
     time.sleep(0.2)
     self.assertTrue(c.eval('window.getSelection().isCollapsed'))
 
+    # The link tap may have moved Chrome to another tab. Background pages throttle touch events.
+    c.send('Page.bringToFront')
     # 6. Navigate back to chat list on mobile and open the read-only partner DM:
     #    double-tap selects word, tap selection shows Copy ONLY (no Comment...).
     back_pt = self.board_point(c, '#ext-thread-view .ext-back-btn, #ext-thread-view .back-btn')

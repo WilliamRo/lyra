@@ -668,16 +668,60 @@ function scheduleIdlePrefetch() {
   }
 }
 
+function syncMessageSelection() {
+  if (window.LyraFederation?.hasActiveThread?.()) {
+    window.LyraFederation.onSelectionChange?.();
+    return;
+  }
+  const sel = window.getSelection && window.getSelection();
+  const menu = S.msgMenu;
+  if (menu?.selection && (!sel || sel.isCollapsed || !sel.rangeCount ||
+      (MOD.comments && MOD.comments.resolveSelectionContext(sel, $('messages'), menu.id)?.quoteText !== menu.selection))) {
+    closeMsgMenu(false);
+  }
+  if (commentsUI) { commentsUI.updateMobilePill(); return; }
+  const box = $('messages');
+  if (sel && !sel.isCollapsed && box && box.contains(sel.anchorNode)) {
+    ensureComments().catch(() => {});
+  }
+}
+
 if (typeof document !== 'undefined') {
-  document.addEventListener('selectionchange', () => {
-    if (window.LyraFederation?.hasActiveThread?.()) return;   // a joined chat's controller owns the pill (Task #353)
-    if (commentsUI) { commentsUI.updateMobilePill(); return; }
-    const sel = window.getSelection && window.getSelection();
-    const box = $('messages');
-    if (sel && !sel.isCollapsed && box && box.contains(sel.anchorNode)) {
-      ensureComments().catch(() => {});
+  // Native selection can settle after touchend, or only notify the focused textarea.
+  // Cover cold gestures before touch-selection.js loads. An iframe owns its own selection.
+  let selectionFrame = 0;
+  function selectionActionsVisible() {
+    const pill = $('comment-pill');
+    return (pill && !pill.hidden && !pill.dataset.widgetPill) || S.msgMenu?.selection ||
+      window.LyraFederation?.hasSelectionMenu?.();
+  }
+  function recheckSelection(ev) {
+    if (!selectionActionsVisible()) return;
+    // Use the touch target, not the synthesized click (which may be retargeted to the app shell).
+    const outside = ev.type === 'pointerup' && ev.pointerType === 'touch' && ev.isPrimary &&
+      !ev.target.closest?.('#messages, .ext-msg-list, #comment-pill, .ctx-menu, [role="menu"]');
+    if (outside || (ev.type === 'focusin' && ev.target.matches?.('textarea, input, [contenteditable="true"]'))) {
+      const sel = window.getSelection();
+      if (sel?.anchorNode?.parentElement?.closest('#messages, .ext-msg-list')) sel.removeAllRanges();
     }
-  });
+    syncMessageSelection();
+    if (!selectionFrame && selectionActionsVisible()) {
+      selectionFrame = requestAnimationFrame(() => {
+        selectionFrame = 0;
+        if (selectionActionsVisible()) syncMessageSelection();
+      });
+    }
+  }
+  for (const type of ['pointerup', 'touchend', 'focusin', 'click', 'visibilitychange']) {
+    document.addEventListener(type, recheckSelection, { capture: true, passive: true });
+  }
+  document.addEventListener('selectionchange', (ev) => {
+    if (ev.target === document) syncMessageSelection();
+    else recheckSelection(ev);
+  }, true);
+  window.addEventListener('blur', recheckSelection);
+  window.addEventListener('resize', recheckSelection);
+
   document.addEventListener('keydown', (ev) => {
     if ($('main').hidden || anyDialogOpen()) return;
     if (ev.key !== 'ContextMenu' && !(ev.shiftKey && ev.key === 'F10')) return;
@@ -751,7 +795,8 @@ if (typeof document !== 'undefined') {
       if (!t || t.closest('#msg-menu, #comment-pill, .ctx-menu, [role="menu"]')) return;
       const isExt = !!window.LyraFederation?.hasActiveThread?.();
       const box = isExt ? document.querySelector('#ext-thread-view .ext-msg-list') : $('messages');
-      if (!box || !box.contains(t)) return;
+      // An outside gesture supersedes taps still waiting for the lazy module.
+      if (!box || !box.contains(t)) { earlyBuf.length = 0; return; }
       const activeSel = quickActiveSel(box);
       if (activeSel && activeSel.rects.some((r) => ev.clientX >= r.left - 10 && ev.clientX <= r.right + 10 && ev.clientY >= r.top - 10 && ev.clientY <= r.bottom + 10)) {
         earlySelTap = { x: ev.clientX, y: ev.clientY, t: Date.now() };
@@ -6343,7 +6388,13 @@ function menuEvent(ev) {
 }
 function openMsgSelectionMenu(ev, m, selCtx) {
   const at = menuEvent(ev);
-  withMenus(selCtx.msgEl, (M) => M.openMsgSelectionMenu(at, m, selCtx));
+  withMenus(selCtx.msgEl, (M) => {
+    // A cold menu may finish loading after the user has already cleared the quote.
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+    if (MOD.comments && MOD.comments.resolveSelectionContext(sel, $('messages'), m.id)?.quoteText !== selCtx.quoteText) return;
+    M.openMsgSelectionMenu(at, m, selCtx);
+  });
 }
 function openMsgMenu(ev, m) {
   const at = menuEvent(ev);

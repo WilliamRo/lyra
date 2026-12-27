@@ -40,7 +40,7 @@
     menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
     menu.querySelector('[role="menuitem"]').focus({ preventScroll: true });
     const box = $('messages');
-    S.msgMenu = { id: cur.id, scrollTop: box.scrollTop, scrollLeft: box.scrollLeft };
+    S.msgMenu = { id: cur.id, selection: selCtx.quoteText, scrollTop: box.scrollTop, scrollLeft: box.scrollLeft };
   }
 
   function openMsgMenu(ev, m) {

@@ -4399,7 +4399,7 @@
     var box = root.document.getElementById('ext-thread-view');
     extMenu = {
       el: menu, back: back, backAct: backAct, scroller: scroller,
-      orgId: session.org.id, convId: conv.id, mid: cur.id,
+      orgId: session.org.id, convId: conv.id, mid: cur.id, selection: selCtx && selCtx.quoteText,
       onOutside: function (e) { if (!menu.contains(e.target)) closeExtMenu(false); },
       onResize: function () { closeExtMenu(false); },
       scrollTop: scroller ? scroller.scrollTop : 0, scrollLeft: scroller ? scroller.scrollLeft : 0,
@@ -6104,6 +6104,12 @@
   }
 
   function onExtSelectionChange() {
+    if (extMenu && extMenu.selection) {
+      var sel = root.getSelection();
+      var ctx = root.LyraComments && extSelectionFor(extMenu.mid);
+      if (!sel || sel.isCollapsed || !sel.rangeCount ||
+          (root.LyraComments && (!ctx || ctx.quoteText !== extMenu.selection))) closeExtMenu(false);
+    }
     if (!activeThread || !extComments) return;
     var ui = extCommentsUi(sessions.get(activeThread.orgId), activeThread.convId);
     if (ui) ui.updateMobilePill();
@@ -6150,16 +6156,11 @@
       if (!tap.range || !tap.range.startContainer.isConnected || !tap.range.endContainer.isConnected) return;
       var conv = findOrgConv(session, convId);
       if (!conv) return;
-      try {
-        var sel = root.getSelection && root.getSelection();
-        if (sel && sel.isCollapsed) {
-          sel.removeAllRanges();
-          sel.addRange(tap.range.cloneRange());
-        }
-      } catch (_e) {}
-      var fakeSel = { isCollapsed: false, rangeCount: 1, getRangeAt: function () { return tap.range; } };
-      var selCtx = root.LyraComments ? root.LyraComments.resolveSelectionContext(fakeSel, list, tap.msgId) : null;
+      var sel = root.getSelection();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+      var selCtx = extSelectionFor(tap.msgId);
       if (!selCtx) {
+        if (root.LyraComments) return;
         var quoteText = String(tap.range.toString() || '').trim();
         if (!quoteText) return;
         selCtx = { messageId: tap.msgId, msgEl: tap.msgEl, anchorKind: 'body', quoteText: quoteText, range: tap.range };
@@ -7132,7 +7133,6 @@
     });
     root.document.addEventListener('keydown', onExtKeys);    // Task #352: f, Ctrl/Cmd+F and m in a joined chat
     root.document.addEventListener('pointerdown', onExtOutsidePress);
-    root.document.addEventListener('selectionchange', onExtSelectionChange);   // Task #353: the phone comment pill
     // Home's header takes its phone form below 640px (members from the subtitle): repaint the open chat's header.
     var phoneMq = root.matchMedia ? root.matchMedia('(width < 640px)') : null;
     if (phoneMq && phoneMq.addEventListener) phoneMq.addEventListener('change', function () { if (activeThread) renderOpenThread(); });
@@ -7214,6 +7214,8 @@
     sameThreadToken: sameThreadToken,
     swipeCloseThread: swipeCloseThread,
     hasActiveThread: function () { return !!activeThread; },
+    hasSelectionMenu: function () { return !!(extMenu && extMenu.selection); },
+    onSelectionChange: onExtSelectionChange,
     isCommentSheetOpen: isExtCommentSheetOpen,
     hasHighlightAt: hasExtHighlightAt,
     ensureActiveComments: ensureActiveExtComments,

@@ -2444,7 +2444,14 @@
         listen(document, 'selectionchange', cmtQueueSel);
         listen(document, 'mouseup', () => cmtEmitSel(true));
         listen(document, 'keyup', () => { cmtResetMO(); cmtQueueSel(); });
-        listen(document, 'touchend', cmtQueueSel);
+        listen(document, 'touchend', cmtQueueSel, true);
+        // A native collapse may only affect the focused control, without document selectionchange.
+        const recheckSelection = () => { if (cmtHadSel) cmtQueueSel(); };
+        listen(document, 'pointerup', recheckSelection, true);
+        listen(document, 'focusin', recheckSelection, true);
+        listen(document, 'visibilitychange', recheckSelection);
+        listen(window, 'blur', recheckSelection);
+        listen(window, 'resize', recheckSelection);
         listen(document, 'scroll', () => {
           if (cmtSelTimer && clearTimer) { clearTimer(cmtSelTimer); cmtSelTimer = 0; }
           if (cmtHadSel) { cmtHadSel = false; cmtLastSelSig = ''; send({ type: 'lw:select', hasSel: false }); }
@@ -2952,6 +2959,7 @@
     let commentsMod = null, commentsPromise = null, commentStateUnsub = null;
     let selBtnEl = null, selBtnW = null, selBtnCtx = null;
     let selMenuEl = null, selMenuW = null, selMenuCleanup = null;
+    let selPill = null;
     function dismissSelBtn() {
       selBtnW = null; selBtnCtx = null;
       if (selBtnEl) {
@@ -2971,7 +2979,12 @@
     function dismissSelUI(W) {
       if (!W || selBtnW === W) dismissSelBtn();
       if (!W || selMenuW === W) dismissSelMenu();
-      if (commentsMod && typeof commentsMod.hidePill === 'function' && (!W || W.expanded)) commentsMod.hidePill();
+      if (W) W.pendingSelection = null;
+      // A joined or standalone widget can own the pill through a different comment controller.
+      if (selPill && (!W || selPill.widget === W)) {
+        if (document.getElementById('comment-pill')?.dataset.widgetPill) selPill.ui.hidePill();
+        selPill = null;
+      }
     }
     function widgetConvMeta(W) {
       if (W.remote) return W.env && typeof W.env.getConvMeta === 'function' ? W.env.getConvMeta() : null;
@@ -7311,12 +7324,18 @@
         if (document.activeElement !== W.frame || !gesture()) return;
         const ctx = sanitizeWidgetSelect(W, m);
         if (!ctx) { dismissSelUI(W); return; }
+        W.pendingSelection = ctx;
         ensureCommentBridge().then(() => {
+          if (W.pendingSelection !== ctx) return;
+          W.pendingSelection = null;
           if (W.port !== port || !W.frame || !W.frame.isConnected || W.minimized) return;
           if (!canCommentWidget(W)) { dismissSelUI(W); return; }
           if (host.isPhone() && W.expanded) {
             const ui = controllerForWidget(W);
-            if (ui && typeof ui.showWidgetPill === 'function') ui.showWidgetPill(ctx, true);
+            if (ui && typeof ui.showWidgetPill === 'function' && document.activeElement === W.frame) {
+              selPill = { widget: W, ui };
+              ui.showWidgetPill(ctx, true);
+            }
           } else if (!host.isPhone()) {
             showSelBtn(W, ctx);
           }

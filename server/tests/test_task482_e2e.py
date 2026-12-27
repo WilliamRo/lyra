@@ -539,6 +539,98 @@ class Task482MobileTableAndTouchSelectionE2E(unittest.TestCase):
         self._assert_clean(c)
         c.close()
 
+  def test_cold_touch_cannot_reopen_selection_after_a_tap_into_the_composer(self):
+    c = self._open_page(conv_id=self.fresh_cid, block_idle_prefetch=True)
+    c.wait_for("[...document.querySelectorAll('#messages .msg-body p')].some(p => p.textContent.startsWith('Warmup'))")
+    c.wait_scroll_settled('#messages', frames=4, timeout=3)
+    self.assertFalse(c.eval("!!window.LyraTouchSelection"))
+    point = c.eval("""(() => {
+      const load = LyraLazy.load;
+      const gate = new Promise(resolve => { window.releaseTouch = resolve; });
+      LyraLazy.load = (name) => name === 'touch-selection' ? gate.then(() => load(name)) : load(name);
+      const n = [...document.querySelectorAll('#messages .msg-body p')].find(p => p.textContent.startsWith('Warmup'));
+      const r = new Range();
+      r.setStart(n.firstChild, 0); r.setEnd(n.firstChild, 6);
+      getSelection().removeAllRanges(); getSelection().addRange(r);
+      const b = r.getBoundingClientRect();
+      return [b.x + b.width / 2, b.y + b.height / 2];
+    })()""")
+    c.wait_for("!$('comment-pill').hidden")
+    _tap(c, *point)
+    _tap(c, *c.eval("""(() => { const b = $('compose-body').getBoundingClientRect();
+      return [b.x + b.width / 2, b.y + b.height / 2]; })()"""))
+    c.wait_for("document.activeElement === $('compose-body') && $('comment-pill').hidden")
+    c.eval("releaseTouch(); true")
+    c.wait_for("!!window.LyraTouchSelection")
+    c.eval("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))")
+    self.assertTrue(c.eval("getSelection().isCollapsed && $('comment-pill').hidden && $('msg-menu').hidden && "
+                           "document.activeElement === $('compose-body')"))
+    self._assert_clean(c)
+
+  def test_mobile_selection_actions_follow_deselection_even_without_selectionchange(self):
+    mid = self.home.agents['dario'].call('POST', '/api/v1/messages', {
+      'to': 'owner', 'body': 'Amber meadow lavender plum',
+    })['message']['id']
+    c = self._open_page(conv_id=self.fresh_cid, block_idle_prefetch=True)
+    c.wait_for(f"!!document.querySelector('#messages [data-msg-id={json.dumps(str(mid))}] .msg-body')")
+    c.eval(f"""window.testBody = document.querySelector('#messages [data-msg-id="{mid}"] .msg-body');
+      window.blockChanges = false;
+      window.addEventListener('selectionchange', e => {{
+        if (blockChanges) e.stopImmediatePropagation();
+      }}, true); true""")
+
+    c.wait_scroll_settled('#messages', frames=4, timeout=3)
+
+    def word(start):
+      return c.eval(f"""(() => {{
+        const n = document.createTreeWalker(testBody, NodeFilter.SHOW_TEXT).nextNode();
+        const r = new Range();
+        r.setStart(n, {start}); r.setEnd(n, {start + 6});
+        const b = r.getBoundingClientRect();
+        return [b.x + b.width / 2, b.y + b.height / 2];
+      }})()""")
+
+    def select():
+      c.eval('blockChanges = false; document.activeElement.blur(); true')
+      _double_tap(c, *word(6))
+      c.wait_for("String(getSelection()) === 'meadow' && !$('comment-pill').hidden", timeout=4)
+
+    cleared = "getSelection().isCollapsed && $('comment-pill').hidden && $('msg-menu').hidden"
+    for where in ('message', 'composer', 'header', 'late'):
+      with self.subTest(where=where):
+        select()
+        c.eval('blockChanges = true; true')
+        if where == 'message':
+          _tap(c, *word(13))
+        elif where == 'composer':
+          _tap(c, *c.eval("""(() => { const r = $('compose-body').getBoundingClientRect();
+            return [r.x + r.width / 2, r.y + r.height / 2]; })()"""))
+          c.wait_for("document.activeElement === $('compose-body')")
+        elif where == 'header':
+          _tap(c, *c.eval("""(() => { const r = document.querySelector('#conv-header .conv-who').getBoundingClientRect();
+            return [r.x + r.width / 2, r.y + r.height / 2]; })()"""))
+        else:
+          # Model WebKit finishing a handle gesture after the last touch event.
+          c.eval("""document.dispatchEvent(new Event('touchend'));
+            queueMicrotask(() => getSelection().collapseToEnd()); true""")
+        c.wait_for(cleared, timeout=1)
+
+    for collapse in ('collapseToStart', 'removeAllRanges'):
+      select()
+      _tap(c, *word(6))
+      c.wait_for("!$('msg-menu').hidden && $('comment-pill').hidden")
+      self.assertEqual(c.eval("[...$('msg-menu').querySelectorAll('[data-act]')].map(b => b.dataset.act)"),
+                       ['copy-selection', 'comment-selection'])
+      c.eval(f'getSelection().{collapse}(); true')
+      c.wait_for(cleared, timeout=1)
+    # Ordinary message actions have no selection dependency.
+    c.eval("""testBody.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true,
+      clientX:100, clientY:150})); true""")
+    c.wait_for("!$('msg-menu').hidden && !$('msg-menu').querySelector('[data-act=copy-selection]')")
+    c.eval("document.dispatchEvent(new Event('selectionchange')); true")
+    self.assertTrue(c.eval("!$('msg-menu').hidden"))
+    self._assert_clean(c)
+
   def test_desktop_mouse_selection_and_contextmenu_unchanged(self):
     body = 'Desktop selection regression message with AlphaWord and BetaWord.'
     mid = self.home.agents['dario'].call('POST', '/api/v1/messages', {

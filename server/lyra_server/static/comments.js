@@ -168,7 +168,7 @@
     if (!selection || selection.isCollapsed || !containerEl) return null;
     if (typeof selection.rangeCount === 'number' && selection.rangeCount < 1) return null;
     var range = typeof selection.getRangeAt === 'function' ? selection.getRangeAt(0) : null;
-    if (!range) return null;
+    if (!range || range.collapsed) return null;
     var startEl = elementOf(range.startContainer);
     var endEl = elementOf(range.endContainer);
     if (!startEl || !endEl) return null;
@@ -2800,7 +2800,9 @@
         hidePill();
         return;
       }
+      // A live iframe selection has its own controller. A hidden pill can be reused by the chat.
       if (pill.dataset.widgetPill === '1' && !pill.hidden) return;
+      delete pill.dataset.widgetPill;
       var msgMenu = root.document.getElementById('msg-menu');
       if ((msgMenu && !msgMenu.hidden) || root.document.querySelector('.ext-msg-menu:not([hidden])')) { hidePill(); return; }
       var conv = d.getConv ? d.getConv() : null;

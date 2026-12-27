@@ -199,17 +199,20 @@
   }
 
   async function openTouchSelectionMenu(tap, seq) {
-    if (tap.isExt) {
-      if (seq !== touchMenuSeq || tap.session !== S.session || tap.navigation !== S.navigation) return;
-      if (!tap.msgEl.isConnected || anyDialogOpen() || window.LyraFederation?.isCommentSheetOpen?.()) return;
-      if (!tap.range.startContainer.isConnected || !tap.range.endContainer.isConnected) return;
+    if (seq !== touchMenuSeq || tap.session !== S.session || tap.navigation !== S.navigation) return;
+    if (!tap.msgEl.isConnected || anyDialogOpen() || commentsUI?.isSheetOpen?.() ||
+        window.LyraFederation?.isCommentSheetOpen?.()) return;
+    if (!tap.range.startContainer.isConnected || !tap.range.endContainer.isConnected) return;
+    // Restore a range collapsed by the tap itself, never a later dismissal during lazy loading.
+    const sel = window.getSelection();
+    if (!sel) return;
+    if (sel.isCollapsed) {
       try {
-        const sel = window.getSelection && window.getSelection();
-        if (sel && sel.isCollapsed) {
-          sel.removeAllRanges();
-          sel.addRange(tap.range.cloneRange());
-        }
-      } catch (_e) {}
+        sel.removeAllRanges();
+        sel.addRange(tap.range.cloneRange());
+      } catch (_e) { return; }
+    }
+    if (tap.isExt) {
       await window.LyraFederation?.openTouchSelectionMenu?.({
         ...tap,
         isStale: () => seq !== touchMenuSeq || tap.session !== S.session || tap.navigation !== S.navigation || anyDialogOpen(),
@@ -223,16 +226,10 @@
     if (!tap.range.startContainer.isConnected || !tap.range.endContainer.isConnected) return;
     const box = $('messages');
     if (!box || !box.contains(tap.msgEl)) return;
-    try {
-      const sel = window.getSelection && window.getSelection();
-      if (sel && sel.isCollapsed) {
-        sel.removeAllRanges();
-        sel.addRange(tap.range.cloneRange());
-      }
-    } catch (_e) {}
-    const fakeSel = { isCollapsed: false, rangeCount: 1, getRangeAt: () => tap.range };
-    let selCtx = MOD.comments ? MOD.comments.resolveSelectionContext(fakeSel, box, tap.msgId) : null;
+    if (sel.isCollapsed || !sel.rangeCount) return;
+    let selCtx = MOD.comments ? MOD.comments.resolveSelectionContext(sel, box, tap.msgId) : null;
     if (!selCtx) {
+      if (MOD.comments) return;
       const quoteText = String(tap.range.toString() || '').trim();
       if (!quoteText) return;
       selCtx = { messageId: tap.msgId, msgEl: tap.msgEl, anchorKind: 'body', quoteText, range: tap.range };
@@ -405,6 +402,7 @@
       if (nowMs - tap.t <= TAP_MAX_MS && Math.hypot(ev.clientX - tap.x, ev.clientY - tap.y) <= MOVE_PX) {
         const sel = window.getSelection && window.getSelection();
         if (sel && !sel.isCollapsed) sel.removeAllRanges();
+        syncMessageSelection();
       }
       return;
     }

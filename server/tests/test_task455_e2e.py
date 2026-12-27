@@ -26,7 +26,7 @@ import test_task401_part2_e2e as t401  # noqa: E402
 import test_task433_e2e as t433  # noqa: E402
 import test_task445_e2e as t445  # noqa: E402
 from cdp import CHROME_REQUIRED, Chrome, find_chrome  # noqa: E402
-from test_task424_e2e import _select_in_frame, _set_textarea  # noqa: E402
+from test_task424_e2e import _eval_in_widget_frame, _select_in_frame, _set_textarea  # noqa: E402
 
 J = json.dumps
 BROWSER = unittest.skipUnless(os.environ.get('LYRA_BROWSER_TESTS') == '1', 'set LYRA_BROWSER_TESTS=1 to run Chrome tests')
@@ -219,6 +219,12 @@ class JoinedWidgetComments(JoinedOrgs, unittest.TestCase):
     c = self.open_page(self.home['base'], 390, 844, theme='dark')
     self.launch(c, phone=True)
     pill = "(() => { const p = document.getElementById('comment-pill'); return !!p && !p.hidden && p.matches(':popover-open') && p.getBoundingClientRect().width > 0; })()"
+    # The joined widget owns the pill even though its chat is not the active Home chat.
+    _select_in_frame(c, self.mid, 'agreed phrase')
+    c.wait_for(pill, timeout=8)
+    _eval_in_widget_frame(c, self.mid, 'getSelection().removeAllRanges(); true')
+    c.wait_for("$('comment-pill').hidden && !$('comment-pill').dataset.widgetPill && "
+               "!$('comment-pill').matches(':popover-open')", timeout=1)
     # The button over Full View leaves with it, and is there again for the next selection.
     _select_in_frame(c, self.mid, 'agreed phrase')
     c.wait_for(pill, timeout=8)
