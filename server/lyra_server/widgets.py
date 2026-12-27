@@ -1090,7 +1090,8 @@ class WidgetsMixin:
     for row in c.execute('SELECT sha256 FROM widget_bundles b WHERE created_at<=? '
                          'AND NOT EXISTS (SELECT 1 FROM widget_uploads WHERE sha256=b.sha256) '
                          'AND NOT EXISTS (SELECT 1 FROM widget_states WHERE bundle_sha256=b.sha256) '
-                         'AND NOT EXISTS (SELECT 1 FROM widget_code_groups WHERE bundle_sha256=b.sha256) LIMIT 100',
+                         'AND NOT EXISTS (SELECT 1 FROM widget_code_groups WHERE bundle_sha256=b.sha256) '
+                         'AND NOT EXISTS (SELECT 1 FROM widget_code_revisions WHERE bundle_sha256=b.sha256) LIMIT 100',
                          (now - DAY,)).fetchall():
       (self.settings.attachments_path / bundle_path(row[0])).unlink(missing_ok=True)
       c.execute('DELETE FROM widget_bundles WHERE sha256=?', (row[0],))
@@ -1103,12 +1104,17 @@ class WidgetsMixin:
           raise ApiError(422, 'bad_bundle_sha256')
         if sha256.lower() != sha:
           raise ApiError(409, 'bundle_changed', current_sha256=sha)
-      fmt = c.execute('SELECT format_version FROM widget_bundles WHERE sha256=?', (sha,)).fetchone()[0]
-      try:
-        html = checked_html((self.settings.attachments_path / bundle_path(sha)).read_bytes(), sha)
-      except (ValueError, OSError, EOFError, zlib.error):
-        raise ApiError(410, 'widget_bundle_unavailable') from None
-      return dict(sha256=sha, format_version=fmt, html=html)
+      return self._verified_widget_bundle(c, sha)
+
+  def _verified_widget_bundle(self, c, sha):
+    fmt = c.execute('SELECT format_version FROM widget_bundles WHERE sha256=?', (sha,)).fetchone()
+    if not fmt:
+      raise ApiError(410, 'widget_bundle_unavailable')
+    try:
+      html = checked_html((self.settings.attachments_path / bundle_path(sha)).read_bytes(), sha)
+    except (ValueError, OSError, EOFError, zlib.error):
+      raise ApiError(410, 'widget_bundle_unavailable') from None
+    return dict(sha256=sha, format_version=fmt[0], html=html)
 
   def widget_state(self, actor, mid, *, include_all=False):
     with self.db.read() as c:
@@ -1145,6 +1151,8 @@ class WidgetsMixin:
       out = dict(_metadata(w, editor), message_id=mid, bundle_sha256=w['bundle_sha256'], viewer=viewer,
                  can_edit_state=can_state, can_edit_code=can_code, can_edit=(can_state or can_code),
                  can_reopen=can_reopen, can_takeover_lease=can_takeover,
+                 can_view_history=actor['kind'] != 'guest' and (can_state or can_code or
+                   (bool(w['ended']) and any(self._widget_edit_caps(c, actor, w, ignore_ended=True)))),
                  can_manage_collaborators=manage, can_view_audit=(live or w['mode'] == 'static'),
                  can_rename=can_rename, can_quick_list=can_quick_list, edit_lease=self._active_lease_view(c, actor, mid, now),
                  recent_chat=self._chat_page(c, actor, w, None, 20), public=json.loads(w['public_json']),
@@ -1776,6 +1784,7 @@ class WidgetsMixin:
                 (mid, sha, mode, title, summary, height, ctrl, public, now, actor['id'], actor['id'],
                  via_token, int(quiet_actions), int(allow_collab), quick_listed))
       self._change_private(c, mid, private, 1, now)
+      self._record_widget_revision(c, mid, actor, now)
       if media_ids:
         self._check_and_bind_widget_media(c, actor, cid, mid, media_ids, now, existing_ids=())
       res['message'] = self.message_view(mid, c=c, viewer=actor)
@@ -2423,7 +2432,7 @@ class WidgetsMixin:
         elif 'upload_id' in data:
           uid = _id(data['upload_id'])
           sha = self._pending_widget_sha(c, actor, cid, uid, now)
-        link, plan = self._plan_code_edit(c, actor, w, data, sha)
+        link, plan = self._prepare_code_edit(c, actor, w, data, sha, now)
         title = _text(data.get('title', w['title']), 100, 'title')
         summary = _text(data.get('summary', w['summary']), 500, 'summary')
         before, after = {}, {}
@@ -2557,7 +2566,7 @@ class WidgetsMixin:
       elif 'upload_id' in data:
         uid = _id(data['upload_id'])
         sha = self._pending_widget_sha(c, actor, cid, uid, now)
-      link, plan = self._plan_code_edit(c, actor, w, data, sha)
+      link, plan = self._prepare_code_edit(c, actor, w, data, sha, now)
       new_bundle = ('html' in data) or ('upload_id' in data)
       new_author_id = w['author_principal_id']
       is_guest_author = (w['au_kind'] == 'guest')

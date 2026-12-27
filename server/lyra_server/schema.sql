@@ -1799,6 +1799,61 @@ BEGIN
 END;
 -- Shared widget code v64 end
 
+-- Widget code revisions v72 begin
+CREATE TABLE IF NOT EXISTS widget_code_revisions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  widget_message_id INTEGER REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  code_group_id INTEGER REFERENCES widget_code_groups(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL CHECK (seq >= 1),
+  widget_rev INTEGER,
+  bundle_sha256 TEXT NOT NULL REFERENCES widget_bundles(sha256),
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  change_note TEXT NOT NULL DEFAULT '',
+  restored_from_seq INTEGER,
+  actor_principal_id INTEGER REFERENCES principals(id),
+  actor_kind TEXT NOT NULL DEFAULT 'principal' CHECK (actor_kind IN ('principal','bot','system')),
+  actor_label TEXT,
+  created_at REAL NOT NULL,
+  CHECK ((widget_message_id IS NULL) != (code_group_id IS NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_widget_code_revisions_widget ON widget_code_revisions(widget_message_id, seq)
+  WHERE widget_message_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_widget_code_revisions_group ON widget_code_revisions(code_group_id, seq)
+  WHERE code_group_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_widget_code_revisions_widget ON widget_code_revisions(widget_message_id, seq DESC);
+CREATE INDEX IF NOT EXISTS ix_widget_code_revisions_group ON widget_code_revisions(code_group_id, seq DESC);
+CREATE INDEX IF NOT EXISTS ix_widget_code_revisions_bundle ON widget_code_revisions(bundle_sha256);
+
+-- The v64 trigger dissolves a two-card group as soon as either link goes. Save both histories
+-- first, including when a message is cancelled or deleted. Chat-specific text stays local.
+CREATE TRIGGER IF NOT EXISTS widget_code_history_unlink BEFORE DELETE ON widget_code_links
+BEGIN
+  INSERT OR IGNORE INTO widget_code_revisions
+    (widget_message_id,seq,widget_rev,bundle_sha256,title,summary,change_note,restored_from_seq,
+     actor_principal_id,actor_kind,actor_label,created_at)
+  -- Keep the group's numbering. If this card's actual code would not survive its first
+  -- standalone edit, reserve the newest slot for a local baseline (including on v71 upgrade).
+  WITH tip AS (
+    SELECT MAX(seq) AS seq FROM widget_code_revisions WHERE code_group_id=OLD.code_group_id
+  ), leaving AS (
+    SELECT w.message_id,w.title,w.summary,w.rev,w.bundle_sha256,w.updated_at,tip.seq,
+           NOT EXISTS (SELECT 1 FROM widget_code_revisions r WHERE r.code_group_id=OLD.code_group_id
+                       AND r.seq > tip.seq - 29 AND r.bundle_sha256=w.bundle_sha256) AS needs_baseline
+    FROM widget_code_links l JOIN widget_states w ON w.message_id=l.message_id CROSS JOIN tip
+    WHERE l.code_group_id=OLD.code_group_id AND tip.seq IS NOT NULL AND (l.message_id=OLD.message_id OR
+      (SELECT COUNT(*) FROM widget_code_links WHERE code_group_id=OLD.code_group_id) <= 2)
+  )
+  SELECT w.message_id,r.seq,r.widget_rev,r.bundle_sha256,w.title,'',r.change_note,r.restored_from_seq,
+         r.actor_principal_id,r.actor_kind,r.actor_label,r.created_at
+  FROM leaving w JOIN widget_code_revisions r ON r.code_group_id=OLD.code_group_id
+  WHERE r.seq > w.seq + w.needs_baseline - 30
+  UNION ALL
+  SELECT message_id,seq+1,rev,bundle_sha256,title,summary,'',NULL,NULL,'system',NULL,updated_at
+  FROM leaving WHERE needs_baseline;
+END;
+-- Widget code revisions v72 end
+
 -- Widget records v65 begin
 -- A widget may keep records: a tree of short texts with a topic, small JSON data and reactions. The server does not know
 -- what a widget uses them for. root_id and depth place a reply in its thread; topic is copied from the root. reply_count

@@ -493,6 +493,8 @@ class Task465Step2R2Regressions(Task465Step2R2Base):
     bk_blob.write_bytes(raw)
     self.app.stop()
 
+    from schema_fixtures import as_v71
+    as_v71(self.settings.db_path)
     # 1) First attempt with symlink export path fails after writing local copy & rolling back DB.
     target = self.root / 'target.json'
     target.write_text('x', encoding='utf-8')

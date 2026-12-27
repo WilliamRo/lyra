@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 71
+SCHEMA_VERSION = 72
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -963,6 +963,9 @@ COMMIT;""")
       if v < 71:
         self._migrate_v71()
         v = 71
+      if v < 72:
+        self._migrate_v72()
+        v = 72
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1157,6 +1160,39 @@ COMMIT;""")
     ]
     try:
       self.conn.executescript(''.join(steps))
+    except Exception:
+      if self.conn.in_transaction:
+        self.conn.rollback()
+      raise
+
+  def _migrate_v72(self):
+    """Give each independent code stream one baseline, including ended widgets and groups without a lead."""
+    ddl = _schema_sql().split('-- Widget code revisions v72 begin', 1)[1].split('-- Widget code revisions v72 end', 1)[0]
+    try:
+      self.conn.executescript('BEGIN IMMEDIATE;' + ddl)
+      # Even a zero-row INSERT into an AUTOINCREMENT table creates an sqlite_sequence
+      # entry. Leave that metadata untouched when upgrading a database without widgets.
+      if self.conn.execute('SELECT 1 FROM widget_states LIMIT 1').fetchone():
+        self.conn.execute("""
+          INSERT INTO widget_code_revisions
+            (widget_message_id,seq,widget_rev,bundle_sha256,title,summary,actor_kind,actor_principal_id,created_at)
+          SELECT w.message_id,1,w.rev,w.bundle_sha256,w.title,w.summary,
+                 CASE WHEN w.author_principal_id IS NULL THEN 'system' ELSE 'principal' END,w.author_principal_id,w.updated_at
+          FROM widget_states w
+          WHERE NOT EXISTS (SELECT 1 FROM widget_code_links WHERE message_id=w.message_id)
+            AND NOT EXISTS (SELECT 1 FROM widget_code_revisions WHERE widget_message_id=w.message_id)
+        """)
+      if self.conn.execute('SELECT 1 FROM widget_code_groups LIMIT 1').fetchone():
+        self.conn.execute("""
+          INSERT INTO widget_code_revisions
+            (code_group_id,seq,widget_rev,bundle_sha256,title,summary,actor_kind,created_at)
+          SELECT g.id,1,w.rev,g.bundle_sha256,COALESCE(w.title,'Shared widget'),'', 'system',g.updated_at
+          FROM widget_code_groups g LEFT JOIN widget_states w ON w.message_id=g.lead_message_id
+          WHERE NOT EXISTS (SELECT 1 FROM widget_code_revisions WHERE code_group_id=g.id)
+        """)
+      self.conn.execute('PRAGMA user_version=72')
+      self.conn.execute("UPDATE meta SET value='72' WHERE key='schema_version'")
+      self.conn.commit()
     except Exception:
       if self.conn.in_transaction:
         self.conn.rollback()

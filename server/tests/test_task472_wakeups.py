@@ -1121,6 +1121,7 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
 
   def _to_v70(self, path):
     with redirect_stdout(io.StringIO()):
+      self.assertEqual(load_script('downgrade_v71').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v70').main([str(path), '--yes']), 0)
 
   @staticmethod
@@ -1129,7 +1130,7 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
       "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
 
   def test_schema_v70_backup_downgrade_v69_and_prune(self):
-    self.assertEqual(SCHEMA_VERSION, 71)
+    self.assertEqual(SCHEMA_VERSION, 72)
     self.assertIn('agent_wakeups', backup.TABLES)
     self.assertIn('agent_wakeup_audit', backup.TABLES)
     script = ROOT / 'scripts' / 'downgrade_v69.py'
@@ -1182,8 +1183,8 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
           down = self.shape(raw)
         self.assertEqual(self.script(empty, '--yes')[0], 2)  # already v69
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (71, 71, current))
-          db._migrate_v70(), db._migrate_v71()  # idempotent
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (72, 72, current))
+          db._migrate_v70(), db._migrate_v71(), db._migrate_v72()  # idempotent
           self.assertEqual(self.shape(db.conn), current)
       with closing(Database(fixture)):
         pass
@@ -1214,7 +1215,7 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
       # Re-upgrade cleanly to v71.
       with closing(Database(copy)) as db:
         self.assertEqual((db._version(), self.shape(db.conn), db.one('SELECT COUNT(*) FROM agent_wakeups')[0]),
-                         (71, current, 0))
+                         (72, current, 0))
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
 
     # 30-day pruning deletes old terminal wakeups while preserving armed wakeups and audit rows.

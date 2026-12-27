@@ -10860,6 +10860,19 @@
       if (W.state && 'can_edit' in W.state) return Boolean(W.state.can_edit);
       return Boolean(W.m && W.m.widget && W.m.widget.can_edit);
     }
+    async function openVersions(W) {
+      try {
+        await root.LyraLazy.load('widget-history-modal');
+        if (liveCard(W.key) !== W) return;
+        root.LyraWidgetHistory.open(widgetDialog(W, 'Version history', widgetAuthoredTitle(W), 'versions'),
+          { mid: W.mid, api: W.api, shell: host.assetUrl('widget-frame.html'), css: KIT_CSS, csp: FRAME_CSP,
+            resolveTheme, restored() {
+              const card = liveCard(W.key);
+              if (card) refresh(card);
+              showToast(W, 'Version restored.');
+            } });
+      } catch (_) { showToast(W, 'Could not open version history.'); }
+    }
     function canReopenWidget(W) {
       if (!W || W.scope !== 'local' || W.remote || !W.m || !W.m.widget || W.m.widget.mode !== 'live' || !isEnded(W)) return false;
       if (isConvReadOnlyIn(convOf(W))) return false;
@@ -11144,6 +11157,9 @@
           () => setQuickListed(W.mid, !W.m.widget.quick_listed, W), { act: 'quick-list', active: !!W.m.widget.quick_listed }) : null,
         canRenameWidget(W) ? item('rename', 'Rename…', () => openRename(W)) : null,
         canEditWidget(W) ? item('edit', 'Edit…', () => openEdit(W)) : null,
+        W.scope === 'local' && !W.remote && !viewerIsGuest() &&
+          (canEditWidget(W) || W.state?.viewer?.kind === 'owner' || W.state?.can_view_history || canReopenWidget(W))
+          ? item('clock', 'Version history', () => openVersions(W), { act: 'versions' }) : null,
         shareMain,
         reopenNode,
         audioNode,

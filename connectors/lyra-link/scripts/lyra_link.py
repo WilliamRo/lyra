@@ -1981,6 +1981,14 @@ def comment_command(args):
 
 
 def widget_commands(sub):
+  for command in ('widget-revisions', 'widget-rollback'):
+    p = sub.add_parser(command)
+    _add_handle_args(p)
+    p.add_argument('message', type=int)
+    if command == 'widget-rollback':
+      p.add_argument('--expected-rev', type=int, required=True)
+      p.add_argument('--target-seq', type=int, required=True)
+      p.add_argument('--note')
   for command in ('widget-send', 'widget-state', 'widget-code', 'widget-action', 'widget-reject', 'widget-chat'):
     p = sub.add_parser(command)
     _add_handle_args(p)
@@ -2105,6 +2113,13 @@ def widget_command(a, access=None):
     if access:
       access.dispatch()
     return client.widget_chat(a.message, body)
+  if a.cmd == 'widget-revisions':
+    return client.request('GET', f'/api/v1/messages/{a.message}/widget/revisions')
+  if a.cmd == 'widget-rollback':
+    body = {'expected_rev': a.expected_rev, 'target_seq': a.target_seq}
+    if a.note is not None:
+      body['note'] = a.note
+    return client.request('POST', f'/api/v1/messages/{a.message}/widget/rollback', body, retries=0)
   if a.cmd == 'widget-reject':
     return client.widget_reject(a.message, a.action_id, a.reason)
   if a.cmd == 'widget-code':
@@ -3048,7 +3063,7 @@ def main(argv=None):
                                  clear_account_id=a.clear_account_id, runtime=a.runtime))
     elif a.cmd == 'link':
       out(link.link(a.handle, SCRIPT))
-    elif a.cmd in ('widget-state', 'widget-code', 'widget-reject'):
+    elif a.cmd in ('widget-state', 'widget-code', 'widget-reject', 'widget-revisions', 'widget-rollback'):
       out(widget_command(a))
     elif a.cmd == 'widget-inspect':
       out(widget_inspect_command(a))

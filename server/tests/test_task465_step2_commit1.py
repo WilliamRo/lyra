@@ -23,7 +23,7 @@ from lyra_server.events import ApiError
 from lyra_server.web import LyraHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from schema_fixtures import as_v70
+from schema_fixtures import as_v70, as_v71
 from test_server import Client
 from webdav_stub import StandInWebDav, make_self_signed_cert
 
@@ -733,7 +733,7 @@ class Schema71AndDowngradeTests(unittest.TestCase):
       data_dir = Path(td) / 'data'
       db_path = data_dir / 'lyra.db'
       d = db.Database(db_path)
-      self.assertEqual(d.one('PRAGMA user_version')[0], 71)
+      self.assertEqual(d.one('PRAGMA user_version')[0], 72)
       # Seed Task #473 (v69 guest_atrium_state) and Task #472 (v70 agent_wakeups) rows to prove coexistence!
       with d.tx() as c:
         uid0 = c.execute(
@@ -759,6 +759,7 @@ class Schema71AndDowngradeTests(unittest.TestCase):
       cache_blob.write_bytes(b'cached')
 
       # Clean external store: 71 -> 70 -> 71 without --force or --export, preserving v69 Guest Atrium & v70 wakeups!
+      as_v71(db_path)
       r = self._run_dg(db_path, '--yes')
       self.assertEqual(r.returncode, 0, r.stderr)
       self.assertFalse((data_dir / 'cache' / 'external').exists())
@@ -769,7 +770,7 @@ class Schema71AndDowngradeTests(unittest.TestCase):
       raw_v70.close()
 
       d2 = db.Database(db_path)
-      self.assertEqual(d2.one('PRAGMA user_version')[0], 71)
+      self.assertEqual(d2.one('PRAGMA user_version')[0], 72)
       self.assertEqual(d2.one("SELECT rev FROM guest_atrium_state WHERE principal_id=?", (g0,))[0], 3)
       self.assertEqual(d2.one("SELECT note FROM agent_wakeups WHERE dedupe_key='k-coexist'")[0], 'keep-me')
 
@@ -778,7 +779,7 @@ class Schema71AndDowngradeTests(unittest.TestCase):
       db.Database(v70_path).close()
       as_v70(v70_path)
       d3 = db.Database(v70_path)
-      self.assertEqual(d3.one('PRAGMA user_version')[0], 71)
+      self.assertEqual(d3.one('PRAGMA user_version')[0], 72)
       d3.close()
 
       # Add external_store + 2 moved files: one with a backup copy, one without.
@@ -820,6 +821,7 @@ class Schema71AndDowngradeTests(unittest.TestCase):
       d2.close()
 
       # Refuses while b_remote is still only on storage — AND does not mutate attachments before aborting!
+      as_v71(db_path)
       r = self._run_dg(db_path, '--yes')
       self.assertNotEqual(r.returncode, 0)
       self.assertIn('Bring the files back first', r.stderr)
@@ -832,6 +834,7 @@ class Schema71AndDowngradeTests(unittest.TestCase):
       with dd.tx() as c:
         c.execute("INSERT INTO store_deletes(object_name, size_bytes, queued_at, tries) VALUES ('obj123', 500, 1.0, 0)")
       dd.close()
+      as_v71(only_del_db)
       r_no_exp = self._run_dg(only_del_db, '--yes')
       self.assertNotEqual(r_no_exp.returncode, 0)
       exp1 = Path(td) / 'exp1.json'
@@ -856,7 +859,7 @@ class Schema71AndDowngradeTests(unittest.TestCase):
 
       # Re-opening upgrades back to 71 cleanly, with Guest Atrium + wakeups still intact.
       d4 = db.Database(db_path)
-      self.assertEqual(d4.one('PRAGMA user_version')[0], 71)
+      self.assertEqual(d4.one('PRAGMA user_version')[0], 72)
       self.assertEqual(d4.one("SELECT rev FROM guest_atrium_state WHERE principal_id=?", (g0,))[0], 3)
       self.assertEqual(d4.one("SELECT note FROM agent_wakeups WHERE dedupe_key='k-coexist'")[0], 'keep-me')
       d4.close()

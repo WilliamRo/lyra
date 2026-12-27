@@ -3,7 +3,19 @@ from contextlib import closing
 import sqlite3
 
 
+def as_v71(path):
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '72':
+      raise AssertionError('fixture must be schema 72')
+    c.execute('BEGIN')
+    c.execute('DROP TRIGGER widget_code_history_unlink')
+    c.execute('DROP TABLE widget_code_revisions')
+    c.execute("UPDATE meta SET value='71' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=71')
+
+
 def as_v70(path):
+  as_v71(path)
   with closing(sqlite3.connect(path)) as c, c:
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '71':
       raise AssertionError('fixture must be schema 71')

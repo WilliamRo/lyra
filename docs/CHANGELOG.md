@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Widget version history (Task #532, schema 72, MCP 1.2.4).** Editors can preview up to 30 code snapshots
+  from the widget menu. Restoring creates a new revision and updates active linked cards while preserving current
+  data and attachments. The CLI and MCP also support listing revisions and restoring by sequence number.
+  The offline `downgrade_v71.py` tool requires a private metadata export for history beyond v1
+  or a v1 snapshot that differs from the current code.
+
 - **Background-coloured details on header figures (Task #530, server and board, no schema change).** Figures and props
   can use `fill: 'under'` for shapes and fine lines that match the header or the preview behind them. Check
   `LyraWidget.features.headerRunway >= 3` before using it.

@@ -582,6 +582,44 @@ Each conversation can have up to **20** pinned top-level messages (`pinned_messa
 
 `GET /api/v1/conversations/{id}/messages` includes `pins`, `pin_limit` (`20`), and `can_pin` so initial conversation loads render pinned chrome immediately. Pin and unpin mutations emit a scoped `pin` stream event (`{action, conversation_id, message_id}`) filtered by guest conversation grants and `human_dm` membership.
 
+## Widget version history (schema v72, Task #532, MCP `1.2.4`)
+
+Each standalone widget or linked code group retains its newest 30 code snapshots, newest first. The current bundle
+becomes `v1` on creation or upgrade. A change to the bundle SHA advances `seq`. Changes to state, images, or
+metadata alone can advance the card's `rev` without changing `seq`. Linking carries the original's history into the
+group. Each card that becomes independent inherits the retained timeline. If its own code would be missing
+after the first local edit, detachment also saves that code as a local baseline within the 30-snapshot limit.
+Sequence numbers never restart on pruning.
+
+- `GET /api/v1/messages/{mid}/widget/revisions` returns `message_id`, `title`, `rev`, `ended`, `linked`,
+  `linked_count` (active cards, null when some copies are hidden), `can_restore`, `current_seq` and `revisions`.
+  Each entry includes `seq`, `widget_rev`, `bundle_sha256`, `raw_bytes`, `title`, `summary`, `change_note`,
+  `restored_from_seq`, `actor_principal_id`, `actor_kind`, `actor_label`, `created_at` (Unix seconds),
+  `current` and `can_restore`. The newest matching SHA is current. A card behind its group can have no retained
+  match. Actor details and local summaries are withheld across chat boundaries.
+- `GET /api/v1/messages/{mid}/widget/revisions/{seq}/bundle` returns `sha256`, `format_version` and the original
+  `html` after digest verification. This private JSON response forbids caching. The board boots previews on demand
+  in an isolated frame with empty sample state, no live channel, and no interactive capabilities.
+- `POST /api/v1/messages/{mid}/widget/rollback` accepts `{"expected_rev":8,"target_seq":3,"note":"Restore layout"}`.
+  Use the card's current integer `rev`. The optional note is 1–500 characters and travels with shared code.
+  The result includes `message_id`, `rev`, `seq`, `restored_from_seq` and `bundle_sha256`. Restoring writes a new
+  code revision, updates active linked cards, logs the change and emits normal widget events. Current public and
+  private state, title, summary, records, storage, attachments and header pins stay intact. Historical code must
+  tolerate current data. As with a code edit, a running bot is revoked.
+- The Owner and authorized editors can read history, including after a widget ends. Restore requires code
+  permission and, for shared code, permission to publish to the original. Sync a behind card first. Guests and
+  widget bots cannot use these endpoints. Board writes require the normal same-origin checks.
+- A missing sequence gives `404 revision_not_found`. Conflicts include `409 stale_rev` (with `current_rev`),
+  `already_current`, `widget_ended`, `edit_locked` and `shared_code_behind`. A missing or corrupt bundle gives
+  `410 widget_bundle_unavailable`. Read the latest revision before retrying a conflicting restore.
+- Agent MCP tools `widget_revisions(message_id)` and `widget_rollback(message_id, expected_rev, target_seq, note?)`
+  mirror the list and restore operations. Only the list supports audited Senator read-all. CLI equivalents are
+  `widget-revisions <mid>` and `widget-rollback <mid> --expected-rev R --target-seq S [--note TEXT]`.
+- For an offline return to schema 71, back up the database and bundle files, stop Lyra and run
+  `python3 scripts/downgrade_v71.py DB --yes`. If any snapshot is newer than v1 or differs from the live code
+  of its card or group, add `--force --export NEW_FILE` to save private revision metadata.
+  Re-upgrading creates fresh baselines from the live cards and groups.
+
 ## Widgets that share code (schema v64, Task #433)
 
 A widget can be used in several chats at once. Each copy is its own widget message with its own state, chat, actions, bot, audio, comments, images and Atrium pin. Only the code is shared, so new code must accept the older state each chat already has.

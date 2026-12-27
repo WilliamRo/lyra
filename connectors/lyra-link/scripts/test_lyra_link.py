@@ -1303,6 +1303,14 @@ class WidgetCommandTests(Base):
       request.assert_called_once()
       return request.call_args
 
+  def test_widget_revision_commands(self):
+    call = self.command('widget-revisions', '9')
+    self.assertEqual(call.args, ('GET', '/api/v1/messages/9/widget/revisions'))
+    call = self.command('widget-rollback', '9 --expected-rev 8 --target-seq 3 --note Restore')
+    self.assertEqual(call.args, ('POST', '/api/v1/messages/9/widget/rollback',
+                                 {'expected_rev': 8, 'target_seq': 3, 'note': 'Restore'}))
+    self.assertEqual(call.kwargs['retries'], 0)
+
   def test_send_and_read(self):
     data = {'private_states': {'2': {'note': 'mine'}}, 'html': '<p>Sample</p>'}
     call = self.command('widget-send', '--conversation 4 --stdin --title Sample --summary Ready --mode live', data)

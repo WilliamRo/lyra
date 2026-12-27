@@ -936,18 +936,20 @@ class SharedCodeCleanupTests(_SharedCodeBase):
     return (self.settings.attachments_path / bundle_path(sha)).is_file(), \
       self.app.db.one('SELECT 1 FROM widget_bundles WHERE sha256=?', (sha,)) is not None
 
-  def test_old_code_is_collected_and_current_code_is_kept(self):
+  def test_retained_code_and_current_code_are_kept(self):
     src, b, c = self.three(html='<b>gc1</b>')
     self.patch(self.actl, src, html='<b>gc2</b>')
     self.sweep()
-    self.assertEqual((self.bundle('<b>gc1</b>'), self.bundle('<b>gc2</b>')), ((False, False), (True, True)))
+    self.assertEqual((self.bundle('<b>gc1</b>'), self.bundle('<b>gc2</b>')), ((True, True), (True, True)))
     # A copy that published once has a bound upload of its own; a later update must retire it.
     self.patch(self.sen, c, html='<b>gc3</b>')
     self.patch(self.actl, src, html='<b>gc4</b>')
     self.assertEqual(self.app.db.one('SELECT COUNT(*) FROM widget_uploads WHERE bound_message_id=?', (c,))[0], 0)
     self.sweep()
-    self.assertEqual((self.bundle('<b>gc3</b>'), self.bundle('<b>gc4</b>')), ((False, False), (True, True)))
-    # An archived copy holds the last reference to its own snapshot.
+    self.assertEqual((self.bundle('<b>gc3</b>'), self.bundle('<b>gc4</b>')), ((True, True), (True, True)))
+    # Isolate the archived copy's reference from the new history retention guard.
+    with self.app.db.tx() as conn:
+      conn.execute('DELETE FROM widget_code_revisions WHERE code_group_id=?', (self.group(src)['id'],))
     self.archive(self.b)
     self.patch(self.actl, src, html='<b>gc5</b>')
     self.sweep()
@@ -960,6 +962,7 @@ class SharedCodeCleanupTests(_SharedCodeBase):
     with self.app.db.tx() as conn:
       conn.execute("INSERT OR IGNORE INTO widget_bundles(sha256,storage_path,raw_bytes,gz_bytes,created_at) VALUES(?,?,1,1,?)",
                    ('f' * 64, bundle_path('f' * 64), self.app.now()))
+      conn.execute('DELETE FROM widget_code_revisions WHERE code_group_id=?', (self.group(src)['id'],))
       conn.execute('UPDATE widget_states SET bundle_sha256=? WHERE message_id IN (?,?,?)', ('f' * 64, src, b, c))
       conn.execute('UPDATE widget_uploads SET bound_message_id=NULL,expires_at=0 WHERE bound_message_id=?', (src,))
     self.sweep()
@@ -1023,9 +1026,9 @@ class SharedCodeSchemaTests(_SharedCodeBase):
       "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
 
   def test_v64_backup_and_downgrade_v63(self):
-    self.assertEqual(SCHEMA_VERSION, 71)
+    self.assertEqual(SCHEMA_VERSION, 72)
     names = ('widget_code_groups', 'widget_code_links', 'widget_code_audit')
-    self.assertEqual(backup.TABLES[-10:-7], names)
+    self.assertEqual(backup.TABLES[-11:-8], names)
     script = TESTS.parents[1] / 'scripts/downgrade_v63.py'
     if os.name == 'posix':
       self.assertTrue(stat.S_IMODE(script.stat().st_mode) & 0o100)         # a checkout's umask may drop the rest
@@ -1042,6 +1045,8 @@ class SharedCodeSchemaTests(_SharedCodeBase):
       # Empty: --yes alone is enough. The result matches a v63 database and upgrades again, twice.
       def to_v64(path):
         with redirect_stdout(io.StringIO()):
+          opts = ['--force', '--export', str(path) + '.history'] if path != empty else []
+          self.assertEqual(load_script('downgrade_v71').main([str(path), '--yes', *opts]), 0)
           self.assertEqual(load_script('downgrade_v70').main([str(path), '--yes']), 0)
           self.assertEqual(load_script('downgrade_v69').main([str(path), '--yes']), 0)
           self.assertEqual(load_script('downgrade_v68').main([str(path), '--yes']), 0)
@@ -1067,7 +1072,7 @@ class SharedCodeSchemaTests(_SharedCodeBase):
           self.assertEqual(raw.execute('PRAGMA user_version').fetchone()[0], 63)
         self.assertEqual(self.run_script(empty, '--yes')[0], 2)             # already v63
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0]), (71, 71))
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0]), (72, 72))
           self.assertEqual(self.schema(db.conn), current)
         self.assertEqual(to_v64(empty), v64)
       with closing(Database(empty)):
@@ -1104,7 +1109,7 @@ class SharedCodeSchemaTests(_SharedCodeBase):
         raw.rollback()
       self.assertEqual(self.run_script(copy, '--yes', '--force', '--export', tmp / 'x.json')[0], 2)
       with closing(Database(copy)) as db:
-        self.assertEqual((db._version(), db.one('SELECT COUNT(*) FROM widget_code_links')[0]), (71, 0))
+        self.assertEqual((db._version(), db.one('SELECT COUNT(*) FROM widget_code_links')[0]), (72, 0))
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
         self.assertEqual(self.schema(db.conn), current)
       # An existing export is never overwritten.

@@ -2060,6 +2060,23 @@ def h_widget_send(ctx, cid):
   return ctx.app.send_widget(ctx.principal, int(cid), ctx.body(limit=2 * 1024 * 1024, unique_fields=True))
 
 
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget/revisions', SHARED)
+def h_widget_revisions(ctx, mid):
+  return ctx.app.widget_revisions(ctx.principal, int(mid))
+
+
+@route('GET', r'/api/v1/messages/(\d{1,19})/widget/revisions/(\d{1,19})/bundle', SHARED)
+def h_widget_revision_bundle(ctx, mid, seq):
+  return ctx.app.widget_revision_bundle(ctx.principal, int(mid), int(seq))
+
+
+@route('POST', r'/api/v1/messages/(\d{1,19})/widget/rollback', SHARED)
+def h_widget_rollback(ctx, mid):
+  if ctx.principal['kind'] == 'guest':
+    raise ApiError(403, 'widget_history_forbidden')
+  return ctx.app.widget_rollback(ctx.principal, int(mid), ctx.body(unique_fields=True))
+
+
 @route('GET', r'/api/v1/messages/(\d{1,19})/widget/bundle', SHARED)
 def h_widget_bundle(ctx, mid):
   stamps = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True).get('sha256', [])
@@ -3265,6 +3282,7 @@ GUEST_API = frozenset((
   h_agent_me, h_projects, h_project_detail, h_avatar, h_convs, h_conv_get, h_conv_msgs, h_conv_compact_run,
   h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline, h_image, h_attachment_limits,
   h_read, h_conv_send, h_widget_upload, h_widget_send, h_widget_chat_list, h_widget_chat_send,
+  h_widget_revisions, h_widget_revision_bundle, h_widget_rollback,  # authenticated denial (403)
   h_widget_state, h_widget_public, h_widget_patch, h_widget_audit, h_widget_media_list, h_widget_media_get,
   h_widget_lease_acquire, h_widget_lease_release,
   h_conv_widgets_list, h_widgets_search,
@@ -3273,6 +3291,7 @@ GUEST_SHELL_API = frozenset((
   h_agent_me, h_self_avatar, h_self_picture, h_projects, h_project_detail, h_avatar, h_convs,
   h_conv_get, h_conv_msgs, h_conv_compact_run, h_conv_pins_list, h_msg_search, h_msg_loc, h_task_timeline,
   h_image, h_attachment_limits, h_upload, h_read, h_conv_send, h_guest_shell_logout,
+  h_widget_revisions, h_widget_revision_bundle, h_widget_rollback,  # authenticated denial (403)
   h_widget_upload, h_widget_send, h_widget_bundle, h_widget_state, h_widget_public, h_widget_action,
   h_widget_withdraw, h_widget_chat_list, h_widget_chat_send, h_widget_patch, h_widget_audit,
   h_widget_lease_acquire, h_widget_lease_release,
@@ -3416,14 +3435,14 @@ class Handler(BaseHTTPRequestHandler):
       self.send_header(k, v)
     self.end_headers()
 
-  def _json(self, status, obj, cookie=None, extra=None, *, cache='no-store'):
+  def _json(self, status, obj, cookie=None, extra=None, *, cache='no-store', csp=CSP):
     data = json.dumps(obj, ensure_ascii=False).encode('utf-8')
     hdrs = dict(extra or {})
     if cookie:
       hdrs['Set-Cookie'] = cookie
     if status == 429 and isinstance(obj, dict) and obj.get('retry_after') and 'Retry-After' not in hdrs:
       hdrs['Retry-After'] = str(obj['retry_after'])
-    self._headers(status, 'application/json; charset=utf-8', len(data), hdrs, cache=cache)
+    self._headers(status, 'application/json; charset=utf-8', len(data), hdrs, cache=cache, csp=csp)
     self.wfile.write(data)
 
   def _html(self, status, html_body, *, csp, extra=None, cookie=None, referrer_policy='same-origin'):
@@ -3834,12 +3853,16 @@ class Handler(BaseHTTPRequestHandler):
         if out is not None:
           if ctx.revalidate and not ctx.is_guest:
             self._revalidated_json(out, ctx.cookie_out)
+          elif fn is h_widget_revision_bundle:
+            self._json(ctx.response_status, out, ctx.cookie_out, cache='private, no-store',
+                       csp="default-src 'none'; sandbox; frame-ancestors 'none'")
           elif fn in (h_widget_bundle, h_image):
             immutable = fn is h_widget_bundle and ctx.principal['kind'] == 'owner' and 'sha256' in ctx.query()
             cache, vary = _auth_cache(self, 'private, max-age=3600, immutable' if immutable else 'private, no-store')
             self._json(ctx.response_status, out, ctx.cookie_out, {'Vary': vary}, cache=cache)
           elif fn in (h_upload_start, h_upload_state, h_upload_part, h_attachment_remove,
                         h_widget_state, h_widget_public, h_widget_chat_list, h_widget_audit, h_widget_collaborators_get,
+                        h_widget_revisions, h_widget_rollback,
                         h_widget_media_list, h_widget_code, h_widget_rename, h_widget_lease_acquire,
                         h_widget_lease_release, h_widget_reopen, h_conv_widgets_list, h_widgets_search,
                         h_widget_bot_issue, h_widget_bot_get,

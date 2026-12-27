@@ -491,6 +491,12 @@ MCP_TOOLS = (
   *_WIDGET_TOOLS,
   *_WIDGET_INSPECT_TOOLS,
   *_WIDGET_READ_TOOLS,
+  _tool_schema('widget_revisions', 'List retained code snapshots for a widget, newest first. Read-only.',
+               ('message_id',), message_id=_pos_int_schema()),
+  _tool_schema('widget_rollback', 'Restore a code snapshot as a new revision across active linked cards. '
+               'Preserves state and records. Requires code edit permission.',
+               ('message_id', 'expected_rev', 'target_seq'), message_id=_pos_int_schema(),
+               expected_rev=_pos_int_schema(), target_seq=_pos_int_schema(), note={'type': 'string', 'maxLength': 500}),
   *_RECORD_TOOLS,
   *_ATRIUM_TOOLS,
   # --- Core conversations, delivery queue & tasks (9) ----------------------
@@ -2185,6 +2191,29 @@ def _h_widget_inspect(app, principal, args):
   return 200, {}, _tool_ok(meta)
 
 
+def _h_widget_revisions(app, principal, args):
+  _check_allowed_args('widget_revisions', args, frozenset({'message_id'}))
+  if principal['kind'] != 'agent':
+    raise ApiError(403, 'agent_required')
+  mid = _req_int(args, 'message_id')
+  with app.db.lock:
+    ra = _read_all(app, principal)
+    result = app.widget_revisions(principal, mid, allow_read_all=ra)
+    _note_reads(app, principal, ra, read_scope.message_convs(app, [mid]) if ra else (), 'widget_revisions')
+    return 200, {}, _tool_ok(result)
+
+
+def _h_widget_rollback(app, principal, args):
+  _check_allowed_args('widget_rollback', args, frozenset({'message_id', 'expected_rev', 'target_seq', 'note'}))
+  if principal['kind'] != 'agent':
+    raise ApiError(403, 'agent_required')
+  data = {k: _req_int(args, k) for k in ('expected_rev', 'target_seq')}
+  if 'note' in args:
+    data['note'] = args['note']
+  read_scope.check_mcp_credential(app, principal)
+  return 200, {}, _tool_ok(app.widget_rollback(principal, _req_int(args, 'message_id'), data))
+
+
 def _h_widget_source(app, principal, args):
   _check_allowed_args('widget_source', args, frozenset({'message_id', 'offset', 'max_chars', 'sha256'}))
   if principal['kind'] == 'guest':
@@ -2416,6 +2445,8 @@ _HANDLERS = {
   **{t['name']: _widget_handler(t) for t in _WIDGET_TOOLS},
   **{t['name']: _skill_handler(t) for t in _SKILL_TOOLS},
   'widget_inspect': _h_widget_inspect,
+  'widget_revisions': _h_widget_revisions,
+  'widget_rollback': _h_widget_rollback,
   'widget_source': _h_widget_source,
   'widget_media': _h_widget_media,
   'widget_records': _h_widget_records,

@@ -34,6 +34,7 @@ from .widget_inspect import WidgetInspectMixin
 from .widgets import WidgetsMixin
 from .widget_records import WidgetRecordsMixin
 from .widget_sharing import WidgetSharingMixin
+from .widget_revisions import WidgetRevisionsMixin
 from .registry import RegistryMixin, ROLE_TIERS
 from .projects import ProjectsMixin
 from .comments import CommentsMixin
@@ -66,7 +67,7 @@ def _file_sizes(paths):
 
 
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, FederationMixin, QuestionsMixin, MemoryMixin, SkillsMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, BreakInMixin, AtriumMixin, AtriumBarMixin, WidgetAudioMixin, WidgetInspectMixin, WidgetsMixin, WidgetSharingMixin, WidgetRecordsMixin, IdlePolicyMixin, MessagingMixin, LargeFilesMixin, ExternalStoreMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, WakeupsMixin, CiMixin, BillingMixin):
+           RegistryMixin, BreakInMixin, AtriumMixin, AtriumBarMixin, WidgetAudioMixin, WidgetInspectMixin, WidgetsMixin, WidgetSharingMixin, WidgetRevisionsMixin, WidgetRecordsMixin, IdlePolicyMixin, MessagingMixin, LargeFilesMixin, ExternalStoreMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, WakeupsMixin, CiMixin, BillingMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):

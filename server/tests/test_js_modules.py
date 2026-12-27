@@ -371,6 +371,7 @@ class StaticHygieneTests(unittest.TestCase):
       ('widgets.js', 'atrium.js'): {'LyraAtrium'},
       # Task #413: lazy widget editor loaded on Edit/Reopen click and guarded when unloaded.
       ('widgets.js', 'widget-editor.js'): {'LyraWidgetEditor'},
+      ('widgets.js', 'widget-history-modal.js'): {'LyraWidgetHistory'},
       # Task #422 Phase 1: lazy local file bridge loaded on demand from widgets.js.
       ('widgets.js', 'widget-files.js'): {'LyraWidgetFiles'},
       # Task #422 Phase 2: lazy HDF5 worker controller loaded on demand from widgets.js.

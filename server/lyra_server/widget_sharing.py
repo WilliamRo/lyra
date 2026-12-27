@@ -244,11 +244,21 @@ class WidgetSharingMixin:
       self._audit_code(c, link, mid, actor, kind, now, rev=rev if images else None, code_rev=source['media_rev'])
     return new != old, images
 
-  def _apply_shared_code(self, c, actor, mid, now, files, kind):
+  def _apply_shared_code(self, c, actor, mid, now, files, kind, *, restore_sha=None):
     """Bring one active copy up to date in its own chat. Return its event, whether a bot stopped, and any wake."""
     w, link = self._widget_row(c, mid), self._code_link(c, mid)
     rev = w['rev'] + 1
-    code, images = self._pull_shared_code(c, actor, w, link, rev, now, files, kind)
+    if restore_sha is None:
+      code, images = self._pull_shared_code(c, actor, w, link, rev, now, files, kind)
+    else:
+      # History is code-only. Never pull images or dispatch a state patch on restore.
+      code, images = restore_sha != w['bundle_sha256'], False
+      if code:
+        c.execute('UPDATE widget_uploads SET bound_message_id=NULL,expires_at=0 WHERE bound_message_id=?', (mid,))
+        c.execute('UPDATE widget_states SET bundle_sha256=? WHERE message_id=?', (restore_sha, mid))
+        if link:
+          self._audit_code(c, link, mid, actor, kind, now, rev=rev, code_rev=link['code_rev'],
+                           before=w['bundle_sha256'], after=restore_sha)
     if not (code or images):
       return None, False, False
     bot, rejected, stopped = self._active_bot_for_widget(c, mid), [], False
@@ -281,8 +291,8 @@ class WidgetSharingMixin:
     self.events.append(c, 'widget', **event)
     return event, stopped, woke
 
-  def _plan_code_edit(self, c, actor, w, data, sha):
-    """Check a patch before it writes. Return (link, None | 'publish' | 'detach')."""
+  def _prepare_code_edit(self, c, actor, w, data, sha, now):
+    """Check sharing inside the patch transaction. Return the remaining link and publish plan."""
     new_bundle = 'html' in data or 'upload_id' in data
     scope = data.get('code_scope', 'shared')
     if scope not in ('shared', 'this') or ('code_scope' in data and not new_bundle):
@@ -291,7 +301,10 @@ class WidgetSharingMixin:
     if link is None or not new_bundle:
       return link, None
     if scope == 'this':
-      return link, 'detach'
+      # Unlink while the trigger can still see the pre-edit bundle and revision. If any
+      # subsequent validation fails, the transaction rolls back both the split and its audit.
+      self._detach_code(c, actor, w, link, now)
+      return None, None
     # Resending the same code is not a code edit, unless the caller asks to share the images sent with it.
     if sha == w['bundle_sha256'] and not ('code_scope' in data and 'media_attachment_ids' in data):
       return link, None
@@ -308,9 +321,8 @@ class WidgetSharingMixin:
   def _finish_code_edit(self, c, actor, w, link, plan, sha, rev, now, files, *, media_sent, media_changed):
     """Run after the edited widget's own row is written. Return (a bot stopped, a controller was woken)."""
     mid = w['message_id']
-    if plan == 'detach':
-      self._detach_code(c, actor, w, link, now)
-      return False, False
+    if sha != w['bundle_sha256']:
+      self._record_widget_revision(c, mid, actor, now, link=link)
     if plan is None:
       if link is not None and media_changed:
         c.execute('UPDATE widget_code_links SET media_customized=1 WHERE message_id=?', (mid,))
@@ -363,7 +375,8 @@ class WidgetSharingMixin:
         for copy in self._code_copies(c, link['code_group_id']):
           self._audit_code(c, link, copy['message_id'], actor, 'detach', now, rev=None, code_rev=link['code_rev'],
                            before=copy['own_sha256'], after=copy['own_sha256'])
-        c.execute('DELETE FROM widget_code_groups WHERE id=?', (link['code_group_id'],))
+        # Unlink first so each card inherits its history before the last link drops the group.
+        c.execute('DELETE FROM widget_code_links WHERE code_group_id=?', (link['code_group_id'],))
       else:
         lease = self._active_lease_row(c, mid, now)
         if (lease is not None and lease['holder_principal_id'] != actor['id']
@@ -497,6 +510,8 @@ class WidgetSharingMixin:
                       'updated_at) VALUES(?,?,?,?,?,?)',
                       (src['mode'], src['message_id'], src['bundle_sha256'], actor['id'], now, now)).lastrowid
       link = dict(code_group_id=gid, bundle_sha256=src['bundle_sha256'], code_rev=1)
+      c.execute('UPDATE widget_code_revisions SET code_group_id=?,widget_message_id=NULL '
+                'WHERE widget_message_id=?', (gid, src['message_id']))
       self._add_code_link(c, actor, link, src['message_id'], now, rev=src['rev'], before=src['bundle_sha256'])
       return link
     if self._code_behind(c, link, src['bundle_sha256']):

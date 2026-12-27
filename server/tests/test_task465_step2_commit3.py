@@ -24,7 +24,7 @@ from lyra_server import backup, config, db, external_store
 from lyra_server.core import Lyra
 from lyra_server.events import ApiError
 
-from schema_fixtures import as_v67, as_v68, as_v69, as_v70
+from schema_fixtures import as_v67, as_v68, as_v69, as_v70, as_v71
 from test_server import Clock
 from webdav_stub import StandInWebDav
 
@@ -109,7 +109,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
         snap = Path(res['backup'])
 
         # 1) Release check DB_PROBE must PASS on ALL 30 combinations!
-        ok, summary, reason = _run_probe(snap, 71, src_dir / 'avatars')
+        ok, summary, reason = _run_probe(snap, 72, src_dir / 'avatars')
         self.assertTrue(ok, (rstate, disk_state, has_bk, summary, reason))
 
         # Verify expected bucket!
@@ -194,7 +194,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
 
         res = backup.backup(src_dir / 'lyra.db')
         snap = Path(res['backup'])
-        ok, summary, reason = _run_probe(snap, 71, src_dir / 'avatars')
+        ok, summary, reason = _run_probe(snap, 72, src_dir / 'avatars')
         self.assertTrue(ok, (rstate, d1, d2, has_bk, summary, reason))
         backup.restore(snap, dst_dir / 'lyra.db')
         # If EITHER attachment had a good live copy, BOTH restored cards MUST have intact local files!
@@ -337,7 +337,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
       with mock.patch.object(backup, '_snapshot', unlink_during_backup):
         res = backup.backup(src_dir / 'lyra.db')
       snap = Path(res['backup'])
-      ok, summary, reason = _run_probe(snap, 71, src_dir / 'avatars')
+      ok, summary, reason = _run_probe(snap, 72, src_dir / 'avatars')
       self.assertTrue(ok, (summary, reason))
       self.assertEqual(res['external_files'], 2)
       self.assertEqual(res['missing_files'], [])
@@ -390,6 +390,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
           "VALUES (?, ?, 65536, 1, ?, 'moved')", (sha, len(payload), hashlib.sha256(payload).digest()),
         )
       d.close()
+      as_v71(d71 / 'lyra.db')
       res = backup.backup(d71 / 'lyra.db')
       snap = Path(res['backup'])
       ok, summary, reason = _run_probe(snap, 71, d71 / 'avatars')
