@@ -131,6 +131,7 @@
       resetViewportZoom: function () { if (viewportZoomUI && viewportZoomUI.isZoomed()) viewportZoomUI.reset({ announce: true }); },
       loadAudio: function () { return ensureWidgetAudio(); },
       isGuest: function () { return isGuest(); },
+      isOwner: function () { return S.role === 'owner'; },
       loadImgPop: function () { return ensureImgPop(); },
       accountGen: function () { return audioAccountGen; },
       sessionGen: function () { return widgetSession; },

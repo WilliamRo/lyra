@@ -1,0 +1,73 @@
+.lw-dlg.wsu-dialog { width: min(35rem, 94vw); max-height: min(86dvh, 45rem); overflow-wrap: anywhere; }
+.wsu-dialog .lw-dlg-head { padding: 1.1rem 1.25rem .9rem; }
+.wsu-dialog .lw-dlg-title { font-size: 1.16rem; letter-spacing: -.02em; }
+.wsu-dialog .lw-dlg-sub { font-size: .875rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wsu-dialog .lw-dlg-body { padding: .25rem 1.25rem 1rem; overscroll-behavior: contain; }
+.wsu-dialog .lw-dlg-foot { padding: .75rem 1.25rem; justify-content: space-between; flex-wrap: nowrap; }
+.wsu-dialog .lw-dlg-foot button { flex: none; }
+.wsu-dialog button.ctl-face:not(.lw-dlg-x) { min-height: 34px; padding: .35rem .7rem; font-size: .84rem; }
+.wsu-dialog p, .wsu-dialog h3 { margin: 0; }
+.wsu-dialog h3 { font-size: .98rem; letter-spacing: -.01em; }
+.wsu-editor { padding-block: .85rem .3rem; }
+.wsu-hint, .wsu-link, .wsu-meta, .wsu-status { font-size: .83rem; line-height: 1.48; color: var(--muted); }
+.wsu-editor .wsu-hint { font-size: .9rem; color: var(--text); }
+.wsu-editor .wsu-link { margin: .25rem 0 .8rem; }
+.wsu-status.is-error { color: var(--bad); }
+.wsu-dialog .wsu-link { user-select: all; margin-block: .3rem; }
+.wsu-row .wsu-meta { margin-top: .14rem; }
+.wsu-row .wsu-receipt { margin-bottom: .7rem; }
+.wsu-editor label { display: block; font-size: .84rem; font-weight: 600; margin: 1rem 0 .4rem; }
+.wsu-code, .wsu-actions, .wsu-heading, .wsu-stale { display: flex; align-items: center; gap: .5rem; }
+.wsu-heading, .wsu-stale { justify-content: space-between; }
+.wsu-published { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .4rem; margin-top: .75rem; font-size: .82rem; color: var(--muted); }
+.wsu-code input { min-width: 0; flex: 1 1 0; }
+.wsu-code button { flex: none; white-space: nowrap; }
+.wsu-editor .lyra-select { width: 100%; }
+.wsu-editor :is(input,select:not(.sr-only)) {
+  width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 40px;
+  border: 1px solid var(--line-strong);
+  border-radius: .55rem;
+  padding: 0 .7rem;
+  color: var(--text);
+  background: var(--card);
+  font: inherit;
+  font-size: .94rem;
+}
+.wsu-editor input[type=datetime-local] { margin-top: .5rem; }
+.wsu-actions { justify-content: flex-end; flex-wrap: wrap; margin-top: .8rem; }
+.wsu-editor .wsu-actions { margin-top: 1.25rem; }
+.wsu-dialog .wsu-caption { color: var(--muted); font-size: .85rem; padding-block: 1rem .65rem; }
+.wsu-row { padding-block: 1rem; }
+.wsu-row + .wsu-row, .wsu-caption + .wsu-row { border-top: 1px solid var(--line); }
+.wsu-state { color: var(--muted); font-size: .78rem; font-weight: 600; }
+.wsu-row[data-status=active] .wsu-state { color: var(--ok); }
+.wsu-stale, .wsu-receipt { background: var(--bg); border: 1px solid var(--line); border-radius: .7rem; padding: .8rem; margin-top: .8rem; }
+.wsu-stale { flex-wrap: wrap; color: var(--warn); font-size: .85rem; font-weight: 600; }
+.wsu-receipt { display: grid; grid-template-columns: auto auto; justify-content: start; gap: .5rem; font-size: .83rem; }
+.wsu-receipt :is(strong,span) { grid-column: 1/-1; }
+.wsu-receipt strong { font: 600 1.2rem ui-monospace, monospace; user-select: all; white-space: pre-wrap; }
+@media (pointer: coarse), (width < 640px) {
+  .wsu-dialog button.ctl-face, .wsu-dialog button.ctl-face:not(.lw-dlg-x) { min-height: 44px; min-width: 44px; }
+  .wsu-dialog .wsu-editor :is(input,select:not(.sr-only)) { min-height: 44px; font-size: 16px; }
+}
+@media (width < 640px) {
+  .lw-dlg.wsu-dialog {
+    margin: auto 0 0;
+    inset: auto 0 0;
+    width: 100%;
+    max-width: 100%;
+    max-height: 90dvh;
+    border-radius: 1.15rem 1.15rem 0 0;
+  }
+  .wsu-dialog .lw-dlg-head { padding: .9rem .9rem .65rem 1rem; }
+  .wsu-dialog .lw-dlg-body { padding-inline: 1rem; }
+  .wsu-dialog .lw-dlg-foot { padding: .5rem 1rem calc(.5rem + env(safe-area-inset-bottom)); }
+  .wsu-dialog .wsu-row .wsu-actions { display: grid; grid-template-columns: 1fr 1fr; gap: .2rem .6rem; }
+  .wsu-editor .wsu-actions button { flex: 1 auto; }
+  .wsu-receipt { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); padding: .7rem; }
+  .wsu-dialog .wsu-receipt button.ctl-face { padding-inline: .25rem; }
+  .wsu-stale button, .wsu-published button { width: 100%; }
+}

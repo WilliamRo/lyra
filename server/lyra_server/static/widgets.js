@@ -10896,6 +10896,18 @@
       if (W.state && 'can_edit' in W.state) return Boolean(W.state.can_edit);
       return Boolean(W.m && W.m.widget && W.m.widget.can_edit);
     }
+    function canShareWeb(W) {
+      return W.scope === 'local' && !W.remote && !viewerIsGuest() &&
+        (W.state ? W.state.viewer?.kind === 'owner' : host.isOwner?.() === true);
+    }
+    async function openShareWeb(W) {
+      try {
+        await root.LyraLazy.load('widget-share-ui');
+        if (liveCard(W.key) !== W || !canShareWeb(W)) return;
+        root.LyraWidgetShare.open(widgetDialog(W, 'Share to Web', widgetAuthoredTitle(W), 'share-web'),
+          { mid: W.mid, api: W.api });
+      } catch (_) { showToast(W, 'Could not open sharing.'); }
+    }
     async function openVersions(W) {
       try {
         await root.LyraLazy.load('widget-history-modal');
@@ -11189,6 +11201,7 @@
             anchor,
           }), { danger: inAtrium }) : null,
         ...lineItems(),
+        canShareWeb(W) ? item('link', 'Share to Web', () => openShareWeb(W), { act: 'share-web' }) : null,
         W.scope === 'local' && !W.remote ? item('webapp', 'Open as Web App',
           () => root.open('/app/widget/' + W.mid + '#install', '_blank', 'noopener'), { act: 'webapp' }) : null,
         canQuickList(W) ? item('list', W.m.widget.quick_listed ? 'Remove from chat widgets' : 'Add to chat widgets',

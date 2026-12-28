@@ -37,6 +37,7 @@ from .widget_inspect import WidgetInspectMixin
 from .widgets import WidgetsMixin
 from .widget_records import WidgetRecordsMixin
 from .widget_sharing import WidgetSharingMixin
+from .widget_shares import ACTIVE_SHARE_MEDIA_NOT_EXISTS_SQL, WidgetSharesMixin
 from .widget_revisions import WidgetRevisionsMixin
 from .registry import RegistryMixin, ROLE_TIERS
 from .projects import ProjectsMixin
@@ -70,7 +71,7 @@ def _file_sizes(paths):
 
 
 class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, FederationMixin, QuestionsMixin, MemoryMixin, SkillsMixin, DiaryMixin, AccountsMixin, GuestsMixin,
-           RegistryMixin, BreakInMixin, AtriumMixin, AtriumBarMixin, WidgetAudioMixin, WidgetInspectMixin, WidgetsMixin, WidgetSharingMixin, WidgetRevisionsMixin, WidgetRecordsMixin, IdlePolicyMixin, MessagingMixin, LargeFilesMixin, ExternalStoreMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, WakeupsMixin, CalendarMixin, CiMixin, BillingMixin):
+           RegistryMixin, BreakInMixin, AtriumMixin, AtriumBarMixin, WidgetAudioMixin, WidgetInspectMixin, WidgetsMixin, WidgetSharingMixin, WidgetSharesMixin, WidgetRevisionsMixin, WidgetRecordsMixin, IdlePolicyMixin, MessagingMixin, LargeFilesMixin, ExternalStoreMixin, AttachmentMixin, ProjectsMixin, WorkInspectorMixin, McpMixin, McpEventsMixin, WatchdogMixin, WakeupsMixin, CalendarMixin, CiMixin, BillingMixin):
   """All business rules; the HTTP layer only authenticates and translates."""
 
   def __init__(self, settings, clock=time.time):
@@ -86,6 +87,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     self._init_large_files()
     self._init_external_store()
     self._init_widgets()
+    self._init_widget_shares()
     self._init_widget_records()
     self._init_widget_audio()
     self._init_widget_inspect()
@@ -314,14 +316,16 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     att_bytes += self.incoming_bytes()                    # files still arriving, on top of the finished ones
     cache_bytes = self.external_cache_bytes()
     with self.db.read() as c:
+      now = self.now()
       events_count = c.execute('SELECT COUNT(*) FROM events').fetchone()[0]
       messages_count = c.execute('SELECT COUNT(*) FROM messages').fetchone()[0]
-      orphan_row = c.execute("""
+      orphan_row = c.execute(f"""
         SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM attachments a
         WHERE NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id)
           AND NOT EXISTS (SELECT 1 FROM calendar_entry_attachments ca WHERE ca.attachment_id=a.id)
           AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)
-      """).fetchone()
+          {ACTIVE_SHARE_MEDIA_NOT_EXISTS_SQL}
+      """, (now,)).fetchone()
     total_bytes = db_bytes + att_bytes + thumbs_bytes + bk_bytes + cache_bytes
     quota_bytes = max(1, int(float(self.settings.storage_quota_gb) * (1024 ** 3)))
     used_pct = round(100.0 * total_bytes / quota_bytes, 2)
@@ -375,8 +379,9 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
           'SELECT id, storage_relpath FROM attachments a WHERE created_at < ? '
           'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) '
           'AND NOT EXISTS (SELECT 1 FROM calendar_entry_attachments ca WHERE ca.attachment_id=a.id) '
-          'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)',
-          (cutoff,),
+          'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id) '
+          + ACTIVE_SHARE_MEDIA_NOT_EXISTS_SQL,
+          (cutoff, now),
         ).fetchall()
         for row in rows:
           try:

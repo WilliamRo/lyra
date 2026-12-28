@@ -49,7 +49,7 @@ class CalendarStorageTests(unittest.TestCase):
     self.assertNotIn('Private fixture', buf.getvalue())
 
   def test_migration_fresh_parity_idempotence_and_offline_empty_round_trip(self):
-    self.assertEqual(db.SCHEMA_VERSION, 77)
+    self.assertEqual(db.SCHEMA_VERSION, 78)
     as_v73(self.path)
     with closing(sqlite3.connect(self.path)) as c:
       before = self.shape(c)
@@ -58,12 +58,13 @@ class CalendarStorageTests(unittest.TestCase):
     for _ in range(2):
       with closing(db.Database(self.path)) as store:
         self.assertEqual(store.one('PRAGMA temp_store')[0], 2)
-        self.assert_version(store.conn, 77)
+        self.assert_version(store.conn, 78)
         self.assertEqual(self.shape(store.conn), self.current)
         store._migrate_v74()
         store._migrate_v75()
         store._migrate_v76()
         store._migrate_v77()
+        store._migrate_v78()
         self.assertEqual(self.shape(store.conn), self.current)
       as_v74(self.path)
       p = subprocess.run([sys.executable, '-B', str(SCRIPTS / 'downgrade_v73.py'), str(self.path), '--yes'],

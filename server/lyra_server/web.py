@@ -28,7 +28,7 @@ from .config import is_loopback
 from .events import ApiError
 from .widgets import HTML_LIMIT
 from .favorites import favorite_audience
-from . import drafts, read_scope
+from . import drafts, read_scope, widget_shares
 from .mcp import JsonRpcError, OAuthError
 from .ci import MAX_BODY_BYTES as CI_MAX_BODY_BYTES
 from .security import token_hash
@@ -2542,6 +2542,91 @@ def h_widgets_search(ctx):
   )
 
 
+# --- Task #556: Owner-only public read-only widget shares --------------------
+
+_WIDGET_SHARE_ADMIN_RE = re.compile(
+  r'^/api/v1/(?:widgets/\d{1,19}/shares|widget-shares(?:/\d{1,19}(?:/(?:refresh|revoke))?)?)$'
+)
+
+
+def _share_base_url(ctx):
+  pub = (ctx.settings.public_url or '').strip().rstrip('/')
+  if pub:
+    return pub
+  raw_host = (ctx.h.headers.get('Host') or '').strip()
+  if raw_host and not any(ch in raw_host for ch in '/\\@?# \t\r\n'):
+    return f'{ctx.request_scheme()}://{raw_host}'
+  return None
+
+
+def _require_owner_ctx(ctx):
+  if not ctx.principal or ctx.principal['kind'] != 'owner' or ctx.is_guest or ctx.is_widget_bot:
+    raise ApiError(403, 'forbidden', 'only the Owner can manage public widget shares')
+
+
+@route('POST', r'/api/v1/widgets/(\d{1,19})/shares', SHARED)
+def h_widget_share_create(ctx, mid):
+  _require_owner_ctx(ctx)
+  ctx.response_status = 201
+  return ctx.app.create_widget_share(
+    ctx.principal, int(mid), ctx.body(unique_fields=True), base_url=_share_base_url(ctx),
+  )
+
+
+@route('GET', r'/api/v1/widgets/(\d{1,19})/shares', SHARED)
+def h_widget_shares_for_widget(ctx, mid):
+  _require_owner_ctx(ctx)
+  q = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True)
+  if set(q) - {'status'} or any(len(vals) != 1 for vals in q.values()):
+    raise ApiError(422, 'bad_query', 'invalid share list query parameters')
+  status = q.get('status', ['all'])[0]
+  return ctx.app.list_widget_shares(
+    ctx.principal, widget_message_id=int(mid), status=status, base_url=_share_base_url(ctx),
+  )
+
+
+@route('GET', r'/api/v1/widget-shares', SHARED)
+def h_widget_shares_list(ctx):
+  _require_owner_ctx(ctx)
+  q = parse_qs(urlsplit(ctx.h.path).query, keep_blank_values=True)
+  if set(q) - {'status', 'widget_message_id'} or any(len(vals) != 1 for vals in q.values()):
+    raise ApiError(422, 'bad_query', 'invalid share list query parameters')
+  status = q.get('status', ['all'])[0]
+  raw_mid = q.get('widget_message_id', [None])[0]
+  mid = None
+  if raw_mid is not None:
+    if not re.fullmatch(r'[1-9][0-9]{0,18}', raw_mid):
+      raise ApiError(422, 'bad_query', 'widget_message_id must be a positive integer')
+    mid = int(raw_mid)
+  return ctx.app.list_widget_shares(
+    ctx.principal, widget_message_id=mid, status=status, base_url=_share_base_url(ctx),
+  )
+
+
+@route('PATCH', r'/api/v1/widget-shares/(\d{1,19})', SHARED)
+def h_widget_share_update(ctx, sid):
+  _require_owner_ctx(ctx)
+  return ctx.app.update_widget_share(
+    ctx.principal, int(sid), ctx.body(unique_fields=True), base_url=_share_base_url(ctx),
+  )
+
+
+@route('POST', r'/api/v1/widget-shares/(\d{1,19})/refresh', SHARED)
+def h_widget_share_refresh(ctx, sid):
+  _require_owner_ctx(ctx)
+  if ctx.body(unique_fields=True):
+    raise ApiError(422, 'bad_widget_share', 'refresh accepts no body fields')
+  return ctx.app.refresh_widget_share(ctx.principal, int(sid), base_url=_share_base_url(ctx))
+
+
+@route('POST', r'/api/v1/widget-shares/(\d{1,19})/revoke', SHARED)
+def h_widget_share_revoke(ctx, sid):
+  _require_owner_ctx(ctx)
+  if ctx.body(unique_fields=True):
+    raise ApiError(422, 'bad_widget_share', 'revoke accepts no body fields')
+  return ctx.app.revoke_widget_share(ctx.principal, int(sid), base_url=_share_base_url(ctx))
+
+
 @route('POST', r'/api/v1/messages/(\d{1,19})/widget/bot', EITHER)
 def h_widget_bot_issue(ctx, mid):
   ctx.response_status = 201
@@ -3817,6 +3902,8 @@ class Handler(BaseHTTPRequestHandler):
     # Do not fall through to public routes, SSE, or a more privileged ambient cookie.
     ctx = Ctx(self)
     self._ctx = ctx
+    if path == '/s' or path.startswith('/s/'):
+      return widget_shares.serve_public(ctx, method, path)
     cors_methods = self._cors_route_methods(path)
     raw_origin = self._single_origin()
     auth_headers = self.headers.get_all('Authorization', [])
@@ -3828,6 +3915,8 @@ class Handler(BaseHTTPRequestHandler):
                   if re.match(r'(?i)^bearer\s+lyg_', a)]
     if (bot_auth or shell_auth or guest_auth) and (path == '/api/v1/calendar' or path.startswith('/api/v1/calendar/')):
       return self._json(403, {'error': 'forbidden', 'message': 'Calendar access denied'})
+    if (bot_auth or shell_auth or guest_auth) and _WIDGET_SHARE_ADMIN_RE.match(path):
+      return self._json(403, {'error': 'forbidden', 'message': 'only the Owner can manage public widget shares'})
     if bot_auth:
       ctx.is_widget_bot = True
       matched_fn = None

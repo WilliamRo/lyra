@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Public read-only widget shares (Task #556, schema 78).** Adds Owner-only management endpoints
+  (`/api/v1/widgets/{mid}/shares`, `/api/v1/widget-shares`, rotate/expiry, explicit snapshot
+  refresh, and instant revoke) and anonymous `/s/{slug}` public routes with zero-leak locked HTML,
+  salted `scrypt` access-code verification, bounded dual per-IP/per-slug lockout, slug-bound signed
+  cookies re-validated on every read (invalidated on expired-to-active renewal and rotation),
+  share-scoped media streaming, and orphan attachment / pinned bundle GC protection. For offline
+  rollback stop Lyra, back up the database and attachments, and run
+  `scripts/downgrade_v77.py DATABASE --yes` (with `--force --export FILE` for populated shares).
+
 - **Optional Full Access (Task #554, MCP 1.2.12, schema 77).** The Owner can authorize one
   eligible Senator to read and suggest exact edits in a shared, idle composer. A grant lasts up
   to two hours and ends after five minutes of Owner inactivity. Only the Owner sends. Audit

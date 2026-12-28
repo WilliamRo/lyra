@@ -311,7 +311,7 @@ class UpgradeStorage(unittest.TestCase):
       self.assertNotIn('important', {r[1] for r in c.execute('PRAGMA table_info(calendar_entries)')})
       c.execute('UPDATE calendar_entries SET updated_by=1 WHERE id=1')
     with closing(db.Database(self.path)) as store:
-      self.assertEqual(store._version(), 77)
+      self.assertEqual(store._version(), 78)
       self.assertEqual(store.conn.execute('PRAGMA foreign_keys').fetchone()[0], 1)
       self.assertEqual(store.one('SELECT count(*) FROM calendar_entry_history')[0], 2)
       self.assertEqual([r[0] for r in store.all('PRAGMA foreign_key_check')], ['task_history'])
@@ -332,7 +332,7 @@ class UpgradeStorage(unittest.TestCase):
                 "VALUES(1,1,'Draft fixture','open',1,1,86401)")
       c.execute("INSERT INTO screen_draft_audit(actor_id,outcome,created_at) VALUES(1,'created',1)")
     with closing(db.Database(self.path)) as store:
-      self.assertEqual(store._version(), 77)
+      self.assertEqual(store._version(), 78)
     as_v76(self.path)
     self.downgrade(0, '--dry-run')
     self.downgrade(0, '--yes', '--force', '--export', str(self.out))
@@ -418,7 +418,7 @@ class UpgradeStorage(unittest.TestCase):
       self.assert_version(c, 75)
       self.assertEqual(c.execute('SELECT length(notes) FROM calendar_entries').fetchall(), [(2000,)])
     with closing(db.Database(self.path)) as store:
-      self.assert_version(store.conn, 77)
+      self.assert_version(store.conn, 78)
       self.assertEqual(self.shape(store.conn), self.current)
       self.assertEqual(store.one("SELECT seq FROM sqlite_sequence WHERE name='calendar_entries'")[0], 2)
       self.assertEqual(store.one('SELECT count(*) FROM calendar_entry_history')[0], 2)

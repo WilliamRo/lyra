@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 77
+SCHEMA_VERSION = 78
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -377,6 +377,8 @@ class Database:
           # gets it in the v36 migration).
           c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('account_secret', ?)",
                     (secrets.token_hex(32),))
+          c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('widget_share_secret', ?)",
+                    (secrets.token_hex(32),))
           c.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('charter_migrated', ?)",
             (dumps({'imported_count': 0, 'tiers': {}}),),
@@ -663,6 +665,8 @@ COMMIT;""")
                   (new_rep, pool['id']),
                 )
           c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('account_secret', ?)",
+                    (secrets.token_hex(32),))
+          c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('widget_share_secret', ?)",
                     (secrets.token_hex(32),))
           c.execute("UPDATE meta SET value='20' WHERE key='schema_version'")
         v = 20
@@ -981,6 +985,9 @@ COMMIT;""")
       if v < 77:
         self._migrate_v77()
         v = 77
+      if v < 78:
+        self._migrate_v78()
+        v = 78
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -990,6 +997,15 @@ COMMIT;""")
           )
           with self.tx() as c:
             c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('account_secret', ?)",
+                      (secrets.token_hex(32),))
+        if not self.conn.execute("SELECT 1 FROM meta WHERE key='widget_share_secret'").fetchone():
+          log.warning(
+            'meta.widget_share_secret missing on schema v%d database; regenerating secret '
+            '(existing widget share unlock cookies will require re-entry)',
+            SCHEMA_VERSION,
+          )
+          with self.tx() as c:
+            c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('widget_share_secret', ?)",
                       (secrets.token_hex(32),))
         self.conn.execute(POOLS_ACCOUNT_KEY_INDEX_SQL)
         self.conn.execute(DELIVERY_ATTEMPTS_MSG_INDEX_SQL)
@@ -1178,6 +1194,35 @@ COMMIT;""")
     except Exception:
       if self.conn.in_transaction:
         self.conn.rollback()
+      raise
+
+  def _migrate_v78(self):
+    """Task #556: public read-only widget shares, share-scoped media, and cookie signing secret."""
+    ddl = _schema_sql().split('-- Widget public shares v78 begin', 1)[1].split('-- Widget public shares v78 end', 1)[0]
+    c = self.conn
+    try:
+      c.execute('BEGIN IMMEDIATE')
+      buf = ''
+      for line in ddl.splitlines(True):
+        buf += line
+        if sqlite3.complete_statement(buf):
+          stmt = buf.strip()
+          if stmt:
+            c.execute(stmt)
+          buf = ''
+      if buf.strip():
+        c.execute(buf.strip())
+      c.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('widget_share_secret', ?)",
+                (secrets.token_hex(32),))
+      for table in ('widget_shares', 'widget_share_media'):
+        if c.execute(f'PRAGMA foreign_key_check({table})').fetchone():
+          raise RuntimeError(f'widget shares migration failed foreign key check in {table}')
+      c.execute("UPDATE meta SET value='78' WHERE key='schema_version'")
+      c.execute('PRAGMA user_version=78')
+      c.commit()
+    except Exception:
+      if c.in_transaction:
+        c.rollback()
       raise
 
   def _migrate_v77(self):

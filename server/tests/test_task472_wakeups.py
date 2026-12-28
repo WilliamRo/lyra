@@ -1121,6 +1121,7 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
 
   def _to_v70(self, path):
     with redirect_stdout(io.StringIO()):
+      self.assertEqual(load_script('downgrade_v77').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v76').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v75').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v74').main([str(path), '--yes']), 0)
@@ -1135,7 +1136,7 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
       "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
 
   def test_schema_v70_backup_downgrade_v69_and_prune(self):
-    self.assertEqual(SCHEMA_VERSION, 77)
+    self.assertEqual(SCHEMA_VERSION, 78)
     self.assertIn('agent_wakeups', backup.TABLES)
     self.assertIn('agent_wakeup_audit', backup.TABLES)
     script = ROOT / 'scripts' / 'downgrade_v69.py'
@@ -1188,11 +1189,12 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
           down = self.shape(raw)
         self.assertEqual(self.script(empty, '--yes')[0], 2)  # already v69
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (77, 77, current))
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (78, 78, current))
           db._migrate_v70(), db._migrate_v71(), db._migrate_v72(), db._migrate_v73(), db._migrate_v74()
           db._migrate_v75()
           db._migrate_v76()
-          db._migrate_v77()  # idempotent
+          db._migrate_v77()
+          db._migrate_v78()  # idempotent
           self.assertEqual(self.shape(db.conn), current)
       with closing(Database(fixture)):
         pass
@@ -1223,7 +1225,7 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
       # Re-upgrade cleanly to v71.
       with closing(Database(copy)) as db:
         self.assertEqual((db._version(), self.shape(db.conn), db.one('SELECT COUNT(*) FROM agent_wakeups')[0]),
-                         (77, current, 0))
+                         (78, current, 0))
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
 
     # 30-day pruning deletes old terminal wakeups while preserving armed wakeups and audit rows.

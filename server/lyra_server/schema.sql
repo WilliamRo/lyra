@@ -2395,3 +2395,51 @@ CREATE TRIGGER IF NOT EXISTS screen_access_prune BEFORE DELETE ON screen_access_
 WHEN NOT EXISTS(SELECT 1 FROM meta WHERE key='screen_access_prune_before' AND OLD.created_at<=CAST(value AS REAL))
 BEGIN SELECT RAISE(ABORT, 'screen access audit is append-only'); END;
 -- Screen access v77 end
+
+-- Widget public shares v78 begin
+CREATE TABLE IF NOT EXISTS widget_shares (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug TEXT NOT NULL UNIQUE,
+  widget_message_id INTEGER NOT NULL REFERENCES widget_states(message_id) ON DELETE CASCADE,
+  bundle_sha256 TEXT NOT NULL REFERENCES widget_bundles(sha256),
+  public_json TEXT NOT NULL,
+  title_snapshot TEXT NOT NULL,
+  height_hint INTEGER,
+  passcode_hash TEXT NOT NULL,
+  passcode_salt TEXT NOT NULL,
+  code_version INTEGER NOT NULL DEFAULT 1 CHECK (code_version >= 1),
+  expires_at REAL,
+  revoked_at REAL,
+  created_by INTEGER NOT NULL REFERENCES principals(id),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  snapshot_updated_at REAL NOT NULL,
+  view_count INTEGER NOT NULL DEFAULT 0 CHECK (view_count >= 0),
+  last_accessed_at REAL,
+  snapshot_media_lost INTEGER NOT NULL DEFAULT 0 CHECK (snapshot_media_lost IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS ix_widget_shares_widget ON widget_shares(widget_message_id, id DESC);
+CREATE INDEX IF NOT EXISTS ix_widget_shares_bundle ON widget_shares(bundle_sha256);
+CREATE INDEX IF NOT EXISTS ix_widget_shares_active ON widget_shares(revoked_at, expires_at);
+
+CREATE TABLE IF NOT EXISTS widget_share_media (
+  share_id INTEGER NOT NULL REFERENCES widget_shares(id) ON DELETE CASCADE,
+  media_key TEXT NOT NULL,
+  attachment_id INTEGER NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+  filename TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+  position INTEGER NOT NULL CHECK (position >= 0),
+  PRIMARY KEY (share_id, media_key),
+  UNIQUE (share_id, attachment_id)
+);
+CREATE INDEX IF NOT EXISTS ix_widget_share_media_order ON widget_share_media(share_id, position, media_key);
+CREATE INDEX IF NOT EXISTS ix_widget_share_media_att ON widget_share_media(attachment_id, share_id);
+CREATE TRIGGER IF NOT EXISTS tr_widget_share_media_attachment_delete
+BEFORE DELETE ON attachments
+BEGIN
+  UPDATE widget_shares
+  SET snapshot_media_lost = 1
+  WHERE id IN (SELECT share_id FROM widget_share_media WHERE attachment_id = OLD.id);
+END;
+-- Widget public shares v78 end

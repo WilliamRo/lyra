@@ -260,6 +260,15 @@ class StaticHygieneTests(unittest.TestCase):
                      '/static/provider-roster.js', '/static/provider-roster.css'):
       self.assertNotIn(deferred, stripped, f'{deferred} must be lazy-loaded, not eager in index.html')
 
+  def test_public_share_assets_stay_out_of_the_board(self):
+    index = (STATIC / 'index.html').read_text(encoding='utf-8')
+    # The shared stamper indexes every .js/.css file. Only the Owner UI is a board bundle.
+    lazy = (STATIC / 'lazy.js').read_text(encoding='utf-8').split('/* LYRA_ASSET_VERSIONS_END */', 1)[1]
+    self.assertNotIn('widget-share', index)
+    for suffix in ('js', 'css'):
+      self.assertNotIn('widget-share.' + suffix, lazy)
+      self.assertIn('widget-share-ui.' + suffix, lazy)
+
   def test_static_asset_version_stamps_are_current(self):
     repo_root = SERVER.parent
     sys.path.insert(0, str(repo_root / 'scripts'))
@@ -380,6 +389,7 @@ class StaticHygieneTests(unittest.TestCase):
       # Task #413: lazy widget editor loaded on Edit/Reopen click and guarded when unloaded.
       ('widgets.js', 'widget-editor.js'): {'LyraWidgetEditor'},
       ('widgets.js', 'widget-history-modal.js'): {'LyraWidgetHistory'},
+      ('widgets.js', 'widget-share-ui.js'): {'LyraWidgetShare'},  # after await LyraLazy.load('widget-share-ui')
       # Task #422 Phase 1: lazy local file bridge loaded on demand from widgets.js.
       ('widgets.js', 'widget-files.js'): {'LyraWidgetFiles'},
       # Task #422 Phase 2: lazy HDF5 worker controller loaded on demand from widgets.js.

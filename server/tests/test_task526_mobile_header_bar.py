@@ -199,7 +199,7 @@ class MobileTests(t461._BarBase):
     self.assertEqual((self.mobile()[mids[3]], self.kept()), (False, [mids[4]]))
 
   def test_backup_and_downgrade(self):
-    self.assertEqual(SCHEMA_VERSION, 77)                                                     # no table and no column for it
+    self.assertEqual(SCHEMA_VERSION, 78)                                                     # no table and no column for it
     yes, no = self.static('Yes'), self.static('No')
     self.call('POST', yes, {'doc': t514.line(t514.SMALL), 'mobile': True}), self.on(no, line())
     with tempfile.TemporaryDirectory() as tmp:

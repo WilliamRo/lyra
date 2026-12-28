@@ -303,8 +303,10 @@ class AttachmentMixin:
             'SELECT count(*), coalesce(sum(size_bytes), 0) FROM attachments a WHERE uploader_id=? '
             'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) '
             'AND NOT EXISTS (SELECT 1 FROM calendar_entry_attachments ca WHERE ca.attachment_id=a.id) '
-            'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)',
-            (uploader['id'],)).fetchone()
+            'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id) '
+            'AND NOT EXISTS (SELECT 1 FROM widget_share_media wsm JOIN widget_shares ws ON ws.id=wsm.share_id '
+            'WHERE wsm.attachment_id=a.id AND ws.revoked_at IS NULL AND (ws.expires_at IS NULL OR ws.expires_at > ?))',
+            (uploader['id'], self.now())).fetchone()
           if count >= SHELL_PENDING_FILES or used + len(data) > SHELL_PENDING_BYTES:
             raise ApiError(409, 'pending_attachment_limit', 'too many pending attachments or bytes')
         elif uploader['kind'] == 'guest' and not self._can_chat(c, conversation_id, uploader):
@@ -521,6 +523,12 @@ class AttachmentMixin:
         raise ApiError(409, 'attachment_in_use', 'attachment already belongs to a message')
       if c.execute('SELECT 1 FROM widget_attachments WHERE attachment_id=? LIMIT 1', (aid,)).fetchone():
         raise ApiError(409, 'attachment_in_use', 'attachment already belongs to a widget')
+      if c.execute(
+        'SELECT 1 FROM widget_share_media wsm JOIN widget_shares ws ON ws.id=wsm.share_id '
+        'WHERE wsm.attachment_id=? AND ws.revoked_at IS NULL AND (ws.expires_at IS NULL OR ws.expires_at > ?) LIMIT 1',
+        (aid, self.now()),
+      ).fetchone():
+        raise ApiError(409, 'attachment_in_use', 'attachment belongs to an active widget share')
       if shell:
         # A guest may also have staged a file via the local cookie client.
         if row['size_bytes'] > shell_upload_limit(self.settings, row['filename'], row['mime_type']):
@@ -577,8 +585,11 @@ class AttachmentMixin:
     rows = c.execute('SELECT id, storage_relpath FROM attachments a WHERE created_at < ? '
                      'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) '
                      'AND NOT EXISTS (SELECT 1 FROM calendar_entry_attachments ca WHERE ca.attachment_id=a.id) '
-                     'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)',
-                     (now - self.settings.orphan_attachment_ttl_sec,)).fetchall()
+                     'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id) '
+                     'AND NOT EXISTS (SELECT 1 FROM widget_share_media wsm JOIN widget_shares ws ON ws.id=wsm.share_id '
+                     'WHERE wsm.attachment_id=a.id AND ws.revoked_at IS NULL '
+                     'AND (ws.expires_at IS NULL OR ws.expires_at > ?))',
+                     (now - self.settings.orphan_attachment_ttl_sec, now)).fetchall()
     for row in rows:
       try:
         (self.settings.attachments_path / row['storage_relpath']).unlink(missing_ok=True)

@@ -14,7 +14,7 @@ TESTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(TESTS.parent), str(TESTS), str(TESTS.parents[1] / 'scripts')]
 import downgrade_v76
 from lyra_server import backup, db, screen, screen_access
-from schema_fixtures import as_v76
+from schema_fixtures import as_v76, as_v77
 from test_task548_drafts import DraftCase, PASSWORD
 import test_task536_calendar_storage as storage
 import test_task549_screen as limited
@@ -335,7 +335,8 @@ class AccessStorage(unittest.TestCase):
     self.assertNotIn('public-ref', buf.getvalue())
 
   def test_schema_and_empty_downgrade_roundtrip(self):
-    self.assertEqual(db.SCHEMA_VERSION, 77)
+    self.assertEqual(db.SCHEMA_VERSION, 78)
+    as_v77(self.path)
     self.run_tool(0, '--dry-run')
     self.run_tool(0, '--yes')
     self.run_tool(2, '--yes')
@@ -350,7 +351,8 @@ class AccessStorage(unittest.TestCase):
       self.assertFalse(any('screen_access' in r[1] for r in self.shape(c)))
     with closing(db.Database(self.path)) as store:
       store._migrate_v77()
-      self.assert_version(store.conn, 77)
+      store._migrate_v78()
+      self.assert_version(store.conn, 78)
       self.assertEqual(store.one('PRAGMA temp_store')[0], 2)
       self.assertEqual(self.current, self.shape(store.conn))
 
@@ -368,6 +370,7 @@ class AccessStorage(unittest.TestCase):
     copy = backup.restore(snap, restored)['rows']
     for table in downgrade_v76.TABLES:
       self.assertEqual((rows[table], copy[table]), (1, 1))
+    as_v77(self.path)
     self.run_tool(2, '--yes')
     self.run_tool(2, '--yes', '--force')
     args = ('--yes', '--force', '--export', str(self.out))
@@ -401,6 +404,7 @@ class AccessStorage(unittest.TestCase):
         self.assertEqual(store.one(f'SELECT count(*) FROM {table}')[0], 0)
 
   def test_reject_orphaned_access_rows(self):
+    as_v77(self.path)
     for table, statement in (('screen_access_audit',
                               "INSERT INTO screen_access_audit(principal_id,event_kind,outcome,created_at) "
                               "VALUES(55,'start','ok',1)"),

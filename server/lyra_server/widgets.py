@@ -1090,6 +1090,7 @@ class WidgetsMixin:
     for row in c.execute('SELECT sha256 FROM widget_bundles b WHERE created_at<=? '
                          'AND NOT EXISTS (SELECT 1 FROM widget_uploads WHERE sha256=b.sha256) '
                          'AND NOT EXISTS (SELECT 1 FROM widget_states WHERE bundle_sha256=b.sha256) '
+                         'AND NOT EXISTS (SELECT 1 FROM widget_shares WHERE bundle_sha256=b.sha256) '
                          'AND NOT EXISTS (SELECT 1 FROM widget_code_groups WHERE bundle_sha256=b.sha256) '
                          'AND NOT EXISTS (SELECT 1 FROM widget_code_revisions WHERE bundle_sha256=b.sha256) LIMIT 100',
                          (now - DAY,)).fetchall():
@@ -1527,6 +1528,12 @@ class WidgetsMixin:
 
       is_pending = (not already_here) and (msg_row is None) and (not wid_rows)
       if is_pending and c.execute('SELECT 1 FROM calendar_entry_attachments WHERE attachment_id=?', (aid,)).fetchone():
+        raise ApiError(403, 'attachment_forbidden', 'attachment is not available for this widget')
+      if is_pending and c.execute(
+        'SELECT 1 FROM widget_share_media wsm JOIN widget_shares ws ON ws.id=wsm.share_id '
+        'WHERE wsm.attachment_id=? AND ws.revoked_at IS NULL AND (ws.expires_at IS NULL OR ws.expires_at > ?) LIMIT 1',
+        (aid, now),
+      ).fetchone():
         raise ApiError(403, 'attachment_forbidden', 'attachment is not available for this widget')
       bind_denied = 'attachment is not available for this widget'
       if not already_here:

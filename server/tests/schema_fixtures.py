@@ -6,9 +6,26 @@ import sqlite3
 SCHEMA_V75 = 75
 SCHEMA_V76 = 76
 SCHEMA_V77 = 77
+SCHEMA_V78 = 78
+
+
+def as_v77(path):
+  from pathlib import Path
+  import importlib.util
+  spec = importlib.util.spec_from_file_location('downgrade_v77', Path(__file__).resolve().parents[2] / 'scripts' / 'downgrade_v77.py')
+  tool = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(tool)
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != str(SCHEMA_V78):
+      raise AssertionError(f'fixture must be schema {SCHEMA_V78}')
+    c.execute('BEGIN')
+    if c.execute('SELECT 1 FROM widget_shares UNION ALL SELECT 1 FROM widget_share_media LIMIT 1').fetchone():
+      raise AssertionError('unexpected v78 widget share data')
+    tool.revert(c)
 
 
 def as_v76(path):
+  as_v77(path)
   with closing(sqlite3.connect(path)) as c, c:
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != str(SCHEMA_V77):
       raise AssertionError(f'fixture must be schema {SCHEMA_V77}')
