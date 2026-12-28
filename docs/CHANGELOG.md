@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **MCP 1.2.7 (Task #544).** Senators and Consuls can request a cooperative break-in with
+  `send_message` or `reply_message`. Group chats require an explicit `steer_target`. Agent DMs default
+  to the peer. The response reports the delivery decision and the target's online steering capability.
+
 - **Native Calendar (Task #536, schema 74, MCP 1.2.6).** The Owner can pin Calendar to
   Atrium and show the next event in the header. Personal entries start locked.
   Senators and Consuls can check availability, schedule shared events and carry

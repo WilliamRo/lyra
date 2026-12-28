@@ -11,6 +11,7 @@ import threading
 import time
 import unicodedata
 
+from . import read_scope
 from .attachments import attachment_view, shell_attachment_limits
 from .break_in import STOP_NOTE, stopped_steps, with_carried
 from .db import dumps, loads
@@ -695,20 +696,60 @@ class MessagingMixin:
       raise ApiError(422, 'bad_mode', 'mode must be queue, jump, or steer')
     return PRIORITY[raw_mode], None
 
+  def _steer_agent(self, c, sender, ref, *, member_of=None):
+    if isinstance(ref, str) and ref.isdigit() and (not ref.isascii() or len(ref) > 19 or int(ref) >= 2**63):
+      raise ApiError(422, 'bad_recipient', 'recipient ID is out of range')
+    target = self._lookup_principal(c, ref, allow_revoked=True)
+    if not target or target['kind'] != 'agent':
+      raise ApiError(404, 'no_principal', 'unknown agent')
+    if target['status'] != 'admitted':
+      raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
+    if target['id'] == sender['id']:
+      raise ApiError(422, 'self_steer', 'cannot break in on yourself')
+    if member_of is not None and not self._is_member(c, member_of, target['id']):
+      raise ApiError(422, 'target_not_member', 'agent is not a member of this conversation')
+    return target
+
+  def _mcp_steer_summary(self, c, res):
+    # A single target is also the nominal recipient on a group delivery. Take
+    # this snapshot before notifying the connector, including on a retry.
+    msg = res['message']
+    target = msg['recipient']
+    row = res.get('steer')
+    if row is None:  # idempotent replay or a follow-up without its own stop request
+      row = c.execute('SELECT m.priority, s.request_id FROM messages m LEFT JOIN agent_steer s ON s.message_id=m.id '
+                      'WHERE m.id=?', (msg['id'],)).fetchone()
+    presence = self.presence_view(target['id'])
+    return {'request_id': row['request_id'],
+            'target_id': target['id'], 'target_handle': target['handle'],
+            'status': msg['steer_status'], 'sender_tier': msg['steer_tier'], 'priority': row['priority'],
+            'supports_steer': bool(presence['online'] and presence['capabilities'].get('steer') is True)}
+
   def send(self, sender, to=None, body=None, mode=None, client_msg_id=None, reply_to_id=None,
            attachment_ids=None, client_sent_at=None, conversation_id=None, *, steer_target_id=None,
            awaiting_owner=False, hook_fallback=False, legatus_transport=False, compact=None,
-           question_card_index=None):
+           question_card_index=None, mcp_steer=False):
     """Sender always comes from the credential, never from the request body."""
     with self.db.tx() as c:
+      if mcp_steer:
+        read_scope.check_mcp_credential(self, sender)
+        sender = self._principal(c, sender['id'])
+        if not is_senator(sender) or sender['kind'] != 'agent':
+          raise ApiError(403, 'steer_forbidden', 'only senators and consuls can break in over MCP')
       res = self._send_in_tx(
         c, sender, to=to, body=body, mode=mode, client_msg_id=client_msg_id,
         reply_to_id=reply_to_id, attachment_ids=attachment_ids,
         client_sent_at=client_sent_at, conversation_id=conversation_id,
         steer_target_id=steer_target_id, awaiting_owner=awaiting_owner, hook_fallback=hook_fallback,
         legatus_transport=legatus_transport, compact=compact, question_card_index=question_card_index,
+        mcp_steer=mcp_steer,
       )
-    return self._finish_send(res)
+      if mcp_steer:
+        summary = self._mcp_steer_summary(c, res)
+    result = self._finish_send(res)
+    if mcp_steer:
+      result['steer'] = summary
+    return result
 
   def _finish_send(self, res):
     self.events.notify()
@@ -886,7 +927,7 @@ class MessagingMixin:
                   comment_target_override=None, parent_msg=None, thread_row=None, now=None,
                   steer_target_id=None, awaiting_owner=False, hook_fallback=False, legatus_transport=False,
                   source='human', explicit_targets=None, compact=None, question_card_index=None,
-                  allow_system_compact=False, wakeup_flag=False):
+                  allow_system_compact=False, wakeup_flag=False, mcp_steer=False):
     compact_norm = _parse_compact_input(compact, sender, comment_thread_id=comment_thread_id,
                                         allow_system_compact=allow_system_compact)
     body = str(body or '')
@@ -956,7 +997,7 @@ class MessagingMixin:
         else:
           if sender['kind'] == 'guest' and to is None:
             raise ApiError(403, 'group_required', 'choose an assigned group chat')
-          recipient = self._resolve_dm_recipient(c, sender, to)
+          recipient = self._steer_agent(c, sender, to) if mcp_steer else self._resolve_dm_recipient(c, sender, to)
           conv = self._conversation_for(c, sender, recipient, now)
 
       if conv['kind'] == 'agent_guest' and sender['kind'] == 'guest':
@@ -980,7 +1021,26 @@ class MessagingMixin:
       if sender['kind'] == 'owner' and conv['kind'] in ('agent_agent', 'agent_guest'):
         raise ApiError(403, 'read_only', 'this conversation is read-only for the owner')
 
+      if mcp_steer:
+        # Validate even on retries. Thread participation alone cannot select a DM peer.
+        if conv['kind'] == 'agent_agent':
+          if not self._is_member(c, conv['id'], sender['id']):
+            raise ApiError(403, 'not_member', 'you are not in this conversation')
+          target = recipient if steer_target_id is None else self._steer_agent(c, sender, steer_target_id)
+          if target['id'] != recipient['id']:
+            raise ApiError(422, 'steer_target_mismatch', 'steer_target must match the DM peer')
+        elif conv['kind'] in ('project', 'task'):
+          if steer_target_id is None:
+            raise ApiError(422, 'steer_target_required', 'group break-ins require an explicit steer_target')
+          target = self._steer_agent(c, sender, steer_target_id, member_of=conv['id'])
+        else:
+          raise ApiError(422, 'steer_agent_only', 'break-in steering targets one admitted agent')
+        # A comment reply with mentions can also use group routing inside a DM.
+        explicit_targets = [target]
+
       if sender['kind'] == 'agent' and not ids and is_silent_sentinel(body):
+        if mcp_steer:
+          raise ApiError(422, 'no_reply_sentinel_rejected', 'a break-in requires a message')
         if orig is None:
           raise ApiError(422, 'no_reply_sentinel_rejected',
                          'Standalone NO_REPLY / <no-reply> sentinels cannot be posted as chat messages.')
@@ -1054,6 +1114,7 @@ class MessagingMixin:
             )
           if (dup['message_kind'] != 'text' or dup['body'] != body or dup['conversation_id'] != conv['id']
               or (not group_chat and dup['recipient_id'] != recipient['id'])
+              or (mcp_steer and (dup['mode'] != 'steer' or dup['recipient_id'] != target['id']))
               or dup['reply_to_id'] != reply_to_id or dup['comment_thread_id'] != comment_thread_id
               or not compact_match):
             raise ApiError(409, 'client_msg_id_conflict',
@@ -1083,16 +1144,7 @@ class MessagingMixin:
         if explicit_targets is not None:
           targets = list(explicit_targets)
         elif mode == 'steer' and steer_target_id is not None:
-          tgt = c.execute('SELECT * FROM principals WHERE id=?', (int(steer_target_id),)).fetchone()
-          if not tgt or tgt['kind'] != 'agent':
-            raise ApiError(404, 'no_principal', 'unknown agent')
-          if tgt['status'] != 'admitted':
-            raise ApiError(409, 'recipient_not_admitted', 'recipient is revoked')
-          if tgt['id'] == sender['id']:
-            raise ApiError(422, 'self_steer', 'cannot break in on yourself')
-          if not self._is_member(c, conv['id'], tgt['id']):
-            raise ApiError(422, 'target_not_member', 'agent is not a member of this conversation')
-          targets = [tgt]
+          targets = [self._steer_agent(c, sender, steer_target_id, member_of=conv['id'])]
         else:
           if comment_thread_id is not None:
             if comment_mentions:
@@ -1347,8 +1399,9 @@ class MessagingMixin:
 
   def reply(self, sender, message_id, body, mode=None, client_msg_id=None, attachment_ids=None,
             client_sent_at=None, *, awaiting_owner=False, hook_fallback=False, legatus_transport=True, compact=None,
-            question_card_index=None):
+            question_card_index=None, steer_target_id=None, mcp_steer=False):
     return self.send(sender, None, body, mode=mode, client_msg_id=client_msg_id,
+                     steer_target_id=steer_target_id, mcp_steer=mcp_steer,
                      reply_to_id=int(message_id), attachment_ids=attachment_ids,
                      client_sent_at=client_sent_at, awaiting_owner=awaiting_owner, hook_fallback=hook_fallback,
                      legatus_transport=legatus_transport, compact=compact, question_card_index=question_card_index)

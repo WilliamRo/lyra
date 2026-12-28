@@ -16,7 +16,7 @@ from .events import ApiError
 from .memory import MAX_KNOWN_ENTRIES, MAX_KNOWN_SKILLS
 from .skills import LIMITS as SKILL_LIMITS
 from .questions import Q_MAX, _clip, card_specs, parse_question_spec
-from .registry import AVATAR_TYPES, is_senator, pool_kind_of
+from .registry import AVATAR_TYPES, HANDLE_RE, is_senator, pool_kind_of
 
 
 FORBIDDEN_TOOL_ARGS = frozenset({
@@ -241,6 +241,26 @@ def _attachment_ids_schema():
 
 def _pos_int_schema():
   return {'type': 'integer', 'minimum': 1}
+
+
+_DELIVERY_HELP = (
+  ' queue (default) delivers FIFO after current work. jump moves ahead of queued messages for the next turn '
+  'without interrupting a running turn. steer (Senators and Consuls only) asks one agent to pause at a safe '
+  'boundary and read this next. It never kills processes or cancels tasks. Idle, offline or unsupported agents '
+  'get high-priority delivery instead. For steer, supply steer_target in group chats. In an agent DM it defaults '
+  'to the peer and must match that peer.'
+)
+
+
+def _delivery_fields():
+  return {
+    'mode': {'type': 'string', 'enum': ['queue', 'jump', 'steer']},
+    'steer_target': {
+      'description': 'Only for steer. One admitted agent handle (optional @ prefix) or positive principal ID.',
+      'oneOf': [{'type': 'string', 'pattern': '^@?[A-Za-z0-9][A-Za-z0-9_-]{0,31}$'},
+                {**_pos_int_schema(), 'maximum': 2**63 - 1}],
+    },
+  }
 
 
 def _tool_schema(name, description, required, **properties):
@@ -609,7 +629,7 @@ MCP_TOOLS = (
   },
   {
     'name': 'send_message',
-    'description': 'Send a message to a recipient handle/address or existing conversation.',
+    'description': 'Send a message to a recipient handle/address or existing conversation.' + _DELIVERY_HELP,
     'inputSchema': {
       'type': 'object',
       'properties': {
@@ -617,7 +637,7 @@ MCP_TOOLS = (
         'to': {'type': 'string'},
         'conversation_id': _pos_int_schema(),
         'body': {'type': 'string'},
-        'mode': {'type': 'string', 'enum': ['queue', 'jump']},
+        **_delivery_fields(),
         'client_msg_id': {'type': 'string'},
         'attachment_ids': _attachment_ids_schema(),
         'compact': {
@@ -642,14 +662,14 @@ MCP_TOOLS = (
   },
   {
     'name': 'reply_message',
-    'description': 'Reply to an existing message in a conversation.',
+    'description': 'Reply to an existing message in a conversation.' + _DELIVERY_HELP,
     'inputSchema': {
       'type': 'object',
       'properties': {
         'awaiting_owner': {'type': 'boolean'},
         'message_id': _pos_int_schema(),
         'body': {'type': 'string'},
-        'mode': {'type': 'string', 'enum': ['queue', 'jump']},
+        **_delivery_fields(),
         'client_msg_id': {'type': 'string'},
         'attachment_ids': _attachment_ids_schema(),
         'compact': {
@@ -1460,34 +1480,56 @@ def _h_get_pending_messages(app, principal, args):
   })
 
 
+def _delivery_args(app, principal, args):
+  mode = (_opt_str(args, 'mode') or 'queue').lower()
+  if mode != 'steer':
+    if 'steer_target' in args:
+      raise JsonRpcError(200, -32602, 'steer_target requires mode steer')
+    return {'mode': mode}
+
+  # Deny before inspecting a selector, DM, conversation or reply. Recheck on write.
+  app._authorize_steer_mode(principal, mode)
+  target = args.get('steer_target')
+  if isinstance(target, str):
+    handle = target.strip().removeprefix('@')
+    if not handle.isascii() or not HANDLE_RE.fullmatch(handle.lower()):
+      raise JsonRpcError(200, -32602, 'steer_target must be a handle or positive principal ID')
+    target = '@' + handle.lower()  # A numeric handle is still a handle, never an implicit ID.
+  elif 'steer_target' in args:
+    target = _req_int(args, 'steer_target')
+  return {'mode': mode, 'steer_target_id': target, 'mcp_steer': True}
+
+
 def _h_send_message(app, principal, args):
   _check_allowed_args('send_message', args, frozenset({'awaiting_owner', 'to', 'conversation_id', 'body', 'mode',
-                                                       'client_msg_id', 'attachment_ids', 'compact'}))
+                                                       'steer_target', 'client_msg_id', 'attachment_ids', 'compact'}))
+  delivery = _delivery_args(app, principal, args)
   attachment_ids = _opt_attachment_ids(args)
   body = _req_str(args, 'body')
   to = _opt_str(args, 'to')
   cid = _opt_int(args, 'conversation_id', minimum=1)
   if not to and cid is None:
     raise JsonRpcError(200, -32602, 'to or conversation_id is required')
-  mode = _opt_str(args, 'mode')
+  if delivery['mode'] == 'steer' and to and cid is not None:
+    raise JsonRpcError(200, -32602, 'choose either to or conversation_id for a break-in')
   client_msg_id = _opt_str(args, 'client_msg_id')
-  res = app.send(principal, to=to, body=body, mode=mode, awaiting_owner=_opt_bool(args, 'awaiting_owner', False),
+  res = app.send(principal, to=to, body=body, awaiting_owner=_opt_bool(args, 'awaiting_owner', False),
                  legatus_transport=False, client_msg_id=client_msg_id, conversation_id=cid,
-                 attachment_ids=attachment_ids, compact=args.get('compact'))
+                 attachment_ids=attachment_ids, compact=args.get('compact'), **delivery)
   return 200, {}, _tool_ok(res)
 
 
 def _h_reply_message(app, principal, args):
-  _check_allowed_args('reply_message', args, frozenset({'awaiting_owner', 'message_id', 'body', 'mode', 'client_msg_id',
-                                                        'attachment_ids', 'compact'}))
+  _check_allowed_args('reply_message', args, frozenset({'awaiting_owner', 'message_id', 'body', 'mode', 'steer_target',
+                                                        'client_msg_id', 'attachment_ids', 'compact'}))
+  delivery = _delivery_args(app, principal, args)
   attachment_ids = _opt_attachment_ids(args)
   mid = _req_int(args, 'message_id')
   body = _req_str(args, 'body')
-  mode = _opt_str(args, 'mode')
   client_msg_id = _opt_str(args, 'client_msg_id')
-  res = app.reply(principal, mid, body, mode=mode, client_msg_id=client_msg_id, attachment_ids=attachment_ids,
+  res = app.reply(principal, mid, body, client_msg_id=client_msg_id, attachment_ids=attachment_ids,
                   awaiting_owner=_opt_bool(args, 'awaiting_owner', False), legatus_transport=False,
-                  compact=args.get('compact'))
+                  compact=args.get('compact'), **delivery)
   return 200, {}, _tool_ok(res)
 
 
