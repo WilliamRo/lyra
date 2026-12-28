@@ -1,0 +1,64 @@
+/* Safe areas belong to the document. The two runtimes fill the remaining rectangle. */
+body.webapp {
+  display: flex; flex-direction: column; box-sizing: border-box; margin: 0;
+  width: 100vw; height: 100vh; height: 100dvh; overflow: hidden;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  background: var(--bg); color: var(--text);
+}
+body.webapp.is-typing { position: fixed; inset: var(--app-top) 0 auto; height: var(--app-h); padding-bottom: 0; }   /* above the keyboard */
+#wa-app { display: flex; flex: 1 1 0; min-height: 0; min-width: 0; }
+#wa-app dialog.calendar { position: relative; inset: auto; margin: 0; height: 100%; padding: 0; outline: none; }   /* it is the page: no focus ring around it */
+#wa-app :is(.cal-exit,.cal-prefs,.lw-head,.lw-grip,.lw-summary,.lw-phone-card,.lw-hint,.lw-text) {
+  display: none !important;
+}
+#wa-app .lw-card { display: flex; flex-direction: column; width: 100%; max-width: none; height: 100%; margin: 0;
+  border: 0; border-radius: 0; box-shadow: none; }
+#wa-app .lw-frame-box { flex: 1; min-height: 0; }
+#wa-app .lw-card > .lw-strip { position: static; margin: 0; border: 0; border-top: 1px solid var(--line); }   /* a row of its own, as in the full view: it covers nothing */
+#wa-app .lw-body, #wa-app .lw-body iframe { width: 100%; height: 100% !important; max-height: none; transition: none; }
+#wa-app .lw-card:has(.lw-badge.ended)::before { content: 'This widget has ended'; text-align: center;
+  padding: 6px; color: var(--muted); font-size: .9rem; background: var(--bg); }
+
+#wa-guide {
+  flex: none; display: flex; align-items: center; gap: 6px; margin: 8px; padding: 3px 5px 3px 14px;
+  border-radius: 12px; background: color-mix(in srgb, var(--accent) 8%, var(--card)); font-size: 13px;
+  color: color-mix(in srgb, var(--accent) 76%, var(--text)); border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+}
+#wa-guide div { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; column-gap: 12px; align-items: baseline; }
+#wa-guide b { white-space: nowrap; }
+#wa-guide strong { font-weight: 650; font-size: 14px; }
+#wa-guide :is(a,button) {
+  display: inline-grid; place-items: center; border: 0; background: transparent; color: var(--accent);
+  padding: 0 10px; min-width: 44px; min-height: 44px; font: 550 13px var(--font-ui); text-decoration: none;
+  position: relative; cursor: pointer;
+}
+#wa-guide :is(a,button)::before { content: ''; position: absolute; inset: 5px 0; border-radius: 8px; }
+#wa-guide :is(a,button):hover::before { background: currentColor; opacity: .09; }
+#wa-guide button:last-child { font-size: 22px; font-weight: 400; color: var(--muted); }
+#wa-status { position: fixed; inset: auto 12px max(24px,env(safe-area-inset-bottom)); margin: auto;
+  width: fit-content; background: var(--text); color: var(--bg); border-radius: 10px; padding: .6rem 1rem; z-index: 10; }
+@media (max-width: 639px) {
+  #wa-guide { display: grid; grid-template-columns: auto 1fr 44px; gap: 0 4px; padding: 4px 4px 0 12px; }
+  #wa-guide div { grid-column: 1/3; display: grid; padding: 4px 0; }
+  #wa-guide button:last-child { grid-row: 1; grid-column: 3; align-self: start; }
+  #wa-guide :is(a,button):not(:last-child) { justify-self: start; padding: 0 6px; }
+}
+@media (display-mode: standalone) { #wa-guide:not(.is-asked) { display: none; } }
+
+.wa-panel { width: min(360px, 94%); max-height: 100%; overflow: auto; margin: auto; padding: 24px;
+  background: var(--card); border-radius: 16px; border: 1px solid var(--line); }
+.wa-panel h1 { font-size: 1.4rem; margin: 0 0 16px; }
+.wa-panel a { color: var(--accent); }
+#wa-login { display: grid; gap: 12px; }
+#wa-login fieldset { display: flex; gap: 24px; border: 0; margin: 0; padding: 0; }
+#wa-login legend { color: var(--muted); }
+#wa-login label { display: block; line-height: 2; }
+#wa-login input:is([type=password],[name=username]) { width: 100%; display: block; min-height: 44px; font-size: 16px; }
+#wa-login input:is([type=radio],[type=checkbox]) { width: 16px; height: 16px; vertical-align: middle; accent-color: var(--accent); }
+#wa-login button { min-height: 44px; border-radius: 10px; background: var(--accent); color: var(--card); }
+@media (max-width: 639px) {
+  #wa-login label:has(input:is([type=radio],[type=checkbox])) { display: flex; gap: 6px; min-height: 44px; align-items: center; }
+  #wa-login button { border: 5px solid transparent; border-inline: 0; padding-block: 0; background-clip: padding-box; }
+}
+#wa-login [role=alert] { color: var(--danger); }
+#wa-login [role=alert]:empty { display: none; }

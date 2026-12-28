@@ -3,10 +3,11 @@
 dialog.atrium-calendar-options { width: min(360px, calc(100% - 24px)); }
 .atrium-calendar-options h2 { margin: 0 0 .2rem; font-size: 1.05rem; }
 .atrium-calendar-options .sheet-form { gap: .25rem; }
-.atrium-calendar-options button[role=switch] {
+.atrium-calendar-options :is(button[role=switch], .atrium-webapp) {
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
   min-height: var(--ctl-hit); color: var(--text); font-weight: 500;
 }
+.atrium-webapp::after { content: '\2197\FE0E' / ''; }
 .atrium-calendar-options .sheet-actions { margin-top: .45rem; }
 
 :root {

@@ -3853,6 +3853,9 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(403, {'error': 'origin_not_allowed', 'message': 'origin is not allowed for guest shell logout'})
       self._cors_origin = approved
       return self._json(401, invalid_guest_token().body())
+    if method in ('GET', 'HEAD') and path.startswith('/app/'):
+      from . import webapp
+      return webapp.serve(ctx, method, path)
     if method in ('GET', 'HEAD') and path in ('/', '/index.html', '/guest'):
       return self._static('index.html', head_only=(method == 'HEAD'))
     if method in ('GET', 'HEAD') and path in START_FILES and signin_link_host(self):

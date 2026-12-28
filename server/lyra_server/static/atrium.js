@@ -5404,6 +5404,7 @@
           }
         }
         if (it.widget_message_id != null && Number.isSafeInteger(Number(it.widget_message_id)) && Number(it.widget_message_id) > 0) {
+          rows.push({ label: 'Open as Web App', run: function () { window.open('/app/widget/' + it.widget_message_id + '#install', '_blank', 'noopener'); } });
           rows.push({ label: 'Copy reference', run: function () { copyWidgetRef(it.widget_message_id); } });
         }
       }
@@ -6869,6 +6870,8 @@
       toggle('pinned', 'Pin to Atrium');
       toggle('header', 'Show in header bar');
       toggle('mobile', 'Show on mobile');
+      panel.appendChild(makeNode(doc, 'button', { type: 'button', class: 'quiet ctl-face atrium-webapp', text: 'Open as Web App',
+        onclick: function () { window.open('/app/calendar#install', '_blank', 'noopener'); } }));
       var close = makeNode(doc, 'button', { type: 'button', class: 'quiet ctl-face', text: 'Close', onclick: function () { dialog.close(); } });
       panel.appendChild(makeNode(doc, 'div', { class: 'sheet-actions' }, [close]));
       dialog.appendChild(panel);

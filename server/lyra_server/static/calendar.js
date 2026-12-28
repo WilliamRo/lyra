@@ -465,7 +465,7 @@
         go(keep);
         if (slip) closeSlip();
       }
-      if (write) show();
+      if (write) along();
       else melt();
     });
     sizing.observe(host);
@@ -879,7 +879,7 @@
           clock(m.a) +
           (i.row.last_move_from_timezone !== zone() ? ' ' + i.row.last_move_from_timezone : '');
       const linked = i.row.source_conversation_id || i.row.source_message_id;
-      const jump = linked && btn('', null, () => store.message(i), 'See the message');
+      const jump = linked && btn('', null, () => store.message(i), opts.container ? 'Return to Lyra' : 'See the message');
       async function toggle() {
         const saved = await store.save({ ...i, lock: !i.lock });
         if (stopped || !saved) return;
@@ -1724,7 +1724,7 @@
       remove: item => mutate(item, { action: 'cancel' }),
       putBack: item => mutate(item, {}, true),
       message({ row }) {
-        reset();
+        if (!host.container) reset(); // on its own page the calendar stays: Lyra may open in another window
         return host.jump(row.source_conversation_id, row.source_message_id);
       },
       // Undo is a compensating versioned write to exactly one entry. Never
@@ -1767,8 +1767,9 @@
     const dialog = attr(el('dialog', 'calendar'), { 'aria-label': 'Calendar', 'aria-busy': 'true' });
     const stage = el('div');
     dialog.append(stage);
-    document.body.append(dialog);
-    dialog.showModal();
+    (host.container || document.body).append(dialog);
+    if (host.container) dialog.show();
+    else dialog.showModal();
     const v = (view = { host, dialog });
     v.store = calendarStore(v);
     v.ui = mount(stage, v.store, host);

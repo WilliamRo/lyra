@@ -2553,6 +2553,7 @@
     lock: ['M5 7V5.6a3 3 0 0 1 6 0V7M3.8 7h8.4v6.2H3.8z'],
     expand: ['M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5 9 7M2.5 13.5 7 9'],
     float: ['M13.25 7.25v-3a1.5 1.5 0 0 0-1.5-1.5h-8a1.5 1.5 0 0 0-1.5 1.5v6.5a1.5 1.5 0 0 0 1.5 1.5h2.5', 'M8.75 9.25h5v4h-5z'],
+    webapp: ['M7 2.75H3.75a1.5 1.5 0 0 0-1.5 1.5v8a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5V9', 'M9.75 2.25h4v4M13.5 2.5 8 8'],
     // Task #357: back into the frame (an arrow ending inside it), unlike float's pop-out and close's cross.
     dock: ['M7 2.75h5.25a1.5 1.5 0 0 1 1.5 1.5v7.5a1.5 1.5 0 0 1-1.5 1.5h-8a1.5 1.5 0 0 1-1.5-1.5V9', 'M2.25 2.25 7.75 7.75M7.75 4.25v3.5h-3.5'],
     list: ['M4.25 2.75h7.5v10.5L8 10.25l-3.75 3z'],      // Task #456: in the chat's Widgets list (filled) or not
@@ -2942,7 +2943,7 @@
     const cards = new Map();            // key -> W (key = scope + ':' + message id)
     const bundles = new Map();          // sha256 -> verified html (content addressed, so shared across scopes)
     const trusted = new Set();          // remote widget keys the viewer chose to run this session
-    const collapsed = readCollapsed();
+    const collapsed = host.standalone ? new Set() : readCollapsed();
     scrubLegacyBannerPin();
     const faceCache = new Map();        // scope -> Map(picture path or preset -> Promise<data: URI>), dropped with the scope
     let theme = resolveTheme();
@@ -5001,7 +5002,7 @@
       if (dialogs) W.dialogs = dialogs;
       W.card = build(W);
       W.card._lw = W;
-      if (useStageInlineFallback(scope, W.remote)) {
+      if (!host.standalone && useStageInlineFallback(scope, W.remote)) {
         // Fallback when Element.prototype.moveBefore is unavailable: mount card inside #widget-stage from start.
         W.stageInline = true;
         W.inlineAnchor = el('div', { class: 'lw-inline-anchor', 'data-widget-anchor': String(W.mid) });
@@ -5771,7 +5772,8 @@
       W.port = null;
       bootHead = bootHead || '<!doctype html><html><head><meta charset="utf-8">' +
         `<meta http-equiv="Content-Security-Policy" content="${FRAME_CSP}">` +
-        '<style>' + KIT_CSS + '</style><script>(' + bridge.toString() + ')(';
+        '<style>' + KIT_CSS + (host.standalone ? '@media(pointer:coarse){.lw-input{font-size:16px}}' : '') +
+        '</style><script>(' + bridge.toString() + ')(';
       const offered = features(W);
       W.storageOffered = offered.storage;
       W.islandOffered = offered.island;
@@ -5800,6 +5802,8 @@
     // mode stays 'expanded' for full view (the v1 contract widgets already read); Task #356 adds 'float' and the frame's
     // height outside inline (availableHeight, also --lw-full-h inside the frame).
     function viewport(W) {
+      if (host.standalone) return { mode: 'expanded', pointer: host.isPhone() ? 'coarse' : 'fine',
+        capped: false, preview: false, visible: !!W.visible, availableHeight: W.body.clientHeight };
       const mode = W.minimized ? 'minimized' : W.floating ? 'float' : W.expanded ? 'expanded' : 'inline';
       return { mode, pointer: host.isPhone() ? 'coarse' : 'fine', capped: !!W.capped && mode === 'inline',
         preview: isInlinePreview(W),
@@ -5908,7 +5912,7 @@
       const nextH = bar.hidden ? 0 : bar.offsetHeight;
       if ((W.expanded || W.floating) && nextH !== prevH) fit(W);
     }
-    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: true, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W), records: recordsOn(W), open: openOn(W), storage: storageOn(W), island: islandOn(W), watch: watchOn(W) }; }
+    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: !host.standalone, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W), records: recordsOn(W), open: openOn(W), storage: storageOn(W), island: islandOn(W), watch: watchOn(W) }; }
     // A frame only ever hears state for the bundle it runs: the newest such state, else the state it booted with.
     function frameState(W) {
       const s = W.state;
@@ -7163,7 +7167,7 @@
               && !document.querySelector('dialog[open], #imgpop-dialog[open], .atrium-pop')) {
             enterFrame(W, { body: true });
           }
-        }
+        } else if (host.standalone && !host.isPhone() && document.activeElement === document.body) enterFrame(W, { body: true });   // keys work at once
       } else if (m.type === 'lw:resize') {
         if (!W.minimized) size(W, Number(m.height) || 0);
       } else if (m.type === 'lw:act') {
@@ -7243,7 +7247,7 @@
       } else if (m.type === 'lw:escape') {
         if (document.querySelector('#imgpop-dialog[open]')) return;
         if (activeTrack) { activeTrack(true); return; }
-        if (W.minimized) return;
+        if (W.minimized || host.standalone) return;   // on its own page there is nothing else to go to
         W.frameFocused = false;
         if (W.floating) {
           const t = (!W.box.hidden && W.box.isConnected && !W.dockMin) ? W.box
@@ -7382,7 +7386,7 @@
     }
 
     function isInlineCard(W) {
-      return !!(W && W.card && !W.expanded && !W.floating && !W.staged && !W.minimized);
+      return !host.standalone && !!(W && W.card && !W.expanded && !W.floating && !W.staged && !W.minimized);
     }
     function isPhoneCard(W) {
       return isInlineCard(W) && isNarrowPhone() && !collapsed.has(W.key);
@@ -7514,6 +7518,7 @@
     }
 
     function size(W, h) {
+      if (host.standalone) return;
       if (!W.frame || h <= 0) return;
       // R5 (#3216): a stage height (full view, float) never becomes the inline content height snapInline() returns to.
       if (W.expanded || W.floating) { fit(W); return; }
@@ -7927,6 +7932,7 @@
               if (W.card) paint(W);
               notifyRuntimes();
             }
+            if (host.standalone && W.again) continue; // A reconnect queued a fresh read while this one stalled.
             break;
           }
           if (cards.get(W.key) !== W) return;
@@ -8250,7 +8256,9 @@
           }
           continue;
         }
-        if (W.m.widget.mode !== 'live' || !cardLiveConnected(W)) continue;
+        // A standalone page has no thread to refresh static cards or replay missed chat.
+        if ((W.m.widget.mode !== 'live' && !host.standalone) || !cardLiveConnected(W)) continue;
+        if (!up && host.standalone && W.port && chatOn(W)) W.chatGapPending = true;
         paint(W);
         if (up) {
           refresh(W);
@@ -8775,6 +8783,7 @@
     }
 
     function expand(W, opts) {
+      if (host.standalone) return;
       const o = opts || {};
       if (W.expanded || collapsed.has(W.key)) return;
       dismissSelUI(W);
@@ -9570,6 +9579,7 @@
     // Promote Home widgets into the persistent #widget-stage (zero iframe reload via moveBefore or stable stage parent).
     // Joined-org (remote) widgets keep the legacy manual-popover isolation lifecycle.
     function float(W, opts) {
+      if (host.standalone) return;
       if (!W || isEnded(W)) return;
       cancelDeferredFocusRestore();
       const o = opts || {};
@@ -11172,6 +11182,8 @@
             anchor,
           }), { danger: inAtrium }) : null,
         ...lineItems(),
+        W.scope === 'local' && !W.remote ? item('webapp', 'Open as Web App',
+          () => root.open('/app/widget/' + W.mid + '#install', '_blank', 'noopener'), { act: 'webapp' }) : null,
         canQuickList(W) ? item('list', W.m.widget.quick_listed ? 'Remove from chat widgets' : 'Add to chat widgets',
           () => setQuickListed(W.mid, !W.m.widget.quick_listed, W), { act: 'quick-list', active: !!W.m.widget.quick_listed }) : null,
         canRenameWidget(W) ? item('rename', 'Rename…', () => openRename(W)) : null,
@@ -12725,7 +12737,10 @@
       return res;
     }
 
-    return { mount, onEvent, connection, dropScope, leave, resume, focusFirst, retheme, avatarsChanged, syncZoomable,
+    function resizeStandalone() {
+      if (host.standalone) for (const W of cards.values()) if (W.port) postViewport(W);
+    }
+    return { mount, resizeStandalone, onEvent, connection, dropScope, leave, resume, focusFirst, retheme, avatarsChanged, syncZoomable,
       syncAudioChrome: (W) => { if (W && (W.expanded || W.floating)) fit(W); },
       openRuntime, floatById, minimizeRuntime, restoreRuntime, closeRuntime, focusRuntime, isRuntimeTopmost,
       capturesKey, getFocusedKey: () => (focusedWidget && isDesktopWindowCard(focusedWidget) ? focusedWidget.key : null),

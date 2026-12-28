@@ -15,8 +15,8 @@
     "app.css": "2acd06dc",
     "app.js": "9d7a27ed",
     "atrium-runway.js": "4353c9c3",
-    "atrium.css": "a4cb90ce",
-    "atrium.js": "9bbe4ec8",
+    "atrium.css": "e93d4ea7",
+    "atrium.js": "ffc2edd4",
     "attachments.css": "9bc84b56",
     "attachments.js": "32ac1beb",
     "avatar-editor.css": "99322f61",
@@ -27,7 +27,7 @@
     "board.js": "339b7de0",
     "brand.js": "0d5aad1f",
     "calendar.css": "44a8555a",
-    "calendar.js": "290cd1c1",
+    "calendar.js": "282fec48",
     "chat-menus.js": "6c8008ca",
     "chat-swipe.css": "e4d32cdb",
     "chat-swipe.js": "617f176b",
@@ -126,6 +126,8 @@
     "viewport-zoom.js": "0a9140c6",
     "wakeups-modal.css": "1d0ddf0b",
     "wakeups-modal.js": "0a7909fb",
+    "webapp.css": "d54c3b62",
+    "webapp.js": "9bcd5be6",
     "widget-editor.js": "84864bac",
     "widget-files.js": "d5dc9863",
     "widget-hdf5-worker.js": "8d57f9b9",
@@ -134,7 +136,7 @@
     "widget-history-modal.js": "ef3f8eb3",
     "widget-p2p.js": "d53a0c19",
     "widgets.css": "02e23c68",
-    "widgets.js": "b8cd4edb",
+    "widgets.js": "01af0728",
     "work-inspector.css": "4670a4c9",
     "work-inspector.js": "492d1d37",
     "work-pop.css": "87a1bf4d",
@@ -143,10 +145,8 @@
   };
   /* LYRA_ASSET_VERSIONS_END */
 
-  // needs: shared files (board-extra.js, select.js, editor-shell.js), loaded once. The bundle's own js downloads side by
-  // side with them but runs only when all of them have run, so it never starts without one (Task #478).
-  // The scripts of a bundle with needs, which may be [], run as soon as their own order allows. All other scripts run in the
-  // order in which they were added to the page, so one that is stuck holds back the ones after it.
+  // Task #478. Fetch needs and bundle scripts together, execute shared dependencies first.
+  // An explicit needs list (even empty) opts into per-bundle order. Others retain page-wide script order.
   var BUNDLES = {
     'chat-menus': {
       css: [],
