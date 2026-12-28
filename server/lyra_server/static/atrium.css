@@ -274,6 +274,21 @@ dialog.atrium-calendar-options { width: min(360px, calc(100% - 24px)); }
   min-width: 0;
   min-height: 0;
 }
+/* The two-by-two preview has just under 12 px per cell, or 18 px in the drawer. */
+.atrium-calendar-preview {
+  --cap: 3px;
+  padding-top: var(--cap);
+  background: linear-gradient(#d63529 var(--cap), light-dark(#fff, #eceef2) var(--cap));
+  color: #1a1c21;
+  font: 800 7px/1 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.05em;
+}
+.atrium-calendar-preview::after { content: attr(data-day); }
+.is-lg > .atrium-calendar-preview { --cap: 4px; font-size: 11px; }
+@media (forced-colors: active) {
+  .atrium-calendar-preview { padding-top: 0; background: Canvas; color: CanvasText; outline: 1px solid CanvasText; }
+}
 .atrium-mini.is-ghost { background: var(--at-folder-ghost); box-shadow: none; }
 
 .atrium-glyph { display: block; flex: none; pointer-events: none; filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .18)); }

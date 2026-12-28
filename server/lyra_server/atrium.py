@@ -32,6 +32,7 @@ ATRIUM_CACHED_TITLE_MAX = 80
 ATRIUM_CLIENT_OP_ID_MAX = 128
 ATRIUM_TEMP_ID_MAX = 64
 ATRIUM_SORT_STEP = 1024
+_CALENDAR_REF = ('native', 'calendar')
 ATRIUM_OWNER_RATE_PER_MIN = 120
 ATRIUM_CURATOR_RATE_PER_MIN = 30
 ATRIUM_GUEST_RATE_PER_MIN = 30
@@ -150,6 +151,12 @@ def _org_display_name(memo_name, server_url):
 
 def _remote_auto_icon_seed(saved_guest_org_id, remote_message_id):
   return f'org:{saved_guest_org_id}:msg:{remote_message_id}'
+
+
+def _ops_touch_native(ops):
+  return any(op['op'] == 'native' or any(
+    isinstance(op.get(key), dict) and op[key].get('kind') == 'native' for key in ('target', 'before')
+  ) for op in ops)
 
 
 def _ops_touch_remote(ops):
@@ -425,7 +432,7 @@ def _resolve_folder_ref(value, temp_folders, *, allow_none=False):
 
 
 def _parse_ref(obj, temp_folders, *, allow_none=False, allow_folder=True, allow_remote=False,
-               code='bad_atrium_target'):
+               allow_native=False, code='bad_atrium_target'):
   if obj is None:
     if allow_none:
       return None
@@ -435,6 +442,8 @@ def _parse_ref(obj, temp_folders, *, allow_none=False, allow_folder=True, allow_
   kind = obj.get('kind')
   if kind == 'item':
     return ('item', _pos_int(obj.get('id'), code))
+  if allow_native and (kind, obj['id']) == _CALENDAR_REF:
+    return _CALENDAR_REF
   if kind == 'remote_item' and allow_remote:
     return ('remote_item', _pos_int(obj.get('id'), code))
   if kind == 'folder' and allow_folder:
@@ -570,7 +579,58 @@ class AtriumMixin:
     # Native items carry only Owner display preferences. Calendar data never enters
     # widget storage, the Atrium audit or an idempotent response.
     row = c.execute("SELECT value FROM meta WHERE key='atrium_native_calendar'").fetchone()
-    return loads(row[0]) if row else None
+    if row is None:
+      return None
+    cal = loads(row[0])
+    # Legacy pins had no position and followed all other root entries.
+    cal.setdefault('folder_id', None)
+    cal.setdefault('sort_key', None)
+    fid = cal['folder_id']
+    if fid is not None and not c.execute('SELECT 1 FROM atrium_folders WHERE id=?', (fid,)).fetchone():
+      cal.update(folder_id=None, sort_key=None)
+    return cal
+
+  @staticmethod
+  def _write_calendar(c, cal):
+    if cal['pinned'] or cal['header']:
+      c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('atrium_native_calendar', ?)", (dumps(cal),))
+    else:
+      c.execute("DELETE FROM meta WHERE key='atrium_native_calendar'")
+
+  @staticmethod
+  def _merge_calendar(merged, cal):
+    sk = cal['sort_key']
+    if sk is None:
+      sk = max((row[0] for row in merged), default=0) + ATRIUM_SORT_STEP
+    merged.append((sk, 3, 'calendar', 'native'))
+
+  def _place_calendar(self, c, before, cal, audits, *, before_ref=None, reason=None):
+    """Set the private pin or move it, preserving header-only preferences and local revision."""
+    was_pinned = before and before['pinned']
+    old_fid = before['folder_id'] if was_pinned else None
+    fid = cal['folder_id']
+    destination = None
+    if cal['pinned']:
+      if fid is not None and not c.execute('SELECT 1 FROM atrium_folders WHERE id=?', (fid,)).fetchone():
+        raise ApiError(404, 'no_atrium_folder', 'destination folder not found')
+      entries = self._container_entries(c, fid)
+      if fid is not None and fid != old_fid and len(entries) >= ATRIUM_MAX_ITEMS_PER_FOLDER:
+        raise ApiError(409, 'atrium_full', f'folder item limit ({ATRIUM_MAX_ITEMS_PER_FOLDER}) reached')
+      if before_ref != _CALENDAR_REF or fid != old_fid:
+        destination = self._insert_entry(entries, _CALENDAR_REF, before_ref)
+        cal['sort_key'] = (destination.index(_CALENDAR_REF) + 1) * ATRIUM_SORT_STEP
+    else:
+      cal.update(folder_id=None, sort_key=None)
+    self._write_calendar(c, cal)
+    if was_pinned and (not cal['pinned'] or fid != old_fid):
+      self._renumber_container(c, self._container_entries(c, old_fid))
+    if destination is not None:
+      self._renumber_container(c, destination)
+    after = cal if cal['pinned'] or cal['header'] else None
+    if reason and after:
+      after = dict(after, reason=reason)
+    # Target zero is reserved for a native item, never a widget id.
+    audits.append(('native', 'item', 0, None, before, after))
 
   def _atrium_total_item_count(self, c):
     """Everything that needs the Atrium code on the board, counting each native item once."""
@@ -597,21 +657,19 @@ class AtriumMixin:
 
   @staticmethod
   def _container_entries(c, folder_id):
-    """Deterministic ordered list of (kind, id) in container; folder < item < remote_item on ties."""
+    """Deterministic order shared with the Owner projection, including hidden pins."""
+    merged = []
     if folder_id is None:
-      folders = c.execute('SELECT id, sort_key FROM atrium_folders').fetchall()
-      items = c.execute('SELECT id, sort_key FROM atrium_items WHERE folder_id IS NULL').fetchall()
-      remotes = c.execute('SELECT id, sort_key FROM atrium_remote_items WHERE folder_id IS NULL').fetchall()
-      merged = [(r['sort_key'], 0, r['id'], 'folder') for r in folders]
-      merged.extend((r['sort_key'], 1, r['id'], 'item') for r in items)
-      merged.extend((r['sort_key'], 2, r['id'], 'remote_item') for r in remotes)
-      merged.sort(key=lambda t: (t[0], t[1], t[2]))
-      return [(kind, eid) for _sk, _ko, eid, kind in merged]
-    items = c.execute('SELECT id, sort_key FROM atrium_items WHERE folder_id=?', (folder_id,)).fetchall()
-    remotes = c.execute('SELECT id, sort_key FROM atrium_remote_items WHERE folder_id=?', (folder_id,)).fetchall()
-    merged = [(r['sort_key'], 1, r['id'], 'item') for r in items]
-    merged.extend((r['sort_key'], 2, r['id'], 'remote_item') for r in remotes)
-    merged.sort(key=lambda t: (t[0], t[1], t[2]))
+      merged.extend((r['sort_key'], 0, r['id'], 'folder')
+                    for r in c.execute('SELECT id, sort_key FROM atrium_folders'))
+    merged.extend((r['sort_key'], 1, r['id'], 'item')
+                  for r in c.execute('SELECT id, sort_key FROM atrium_items WHERE folder_id IS ?', (folder_id,)))
+    merged.extend((r['sort_key'], 2, r['id'], 'remote_item')
+                  for r in c.execute('SELECT id, sort_key FROM atrium_remote_items WHERE folder_id IS ?', (folder_id,)))
+    cal = AtriumMixin._atrium_calendar(c)
+    if cal and cal['pinned'] and cal['folder_id'] == folder_id:
+      AtriumMixin._merge_calendar(merged, cal)
+    merged.sort()
     return [(kind, eid) for _sk, _ko, eid, kind in merged]
 
   @staticmethod
@@ -619,7 +677,11 @@ class AtriumMixin:
     """Densely renumber container entries with sort_key = 1024 * (index + 1)."""
     for idx, (kind, eid) in enumerate(entries):
       sk = ATRIUM_SORT_STEP * (idx + 1)
-      if kind == 'folder':
+      if kind == 'native':
+        cal = AtriumMixin._atrium_calendar(c)
+        if cal['sort_key'] != sk:
+          AtriumMixin._write_calendar(c, dict(cal, sort_key=sk))
+      elif kind == 'folder':
         c.execute('UPDATE atrium_folders SET sort_key=? WHERE id=?', (sk, eid))
       elif kind == 'remote_item':
         c.execute('UPDATE atrium_remote_items SET sort_key=? WHERE id=?', (sk, eid))
@@ -641,11 +703,17 @@ class AtriumMixin:
     return entries
 
   def _promote_folder_overflow_remotes(self, c, fid, actor_id, now, pending_audits):
-    """Silently promote excess remote pins to root when non-Owner pin/move pushes combined folder count > 24."""
+    """Silently promote excess private pins to root when non-Owner pin/move pushes combined folder count > 24."""
     entries = self._container_entries(c, fid)
     overflow = len(entries) - ATRIUM_MAX_ITEMS_PER_FOLDER
     if overflow <= 0:
       return
+    if _CALENDAR_REF in entries:
+      cal = self._atrium_calendar(c)
+      self._place_calendar(c, cal, dict(cal, folder_id=None), pending_audits, reason='folder_cap_overflow')
+      overflow -= 1
+      if not overflow:
+        return
     victims = c.execute(
       'SELECT * FROM atrium_remote_items WHERE folder_id=? '
       'ORDER BY locked ASC, sort_key DESC, id DESC LIMIT ?',
@@ -794,6 +862,10 @@ class AtriumMixin:
           'pinned_at': r['pinned_at'],
         })
 
+      calendar = AtriumMixin._atrium_calendar(c)
+      if calendar and calendar['pinned']:
+        AtriumMixin._merge_calendar(folder_merged.get(calendar['folder_id'], top_merged), calendar)
+
     top_merged.sort(key=lambda t: (t[0], t[1], t[2]))
     order_out = [{'kind': kind, 'id': eid} for _sk, _ko, eid, kind in top_merged]
     folders_out = []
@@ -822,7 +894,6 @@ class AtriumMixin:
     }
     if include_remote:
       out['remote_items'] = remote_items_out
-      calendar = AtriumMixin._atrium_calendar(c)
       if calendar:
         out['native_items'] = [calendar]
     return out
@@ -863,7 +934,7 @@ class AtriumMixin:
           ok = False
         readable[cid] = ok
       items_out.append(item if ok else self._redact_atrium_item(item))
-    order_out = [e for e in layout.get('order', ()) if e.get('kind') != 'remote_item']
+    order_out = [e for e in layout.get('order', ()) if e.get('kind') in ('folder', 'item')]
     folders_out = []
     for f in layout.get('folders', ()):
       iids = list(f.get('item_ids', ()))
@@ -1820,6 +1891,8 @@ class AtriumMixin:
         raise ApiError(422, 'bad_atrium_op', 'each operation must be an object with a string op')
 
     if actor and actor['kind'] == 'guest':
+      if _ops_touch_native(ops):
+        raise ApiError(403, 'atrium_forbidden', 'operation is not available in personal Atrium')
       return self._guest_atrium_apply(actor, expected_rev, client_op_id, ops)
 
     with self.db.tx() as c:
@@ -1830,7 +1903,7 @@ class AtriumMixin:
       # Owner-only gate runs BEFORE unicode hashing, idempotency replay, rate limit, stale_rev, or target lookup.
       if _ops_touch_remote(ops) and actor_role != 'owner':
         raise ApiError(403, 'owner_only', 'only the Owner may manage remote Atrium items')
-      if actor_role != 'owner' and any(op['op'] == 'native' for op in ops):
+      if actor_role != 'owner' and _ops_touch_native(ops):
         raise ApiError(403, 'owner_only', 'only the Owner may manage native Atrium items')
 
       try:
@@ -1873,6 +1946,7 @@ class AtriumMixin:
       temp_folders = {}
       pending_audits = []
       touched_local = False
+      owner_refs = actor_role == 'owner'
 
       for raw_op in ops:
         op_name = raw_op['op']
@@ -1890,14 +1964,13 @@ class AtriumMixin:
           if raw_op['mobile'] and not raw_op['header']:
             raise ApiError(422, 'bad_atrium_op', 'mobile requires the header bar')
           before = self._atrium_calendar(c)
-          after = None
-          if raw_op['pinned'] or raw_op['header']:
-            after = {'kind': 'native', 'id': 'calendar', **{k: raw_op[k] for k in flags}}
-            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('atrium_native_calendar', ?)", (dumps(after),))
-          else:
-            c.execute("DELETE FROM meta WHERE key='atrium_native_calendar'")
-          # Target zero is reserved for a native item, never a widget id.
-          pending_audits.append(('native', 'item', 0, None, before, after))
+          cal = dict(kind='native', id='calendar', folder_id=None, sort_key=None)
+          if before:
+            cal.update(before)
+          cal.update({k: raw_op[k] for k in flags})
+          # Toggling header visibility must leave an existing pin exactly where it was.
+          preserve = before and before['pinned'] and cal['pinned']
+          self._place_calendar(c, before, cal, pending_audits, before_ref=_CALENDAR_REF if preserve else None)
 
         elif op_name == 'folder_create':
           touched_local = True
@@ -1910,8 +1983,10 @@ class AtriumMixin:
           temp_id = _clean_temp_id(raw_op.get('temp_id'))
           if temp_id is not None and temp_id in temp_folders:
             raise ApiError(422, 'duplicate_temp_id', f'duplicate temp_id: {temp_id!r}')
-          before_ref = _parse_ref(raw_op.get('before'), temp_folders, allow_none=True, allow_folder=True,
-                                  allow_remote=(actor_role == 'owner'), code='bad_before_target')
+          before_ref = _parse_ref(
+            raw_op.get('before'), temp_folders, allow_none=True, allow_folder=True,
+            allow_remote=owner_refs, allow_native=owner_refs, code='bad_before_target',
+          )
           top_entries = self._container_entries(c, None)
           if before_ref is not None and before_ref not in top_entries:
             raise ApiError(422, 'bad_before_target', 'before reference is not at top level')
@@ -1954,6 +2029,10 @@ class AtriumMixin:
             raise ApiError(403, 'atrium_forbidden', 'only Owner or Consul may delete folders')
           fid = _resolve_folder_ref(raw_op.get('folder_id'), temp_folders)
           disposition = raw_op.get('items')
+          if disposition == 'promote':
+            disposition = 'move_to_top'
+          elif disposition == 'remove':
+            disposition = 'unpin'
           if disposition not in ('move_to_top', 'unpin'):
             raise ApiError(422, 'bad_folder_delete_mode', 'items must be "move_to_top" or "unpin"')
           folder = c.execute('SELECT * FROM atrium_folders WHERE id=?', (fid,)).fetchone()
@@ -2059,8 +2138,14 @@ class AtriumMixin:
               ))
             for offset, ent in enumerate(promoted_entries):
               remaining_top.insert(folder_pos + offset, ent)
+          cal = self._atrium_calendar(c)
           c.execute('DELETE FROM atrium_folders WHERE id=?', (fid,))
           self._renumber_container(c, remaining_top)
+          if cal and cal['pinned'] and cal['folder_id'] == fid:
+            # Curators cannot remove a private pin, even when removing local children.
+            keep = actor_role != 'owner' or disposition == 'move_to_top'
+            self._place_calendar(c, cal, dict(cal, pinned=keep, folder_id=None), pending_audits,
+                                 reason='folder_deleted')
           pending_audits.append((
             'folder_delete', 'folder', fid, None,
             {
@@ -2098,7 +2183,7 @@ class AtriumMixin:
           icon_ref = validate_icon_ref(raw_icon, c=c, message_id=wmid, title=wrow['title'], allow_auto=True)
           before_ref = _parse_ref(
             raw_op.get('before'), temp_folders, allow_none=True, allow_folder=(fid is None),
-            allow_remote=(actor_role == 'owner'), code='bad_before_target',
+            allow_remote=owner_refs, allow_native=owner_refs, code='bad_before_target',
           )
           entries = self._container_entries(c, fid)
           if before_ref is not None and before_ref not in entries:
@@ -2143,7 +2228,7 @@ class AtriumMixin:
         elif op_name == 'move':
           target_kind, target_id = _parse_ref(
             raw_op.get('target'), temp_folders, allow_none=False, allow_folder=True,
-            allow_remote=(actor_role == 'owner'), code='bad_atrium_target',
+            allow_remote=owner_refs, allow_native=owner_refs, code='bad_atrium_target',
           )
           dest_fid = _resolve_folder_ref(raw_op.get('folder_id'), temp_folders, allow_none=True)
           if target_kind == 'folder':
@@ -2158,7 +2243,7 @@ class AtriumMixin:
             self._check_folder_unlocked(folder, actor_role)
             before_ref = _parse_ref(
               raw_op.get('before'), temp_folders, allow_none=True, allow_folder=True,
-              allow_remote=(actor_role == 'owner'), code='bad_before_target',
+              allow_remote=owner_refs, allow_native=owner_refs, code='bad_before_target',
             )
             entries = self._container_entries(c, None)
             old_sk = folder['sort_key']
@@ -2171,6 +2256,15 @@ class AtriumMixin:
               'move', 'folder', target_id, None,
               {'sort_key': old_sk}, {'sort_key': new_sk},
             ))
+          elif target_kind == 'native':
+            cal = self._atrium_calendar(c)
+            if not cal or not cal['pinned']:
+              raise ApiError(404, 'no_atrium_item', 'item not found')
+            before_ref = _parse_ref(
+              raw_op.get('before'), temp_folders, allow_none=True, allow_folder=(dest_fid is None),
+              allow_remote=owner_refs, allow_native=owner_refs, code='bad_before_target',
+            )
+            self._place_calendar(c, cal, dict(cal, folder_id=dest_fid), pending_audits, before_ref=before_ref)
           elif target_kind == 'remote_item':
             item = c.execute('SELECT * FROM atrium_remote_items WHERE id=?', (target_id,)).fetchone()
             if item is None:
@@ -2187,7 +2281,7 @@ class AtriumMixin:
                   raise ApiError(409, 'atrium_full', f'folder item limit ({ATRIUM_MAX_ITEMS_PER_FOLDER}) reached')
             before_ref = _parse_ref(
               raw_op.get('before'), temp_folders, allow_none=True, allow_folder=(dest_fid is None),
-              allow_remote=True, code='bad_before_target',
+              allow_remote=owner_refs, allow_native=owner_refs, code='bad_before_target',
             )
             if dest_fid != old_fid:
               dest_entries = self._container_entries(c, dest_fid)
@@ -2248,7 +2342,7 @@ class AtriumMixin:
                   raise ApiError(409, 'atrium_full', f'folder item limit ({ATRIUM_MAX_ITEMS_PER_FOLDER}) reached')
             before_ref = _parse_ref(
               raw_op.get('before'), temp_folders, allow_none=True, allow_folder=(dest_fid is None),
-              allow_remote=(actor_role == 'owner'), code='bad_before_target',
+              allow_remote=owner_refs, allow_native=owner_refs, code='bad_before_target',
             )
             overflow_audits = []
             if dest_fid != old_fid:
@@ -2366,7 +2460,7 @@ class AtriumMixin:
           )
           before_ref = _parse_ref(
             raw_op.get('before'), temp_folders, allow_none=True, allow_folder=(fid is None),
-            allow_remote=True, code='bad_before_target',
+            allow_remote=owner_refs, allow_native=owner_refs, code='bad_before_target',
           )
           entries = self._container_entries(c, fid)
           if before_ref is not None and before_ref not in entries:

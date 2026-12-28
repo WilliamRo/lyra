@@ -284,6 +284,20 @@ check('computeStripLayout has no fixed cap once the room is measured', () => {
   assert.strictEqual(A.computeStripLayout([], mk('temp', 9), 1440, 5 * 42).temps.length, 4, 'temps alone fill the room');
 });
 
+check('Calendar takes one of four folder slots and stays private in the compact preview', () => {
+  const calendar = { kind: 'native', id: 'calendar' };
+  const refs = [1, 2, 3, 4].map(id => ({ kind: 'item', id }));
+  const peek = entries => A.selectFolderPreviewItems(entries, ref => ref);
+  assert.deepStrictEqual(peek([...refs, calendar]), refs);
+  const first = [refs[0], calendar, ...refs.slice(1)];
+  assert.deepStrictEqual(peek(first), first.slice(0, 4));
+  const preview = isOwner => A.selectCompactPreviewEntries([{ kind: 'folder', folder: {} }], {
+    isOwner, getFolderEntries: () => first, getItem: ref => ref,
+  });
+  assert.deepStrictEqual(preview(true)[1], { kind: 'native', id: 'calendar', item: calendar });
+  assert.deepStrictEqual(preview(false).map(e => e.item), refs);
+});
+
 check('folder preview skips hidden items and Consul peers filter out locked items', () => {
   const byId = new Map([
     [1, { id: 1, hidden: true, icon_ref: 'glyph:spark:rose' }],

@@ -1374,7 +1374,14 @@ responses may contain a `native_items` array with an item such as
 `{"kind":"native","id":"calendar","pinned":true,"header":true,"mobile":false}`.
 Include `{"op":"native","id":"calendar","pinned":true,"header":true,"mobile":false}`
 in the usual `POST /api/v1/atrium/ops` request. Supply all three booleans. Mobile
-requires the header. Atrium stores display preferences only. The header reads
+requires the header. A pinned Calendar appears once in the Owner’s root `order`
+or a folder’s `entries`. Use `{"kind":"native","id":"calendar"}` as the `move`
+target or as a `before` reference. The server manages `folder_id` and `sort_key`
+on the preference. Changing header options keeps the position. Unpinning clears
+it. A folder deletion with `items: "promote"` (`"move_to_top"`) returns Calendar
+to the root. With `"remove"` (`"unpin"`), only the Owner can remove the pin.
+Other viewers cannot reference Calendar or see it in counts, ordering or revisions.
+Atrium stores display preferences only. The header reads
 `next_event` directly from Calendar and refreshes on invalidation.
 
 ### MCP and CLI

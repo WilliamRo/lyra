@@ -32,12 +32,14 @@ class NativeCalendarAtriumTests(_AtriumBase):
     body = dict(expected_rev=original['rev'], client_op_id='native-calendar-test',
                 ops=[native(True, True, True)])
     saved = self.api(o, 'POST', 'atrium/ops', body)
-    self.assertEqual(saved['native_items'], [dict(kind='native', id='calendar', pinned=True, header=True, mobile=True)])
+    self.assertEqual(saved['native_items'], [dict(kind='native', id='calendar', pinned=True, header=True,
+                                                  mobile=True, folder_id=None, sort_key=1024)])
     self.assertEqual(saved['rev'], original['rev'] + 1)
     self.assertEqual(self.api(o, 'POST', 'atrium/ops', body), saved)
     self.assertEqual(self.api(o, 'GET', 'board')['atrium_count'], board_count + 1)
     read = self.api(o, 'GET', 'atrium')
-    for k in ('bar', 'items', 'remote_items', 'order', 'folders'):
+    self.assertEqual(read['order'], original['order'] + [dict(kind='native', id='calendar')])
+    for k in ('bar', 'items', 'remote_items', 'folders'):
       self.assertEqual(original[k], read[k])
     self.assertEqual(read['native_items'], saved['native_items'])
     for viewer, before in zip(curators, viewers):

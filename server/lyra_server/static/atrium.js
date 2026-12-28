@@ -294,6 +294,10 @@
 
     function pushItem(it) {
       if (out.length >= max || !it || it.hidden) return;
+      if (it.kind === 'native') {
+        if (isOwner) out.push({ kind: 'native', id: it.id, item: it });
+        return;
+      }
       var isRem = isRemoteItemObj(it);
       if (isRem && !isOwner) return;
       var k = runtimeKeyOfItem(it) || ((isRem ? 'remote_item:' : 'item:') + String(it.id));
@@ -303,7 +307,7 @@
     }
 
     function folderGetItem(ref) {
-      if (!isOwner && ref && typeof ref === 'object' && ref.kind === 'remote_item') return null;
+      if (!isOwner && ref && typeof ref === 'object' && (ref.kind === 'remote_item' || ref.kind === 'native')) return null;
       var it = getItem ? getItem(ref) : null;
       if (!it || it.hidden) return null;
       if (!isOwner && isRemoteItemObj(it)) return null;
@@ -1423,7 +1427,7 @@
     var attachedWidgets = null;
     var unsubRuntimes = null;
     var arranging = false;
-    var kbGrab = null;          // { kind, id, folderId, origIdx }
+    var kbGrab = null;          // { kind, id, folderId, targetIdx }
     var liveHold = 0;           // Task #440: a live drag, or its drop waiting on the server, keeps the DOM still
     var liveRenderWanted = false;
     var rovingKey = null;
@@ -1490,6 +1494,12 @@
       return null;
     }
     function itemByKindAndId(kind, id) {
+      if (kind === 'native') {
+        var cal = calendarSetting();
+        return cal && cal.pinned && id === cal.id
+          ? { kind: 'native', id: cal.id, label: 'Calendar', folder_id: cal.folder_id }
+          : null;
+      }
       return kind === 'remote_item' ? remoteItemById(id) : itemById(id);
     }
     function itemByEntryRef(ref) {
@@ -1683,6 +1693,7 @@
       return null;
     }
     function itemIcon(item) {
+      if (item && item.kind === 'native') return { kind: 'native', id: item.id };
       if (!item) return { kind: 'glyph', glyph: 'spark', tone: FALLBACK_TONE, ref: 'glyph:spark:graphite' };
       var isRem = isRemoteItemObj(item);
       var seed = isRem ? remoteAutoIconSeed(item.saved_guest_org_id, item.remote_message_id) : (item.widget_message_id || item.id);
@@ -1801,7 +1812,7 @@
           lineWrite(tile.querySelector('.atrium-calendar-weekday'), date.weekday);
           lineWrite(tile.querySelector('.atrium-calendar-day'), date.day);
         });
-        doc.querySelectorAll('.atrium-calendar-mini').forEach(function (mini) {
+        doc.querySelectorAll('.atrium-calendar-mini, .atrium-calendar-preview').forEach(function (mini) {
           mini.setAttribute('data-day', date.day);
         });
       }
@@ -1826,29 +1837,25 @@
       ]);
     }
 
-    // Keep built-ins outside widget ordering, moving, grouping and runtime lookup.
-    function visibleTiles() {
-      var entries = visibleCuratedEntries(), cal = calendarSetting();
-      if (cal && cal.pinned) entries.push({ kind: 'native', id: cal.id,
-        item: { id: cal.id, label: 'Calendar', icon_ref: 'glyph:calendar:harbour' } });
-      return entries;
-    }
     function visibleCuratedEntries() {
       if (!layout) return [];
       var out = [];
+      var calendar = itemByKindAndId('native', 'calendar');
+      var placed = false;
       for (var i = 0; i < layout.order.length; i++) {
         var ref = layout.order[i];
         if (ref.kind === 'folder') {
           var f = folderById(ref.id);
           if (f && f.item_count > 0) out.push({ kind: 'folder', id: f.id, folder: f });
-        } else if (ref.kind === 'remote_item') {
-          if (!isOwnerRole()) continue;
-          var rit = remoteItemById(ref.id);
-          if (rit) out.push({ kind: 'remote_item', id: rit.id, item: rit });
         } else {
-          var it = itemById(ref.id);
-          if (it) out.push({ kind: 'item', id: it.id, item: it });
+          var it = itemByEntryRef(ref);
+          if (it) out.push({ kind: ref.kind, id: it.id, item: it });
+          if (ref.kind === 'native' && it) placed = true;
         }
+      }
+      // A cached layout from before native ordering may only have the preference.
+      if (calendar && !placed && !layout.folders.some(function (f) { return folderHasEntry(f, 'native', calendar.id); })) {
+        out.push({ kind: 'native', id: calendar.id, item: calendar });
       }
       return out;
     }
@@ -2039,6 +2046,11 @@
 
     function buildMiniCell(ic, size, dimmed) {
       var lg = size >= 40;
+      if (ic && ic.kind === 'native' && ic.id === 'calendar') {
+        return makeNode(doc, 'span', {
+          class: 'atrium-mini atrium-calendar-preview', 'aria-hidden': 'true', 'data-day': calendarDate(Date.now()).day,
+        });
+      }
       if (ic && ic.kind === 'custom' && typeof ic.url === 'string') {
         return makeNode(doc, 'span', {
           class: 'atrium-mini is-custom' + (dimmed ? ' is-dimmed' : ''),
@@ -2179,8 +2191,12 @@
     }
 
     function entryPerms(entry) {
-      if (entry.kind === 'native') return {};
       var role = curRole();
+      if (entry.kind === 'native') {
+        var owner = role === 'owner';
+        return { canMove: owner, canRemove: owner, canCreateFolder: owner, canEdit: false,
+          canLock: false, showLockBadge: false };
+      }
       var vid = curViewerId();
       if (entry.kind === 'temp') {
         return {
@@ -2416,8 +2432,8 @@
         var inBar = barEl.querySelector(sel);
         if (inBar && inBar.getClientRects().length) return inBar;
       }
-      if (kind === 'item' || kind === 'remote_item') {
-        var it = kind === 'remote_item' ? remoteItemById(Number(id)) : itemById(Number(id));
+      if (kind === 'item' || kind === 'remote_item' || kind === 'native') {
+        var it = itemByKindAndId(kind, kind === 'native' ? id : Number(id));
         if (it && it.folder_id != null && barEl && barEl.isConnected) {
           var fb = barEl.querySelector('[data-at-folder="' + it.folder_id + '"]');
           if (fb && fb.getClientRects().length) return fb;
@@ -2599,7 +2615,7 @@
 
     function currentPlan() {
       var manage = arranging && emptyFoldersList().length > 0 && (curRole() === 'owner' || curRole() === 'consul');
-      return planStrip(visibleTiles(), tempRuntimeEntries(), manage);
+      return planStrip(visibleCuratedEntries(), tempRuntimeEntries(), manage);
     }
 
     function planKey(plan) {
@@ -2794,7 +2810,7 @@
     function render() {
       if (liveHold) { liveRenderWanted = true; return; }
       pruneOrgConnectSpin();
-      var curated = visibleTiles();
+      var curated = visibleCuratedEntries();
       var temps = tempRuntimeEntries();
       var empties = emptyFoldersList();
       if (curated.length === 0 && temps.length === 0) {
@@ -3032,8 +3048,7 @@
               onclick: function (ev) {
                 ev.preventDefault();
                 ev.stopPropagation();
-                if (entry.kind === 'folder') confirmDeleteFolder(entry.folder, btn);
-                else unpinItem(entry.item.id, entry.kind === 'remote_item');
+                removeEntry(entry, btn);
               },
             }));
           } else if (perms.showLockBadge) {
@@ -3258,6 +3273,16 @@
       }, 0);
     }
 
+    function removeEntry(entry, btn) {
+      if (entry.kind === 'folder') return confirmDeleteFolder(entry.folder, btn);
+      if (entry.kind === 'native') {
+        var cal = calendarSetting();
+        if (cal && cal.pinned) applyOps([{ op: 'native', id: cal.id, pinned: false, header: cal.header, mobile: cal.mobile }]);
+        return;
+      }
+      unpinItem(entry.item.id, entry.kind === 'remote_item');
+    }
+
     function bindTileInteractions(btn, entry, surface) {
       if (entry.kind !== 'native') bindWarm(btn);
       btn.addEventListener('pointerenter', function (ev) {
@@ -3293,6 +3318,7 @@
       });
 
       btn.addEventListener('keydown', function (ev) {
+        if (handleArrangeKey(ev, btn, entry, surface)) return;
         if (surface === 'bar') handleBarKey(ev, btn, entry);
         else handleGridKey(ev, btn, entry);
       });
@@ -3318,7 +3344,6 @@
       var timer = root.setTimeout(function () {
         cancelHold();
         armClickSuppression(btn, entryKey(entry), true, pid);
-        if (entry.kind === 'native') return openEntryMenu(entry, btn, true);
         if (canMutateRole(curRole())) {
           setArranging(true);
           notifyLive('Arrange mode enabled.');
@@ -3383,11 +3408,16 @@
         var cell = el.closest('.atrium-cell[data-at-key], .atrium-grid-cell[data-at-key]');
         if (!cell) return null;
         if (cell.getAttribute('data-at-key') === entryKey(entry)) return null;
-        if (cell.hasAttribute('data-at-native') || cell.getAttribute('data-at-overflow') === '1' || cell.getAttribute('data-at-temp') === '1') return null;
+        if (cell.getAttribute('data-at-overflow') === '1' || cell.getAttribute('data-at-temp') === '1') return null;
         return cell;
       }
 
       function readTargetRef(cell) {
+        var nativeId = cell.getAttribute('data-at-native');
+        if (nativeId) {
+          var app = itemByKindAndId('native', nativeId);
+          return app ? { kind: 'native', id: nativeId, item: app } : null;
+        }
         var fid = cell.getAttribute('data-at-folder');
         if (fid) return { kind: 'folder', id: Number(fid), folder: folderById(Number(fid)) };
         var riid = cell.getAttribute('data-at-remote-item');
@@ -3409,7 +3439,7 @@
         if (!box || !box.contains(btn)) return null;
         var cells = Array.prototype.filter.call(
           box.querySelectorAll(surface === 'bar' ? '.atrium-cell[data-at-key]' : '.atrium-grid-cell[data-at-key]'),
-          function (c) { return !c.hasAttribute('data-at-native') && c.getAttribute('data-at-temp') !== '1' && c.getAttribute('data-at-overflow') !== '1'; }
+          function (c) { return c.getAttribute('data-at-temp') !== '1' && c.getAttribute('data-at-overflow') !== '1'; }
         );
         var from = cells.indexOf(btn);
         if (from === -1) return null;
@@ -3588,7 +3618,7 @@
         if (!target) {
           clearDwell();
           // Dragging a folder child outside onto #atrium-bar moves it back to top level.
-          if (surface === 'folder' && (entry.kind === 'item' || entry.kind === 'remote_item') && barEl) {
+          if (surface === 'folder' && barEl) {
             var br = barEl.getBoundingClientRect();
             if (px >= br.left && px <= br.right && py >= br.top && py <= br.bottom) {
               if (live) setLiveTo(live.from);
@@ -3632,11 +3662,9 @@
           dropSpec = null;
           return;
         }
-        var isEntryItem = entry.kind === 'item' || entry.kind === 'remote_item';
-        var isTargetItem = tRef.kind === 'item' || tRef.kind === 'remote_item';
-        var allowFolderDrop = isEntryItem && !inFolderGrid && (
+        var allowFolderDrop = entry.item && !inFolderGrid && (
           (tRef.kind === 'folder' && (curRole() === 'owner' || !tRef.folder.locked)) ||
-          (isTargetItem && tRef.item && tRef.item.folder_id == null && entryPerms(entry).canCreateFolder && entryPerms({ kind: tRef.kind, id: tRef.id, item: tRef.item }).canMove)
+          (tRef.item && tRef.item.folder_id == null && entryPerms(entry).canCreateFolder && entryPerms(tRef).canMove)
         );
         if (zone === 'center' && allowFolderDrop) {
           if (dwellTarget !== target) {
@@ -3798,28 +3826,42 @@
       }
       if (k === 'ArrowLeft' || k === 'ArrowRight' || k === 'Home' || k === 'End') {
         ev.preventDefault();
-        if (kbGrab && entry && (k === 'ArrowLeft' || k === 'ArrowRight')) {
-          stepKbGrab(k === 'ArrowLeft' ? -1 : 1);
-          return;
-        }
         moveInRow(btn, k);
         return;
       }
-      if (k === ' ' && arranging && entry && entry.kind !== 'temp' && entryPerms(entry).canMove) {
+    }
+
+    function handleArrangeKey(ev, btn, entry, surface) {
+      if (!arranging || ev.isComposing || ev.keyCode === 229 || ev.ctrlKey || ev.metaKey || ev.altKey) return false;
+      var key = ev.key;
+      var grabbed = kbGrab && kbGrab.kind === entry.kind && kbGrab.id === entry.id;
+      if (grabbed && /^Arrow(Left|Right|Up|Down)$/.test(key)) {
         ev.preventDefault();
-        if (kbGrab && kbGrab.kind === entry.kind && kbGrab.id === entry.id) {
-          commitKbGrab();
-        } else {
-          kbGrab = { kind: entry.kind, id: entry.id, folderId: null, targetIdx: topEntryIndex(entry.kind, entry.id) };
-          render();
-          notifyLive('Grabbed ' + entryTitle(entry) + '. Use Left or Right arrow, Enter to drop, Escape to cancel.');
-        }
-        return;
+        var grid = btn.closest('.atrium-grid');
+        var width = grid ? root.getComputedStyle(grid).gridTemplateColumns.split(' ').length : 1;
+        stepKbGrab(key === 'ArrowLeft' ? -1 : key === 'ArrowRight' ? 1 : key === 'ArrowUp' ? -width : width);
+        return true;
       }
-      if (k === 'Enter' && kbGrab) {
-        ev.preventDefault();
+      // Preserve Enter to open ordinary folders and the existing menu shortcuts.
+      if (key !== ' ' && !(key === 'Enter' && (grabbed || entry.kind === 'native'))) return false;
+      if (entry.kind === 'temp' || !entryPerms(entry).canMove) return false;
+      ev.preventDefault();
+      if (ev.repeat) return true;
+      if (grabbed) {
         commitKbGrab();
+      } else {
+        var fid = surface === 'folder' ? entry.item.folder_id : null;
+        var idx = grabEntries(fid).findIndex(function (e) { return e.kind === entry.kind && e.id === entry.id; });
+        if (idx < 0) return true;
+        kbGrab = { kind: entry.kind, id: entry.id, folderId: fid, targetIdx: idx };
+        render();
+        notifyLive('Grabbed ' + entryTitle(entry) + '. Use arrows to move, Enter to drop, Escape to cancel.');
       }
+      return true;
+    }
+
+    function grabEntries(fid) {
+      return fid == null ? visibleCuratedEntries() : folderEntriesOf(folderById(fid));
     }
 
     function handleGridKey(ev, btn, entry) {
@@ -3838,7 +3880,7 @@
 
     function stepKbGrab(delta) {
       if (!kbGrab || !layout) return;
-      var list = visibleCuratedEntries();
+      var list = grabEntries(kbGrab.folderId);
       var cur = kbGrab.targetIdx;
       var next = Math.max(0, Math.min(list.length - 1, cur + delta));
       if (next === cur) return;
@@ -3850,10 +3892,10 @@
       var g = kbGrab;
       kbGrab = null;
       if (!g || !layout) { render(); return; }
-      var list = visibleCuratedEntries();
+      var list = grabEntries(g.folderId);
       var filtered = list.filter(function (e) { return !(e.kind === g.kind && e.id === g.id); });
       var beforeRef = g.targetIdx < filtered.length ? { kind: filtered[g.targetIdx].kind, id: filtered[g.targetIdx].id } : null;
-      applyOps([{ op: 'move', target: { kind: g.kind, id: g.id }, folder_id: null, before: beforeRef }], {
+      applyOps([{ op: 'move', target: { kind: g.kind, id: g.id }, folder_id: g.folderId, before: beforeRef }], {
         onSuccess: function () { notifyLive('Order updated.'); },
       });
       render();
@@ -4375,6 +4417,7 @@
       var active = doc.activeElement;
       if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) return;
       if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return;
+      if (kbGrab && active && active.classList.contains('is-kb-grabbed')) return;
       var headBtns = Array.prototype.slice.call(pop.querySelectorAll('.atrium-pop-head button')).filter(isFocusableVisible);
       var gridBtns = Array.prototype.slice.call(pop.querySelectorAll('.atrium-grid-cell')).filter(isFocusableVisible);
       var emptyBtns = Array.prototype.slice.call(pop.querySelectorAll('.atrium-empty-list button')).filter(isFocusableVisible);
@@ -4712,8 +4755,7 @@
             onclick: function (ev) {
               ev.preventDefault();
               ev.stopPropagation();
-              if (entry.kind === 'folder') confirmDeleteFolder(entry.folder, btn);
-              else unpinItem(entry.item.id, entry.kind === 'remote_item');
+              removeEntry(entry, btn);
             },
           }));
         } else if (perms.showLockBadge) {
@@ -4726,6 +4768,7 @@
         'data-at-key': entryKey(entry),
         'aria-label': entryTitle(entry),
       };
+      if (kbGrab && kbGrab.kind === entry.kind && kbGrab.id === entry.id) attrs.class += ' is-kb-grabbed';
       if (entryChatSuffix(entry)) attrs['data-tip'] = attrs['aria-label'];
       if (entry.kind === 'folder') attrs['data-at-folder'] = String(entry.id);
       else if (entry.kind === 'native') {
@@ -4891,7 +4934,7 @@
       data.lockedMinH = 0;
       entryPop.el.classList.remove('is-folder');
       entryPop.el.style.minHeight = '';
-      var curated = visibleTiles();
+      var curated = visibleCuratedEntries();
       var temps = tempRuntimeEntries();
       var empties = emptyFoldersList();
       var showEmptyManage = arranging && empties.length > 0 && (curRole() === 'owner' || curRole() === 'consul');
@@ -4907,7 +4950,7 @@
     function toggleOverflowPopover(anchor, viaKeyboard) {
       var open = popStack.find(function (p) { return p.kind === 'overflow'; });
       if (open) { closePopovers(true); return; }
-      var curated = visibleTiles();
+      var curated = visibleCuratedEntries();
       var temps = tempRuntimeEntries();
       var empties = emptyFoldersList();
       var showEmptyManage = arranging && empties.length > 0 && (curRole() === 'owner' || curRole() === 'consul');
@@ -7189,7 +7232,7 @@
     // own atrium.css says how wide it is.
     function lineTightNow(tb) {
       if (root.innerWidth < 960) return false;
-      var curated = visibleTiles();
+      var curated = visibleCuratedEntries();
       var nav = tb.querySelector('.tabs');
       var tabs = nav ? Array.from(nav.querySelectorAll('.tab')).filter(function (t) { return t.getClientRects().length; }) : [];
       lineFonts = lineFonts || !doc.fonts || doc.fonts.status === 'loaded';       // later fonts are not the header's
@@ -7389,9 +7432,12 @@
         leadNode = ring;
       } else if (form.icon && view.it.message_id === 'calendar') {
         // Keep the decorative date out of the line's text and accessible label.
+        var day = calendarDate(now).day;
         leadNode = btn.querySelector('.atrium-line-ico') || makeNode(doc, 'span', {
           class: 'atrium-line-ico', 'aria-hidden': 'true',
-        }, [makeNode(doc, 'span', { class: 'atrium-calendar-mini', 'data-day': calendarDate(now).day })]);
+        }, [makeNode(doc, 'span', { class: 'atrium-calendar-mini', 'data-day': day })]);
+        var mini = leadNode.querySelector('.atrium-calendar-mini');
+        if (mini && mini.getAttribute('data-day') !== day) mini.setAttribute('data-day', day);
       } else if (form.icon) {
         leadNode = makeNode(doc, 'span', { class: 'atrium-line-ico' }, [makeSvg(doc, form.icon, 15, 1.8)]);
       }
