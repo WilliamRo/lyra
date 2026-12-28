@@ -670,16 +670,16 @@ class Task258A1E2ETests(unittest.TestCase):
 
     # "/" lists the Senate & tool commands; letters filter by name or alias; Enter opens the section.
     self.quick(c, '/')
-    c.wait_for("document.querySelectorAll('#qs-list .qs-item').length === 6", timeout=6)
+    c.wait_for("document.querySelectorAll('#qs-list .qs-item').length === 7", timeout=6)
     qs = c.eval(self.QS)
-    self.assertEqual([r['kind'] for r in qs['rows']], ['/control', '/invites', '/pools', '/storage', '/wakeups', '/calendar'])
+    self.assertEqual([r['kind'] for r in qs['rows']], ['/control', '/invites', '/pools', '/storage', '/show', '/wakeups', '/calendar'])
     self.assertTrue(all(r['cmd'] and r['glyph'] == '/' for r in qs['rows']))
     self.assertEqual(qs['sections'], ['Senate'])
     self.assertEqual(qs['hint'], 'Commands open a Senate section or tool. Type to filter, Enter to open')
     for theme in ('dark', 'light'):
       _theme(c, theme)
       _shot(c, f'258-r3-1440-{theme}-commands')
-    for typed, want in (('/agents', ['Agent control']), ('/wake', ['Wakeups']), ('/quota', ['Account pools']), ('/st', ['Lyra Server Storage'])):
+    for typed, want in (('/agents', ['Agent control']), ('/show', ['Share this tab']), ('/wake', ['Wakeups']), ('/quota', ['Account pools']), ('/st', ['Lyra Server Storage'])):
       self.quick(c, typed)
       c.wait_for(f"[...document.querySelectorAll('#qs-list .qs-item .conv-title')].map(t => t.textContent).join('|') === {json.dumps('|'.join(want))}", timeout=4)
     _key(c, 'Enter', 'Enter', 13)
@@ -693,7 +693,7 @@ class Task258A1E2ETests(unittest.TestCase):
     for theme in ('dark', 'light'):
       _theme(cm, theme)
       self.quick(cm, '/')
-      cm.wait_for("document.querySelectorAll('#qs-list .qs-item').length === 6", timeout=6)
+      cm.wait_for("document.querySelectorAll('#qs-list .qs-item').length === 7", timeout=6)
       over = cm.eval("(() => { const d = document.getElementById('qs-dialog'); return d.scrollWidth - d.clientWidth; })()")
       self.assertLessEqual(over, 1)
       _shot(cm, f'258-r3-390-{theme}-commands')

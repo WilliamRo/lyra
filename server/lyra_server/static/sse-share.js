@@ -148,7 +148,10 @@
       } else if (m.k === 'st' || m.k === 'hb') {
         setConn(m.up || m.sleeping);
       } else if (m.k === 'ev') {
-        if (m.t === 'signed-out') return sseEvent(m.t, { lastEventId: m.id, data: m.data });
+        // EventSource carries the last numbered ID forward on unnumbered pokes.
+        if (m.t === 'signed-out' || (m.t.startsWith('screen_') && m.t !== 'screen_draft')) {
+          return sseEvent(m.t, { lastEventId: m.id, data: m.data });
+        }
         if (!S.conn.up) setConn(true);                                  // a relayed frame: the leader is live
         const mine = Number(S.seenEventId || S.lastEventId || 0);
         if (m.id && Number(m.id) <= mine) return;                       // already applied

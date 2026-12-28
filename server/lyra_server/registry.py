@@ -1173,6 +1173,8 @@ class RegistryMixin(CompactionMixin):
           self._clear_mcp_read_all(c, pid, 'senator_removed')
         self.events.append(c, 'principal', id=pid, action='senator_appointed' if appoint else 'senator_removed')
       result = self.senators_view()
+    if not appoint:
+      self.screen.invalidate(pid)
     self.events.notify()
     return {'senators': result}
 
@@ -1550,6 +1552,7 @@ class RegistryMixin(CompactionMixin):
       self._revoke_widget_bots_for_principal_in_tx(c, pid, now, reason='principal_revoked')
       self.events.append(c, 'principal', id=pid, action='revoked')
       self._questions_touch(c, sender_id=pid)
+    self.screen.invalidate(pid)
     self.events.notify()
     self.delivery_cv_notify()
     self._widget_bot_notify()

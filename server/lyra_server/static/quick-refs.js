@@ -30,6 +30,8 @@
       to: 'pools-title' },
     { cmd: 'storage', alias: ['disk', 'cleanup', 'backups'], label: 'Lyra Server Storage', sub: 'Disk use, backups and cleanup',
       to: 'storage-title' },
+    { cmd: 'show', alias: [], label: 'Share this tab', ownerOnly: true,
+      sub: 'Let a Senator show you pages for 30 minutes', run: () => screenEvent('manual') },
     { cmd: 'wakeups', alias: ['timers', 'alarms'], label: 'Wakeups',
       sub: 'Scheduled timers and task, release or CI wakeups', ownerOnly: true, run: openWakeupsDialog },
     { cmd: 'calendar', alias: ['schedule'], label: 'Calendar',

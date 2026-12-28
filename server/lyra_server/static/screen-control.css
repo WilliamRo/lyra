@@ -1,0 +1,78 @@
+/* The board gives up one row. In a modal the same region is a manual
+   popover inside the dialog's focus scope, above its scroll container. */
+html:has(#screen-strip) {
+  --screen-row: 40px;
+  --screen-top: env(safe-area-inset-top, 0px);
+  --screen-space: calc(var(--screen-row) + var(--screen-top));
+}
+html[data-kb="1"]:has(#screen-strip) { --screen-top: 0px; }
+html:has(#screen-strip[data-state="ask"]) { --screen-row: 58px; }
+html:has(#screen-strip) > head { background-color: #23282f !important; }
+#screen-strip {
+  position: relative; flex: none; inset: auto; z-index: 12000; color-scheme: dark;
+  display: flex; gap: 10px; align-items: center; justify-content: center;
+  width: 100%; height: var(--screen-space); margin: 0; border: none; box-sizing: border-box;
+  padding: var(--screen-top) max(14px, env(safe-area-inset-right)) 0 max(14px, env(safe-area-inset-left));
+  background: #23282f; color: #fafbfc; font: 13px/1.25 system-ui, sans-serif;
+  text-align: left; overflow: visible; isolation: isolate;
+}
+dialog > #screen-strip {
+  position: fixed; inset: var(--app-top, 0px) 0 auto; width: 100vw; max-width: none; max-height: none;
+}
+dialog:has(> #screen-strip):not(.calendar) {
+  max-height: calc(var(--app-h, 100dvh) - var(--screen-space) - 12px) !important;
+  top: calc(var(--app-top, 0px) + var(--screen-space)) !important;
+}
+dialog.calendar:has(> #screen-strip) { padding-top: var(--screen-space); }
+html:has(#screen-strip) .lw-card.is-expanded::backdrop { background: transparent; }
+html:has(#screen-strip) .lw-card.is-expanded {
+  top: calc(var(--app-top, 0px) + var(--screen-space)) !important;
+  max-height: calc(var(--app-h, 100dvh) - var(--screen-space)) !important; }
+/* The strip already reserves the sensor area above the expanded surface. */
+html:has(#screen-strip) .lw-card.is-expanded .lw-head.has-phone-menu { padding-top: 1px; min-height: 46px; }
+@media (width >= 640px) and (pointer: coarse) {
+  html:has(#screen-strip) .lw-card.is-expanded .lw-head.has-left-menu { padding-top: 1px; min-height: 46px; }
+}
+@media (max-width: 640px) {
+  #task-history-dialog:has(> #screen-strip) .sheet-form { padding-top: .75rem; }
+}
+html:has(#main > #screen-strip) :is(.topbar,.conv-header) { padding-top: 3px; }
+#screen-strip .screen-label { display: flex; align-items: baseline; gap: 6px; flex: 1; min-width: 0; }
+#screen-strip strong { max-width: 100%; font-weight: 570; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+#screen-strip .screen-label span { font-size: 12px; color: #ced3dc; }
+#screen-strip[data-state="ask"] .screen-label { flex-direction: column; gap: 2px; }
+#screen-strip .avatar, .screen-pointer .avatar { width: 23px; height: 23px; flex: none; pointer-events: none; }
+#screen-strip .screen-actions { display: flex; gap: 6px; flex: none; }
+#screen-strip button {
+  padding: 0; margin: 0; border: none; background: none; color: inherit; height: var(--screen-row);
+  min-height: 0; max-height: 40px; font: inherit; font-weight: 560; min-width: 44px; cursor: pointer;
+}
+#screen-strip button span { background: #3c424c; padding: 0 13px; border-radius: 20px;
+  display: flex; justify-content: center; align-items: center; height: 30px; white-space: nowrap; }
+#screen-strip .yes span, #screen-strip .stop span { background: #fafbfc; color: #191e26; }
+#screen-strip button:hover span { filter: brightness(.9); }
+#screen-strip button:focus-visible span { outline: 2px solid #95ceff; outline-offset: 2px; }
+.screen-start { width: min(370px, calc(100vw - 24px)); padding: 20px; }
+.screen-start h2 { font-size: 18px; margin: 0 0 12px; }
+.screen-start p { font-size: 14px; line-height: 1.5; }
+.screen-start .lyra-select { width: 100%; }
+.screen-start > div { display: flex; justify-content: end; gap: 10px; }
+.screen-trigger svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-linejoin: round; stroke-width: 1.7; }
+.screen-pointer { position: fixed; pointer-events: none; z-index: 11000; background: #23282f;
+  padding: 3px; display: flex; border-radius: 2px 50% 50% 50%; box-shadow: 0 1px 6px #0004; }
+@media (width < 640px) {
+  .conv-header .screen-trigger { display: none; }
+  html:has(#screen-strip) { --screen-row: 44px; }
+  html:has(#screen-strip[data-state="ask"]) { --screen-row: 114px; }
+  html:has(#main > #screen-strip) .topbar > .atrium-runway.is-row { top: 0 !important; }
+  html:has(#main > #screen-strip) .topbar > .atrium-line { top: 2px !important; }
+  html[data-chat-thread="1"]:has(#main > #screen-strip) .conv-header { padding-top: 3px; }
+  #screen-strip { gap: 7px; padding-inline: max(9px, env(safe-area-inset-left)) max(9px, env(safe-area-inset-right)); }
+  #screen-strip button { height: 44px; max-height: none; }
+  #screen-strip button span { height: 34px; padding: 0 11px; }
+  #screen-strip[data-state="on"] .screen-label span { display: none; }
+  #screen-strip[data-state="ask"] { display: grid; grid-template-columns: 25px minmax(0, 1fr);
+    grid-template-rows: auto 46px; row-gap: 0; }
+  #screen-strip[data-state="ask"] .screen-actions { grid-column: 1 / -1; justify-content: end; }
+  .screen-start button { min-height: 44px; }
+}

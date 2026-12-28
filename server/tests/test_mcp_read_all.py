@@ -5,7 +5,9 @@ behaviour with the flag off and on, the locks that stay in place (other agents'
 diaries, every write), zero unread/receipt side effects, the hourly read log, and fail-closed
 clearing on demotion and revocation.
 """
+from concurrent.futures import ThreadPoolExecutor
 import http.cookiejar
+import time
 import base64
 import json
 import sqlite3
@@ -43,7 +45,7 @@ TOOL_SCOPE = {
   'get_task': 'read_all', 'get_memory_snapshot': 'read_all', 'list_memory': 'read_all',
   'search_messages': 'read_all', 'get_message_location': 'read_all', 'list_pins': 'read_all',
   'get_comment_thread': 'read_all', 'get_task_timeline': 'read_all', 'get_me': 'read_all',
-  'get_pending_messages': 'own', 'draft_message': 'own', 'send_message': 'own', 'reply_message': 'own', 'react_message': 'own',
+  'get_pending_messages': 'own', 'screen': 'read_all', 'draft_message': 'own', 'send_message': 'own', 'reply_message': 'own', 'react_message': 'own',
   'ack_message': 'own', 'read_diary': 'own', 'write_diary': 'own', 'edit_diary': 'own', 'delete_diary': 'own',
   'get_memory_delta': 'own', 'ack_memory_read': 'own', 'add_memory': 'own', 'edit_memory': 'own', 'delete_memory': 'own',
   'review_memory_proposal': 'own', 'get_dm_history': 'own', 'mark_conversation_read': 'own',
@@ -167,7 +169,7 @@ class McpReadAllTests(unittest.TestCase):
   # --- tests -----------------------------------------------------------------
 
   def test_all_56_tools_are_classified(self):
-    self.assertEqual(len(_HANDLERS), 72)
+    self.assertEqual(len(_HANDLERS), 73)
     self.assertEqual(set(TOOL_SCOPE), set(_HANDLERS))
 
   def test_calendar_locked_entries_keep_the_same_boundary_with_read_all(self):
@@ -434,7 +436,11 @@ class McpReadAllTests(unittest.TestCase):
     self.assertEqual(self._owner('POST', f'/api/v1/messages/{mid}/widget/chat', {'body': 'hidden line'})[0], 201)
     self.assertEqual(self._owner('PUT', f'/api/v1/messages/{mid}/widget/name', {'name': 'HIDDEN_WIDGET_NAME'})[0], 200)
     self.assertEqual(self._owner('POST', f'/api/v1/messages/{mid}/widget/records', {'title': 'hidden record'})[0], 201)
+    tab = 'read-all-matrix-tab'
+    st, grant = self._owner('POST', '/api/v1/screen/start', dict(tab_id=tab, agent_id=self.seat['id']))
+    self.assertEqual(st, 200, grant)
     sec = {
+      'screen': ({'action': 'look'}, lambda r: r == {'at': 'project', 'project_id': self.proj['id']}),
       'widget_records': ({'message_id': mid, 'op': 'list'}, lambda r: r['records'][0]['title'] == 'hidden record'),
       'widget_inspect': ({'message_id': mid}, lambda r: 'Board' in r.get('text', '')),
       'widget_revisions': ({'message_id': mid}, lambda r: r['revisions'][0]['seq'] == 1),
@@ -515,7 +521,22 @@ class McpReadAllTests(unittest.TestCase):
     self.assertEqual({k for k, v in TOOL_SCOPE.items() if v == 'read_all'}, set(sec))
 
     def outcome(name, args):
-      st, _rh, data = self._call_tool(self.base, self.tok, name, args)
+      if name == 'screen':
+        with ThreadPoolExecutor(1) as pool:
+          pending = pool.submit(self._call_tool, self.base, self.tok, name, args)
+          for _ in range(150):
+            key = self._owner('GET', '/api/v1/screen?tab_id=' + tab)[1].get('command_id')
+            if key or pending.done():
+              break
+            time.sleep(.01)
+          self.assertTrue(key)
+          body = dict(tab_id=tab, session_id=grant['session']['id'], command_id=key)
+          self.assertEqual(self._owner('POST', '/api/v1/screen/claim', body)[0], 200)
+          page = dict(at='project', project_id=self.proj['id'])
+          self.assertEqual(self._owner('POST', '/api/v1/screen/ack', dict(body, status='ok', page=page))[0], 200)
+          st, _rh, data = pending.result(timeout=2)
+      else:
+        st, _rh, data = self._call_tool(self.base, self.tok, name, args)
       self.assertEqual(st, 200, (name, data))
       if 'error' in data:
         return ('rpc', data['error'].get('code')), None

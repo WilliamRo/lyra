@@ -257,6 +257,48 @@ one has `stopped: true`), then one row per break-in read: `kind: "break_in"`, `t
 sent) and `since` (when the first turn began). The server adds these rows. Connectors keep sending only their own steps,
 and Guests never see the rows.
 
+#### Sharing one tab (Task #549, MCP 1.2.10)
+
+The Owner can grant a Senator or Consul 30 minutes to guide one tab. Use the chat header or
+`/show` to start manually. The `screen` tool is restricted to the Owner, Senators and Consuls.
+It is absent from Guest MCP. It accepts only these actions.
+
+- `{"action":"ask"}` requests permission or checks the existing request. Expect `pending`, `busy`,
+  `allowed`, `declined` or `timed_out`. One request can be pending for 60 seconds. Declining silences
+  that agent for an hour and a timeout for ten minutes. The Owner may still start manually.
+- `{"action":"show","target":{"kind":"message","message_id":123}}` opens a typed target.
+  Other kinds are `chat` with `conversation_id`, `widget` with `message_id`, `task` with `task_id`,
+  `project` with `project_id`, and `calendar` with `day` (YYYY-MM-DD) and optional `entry_id`.
+  For birthdays use the occurrence date. For other entries use the stored date, including the
+  original date of a carried errand. The agent needs access to the target. Locked entries,
+  parts of locked events and private human conversations are unavailable.
+  One show per second and 20 per minute are allowed. A successful response includes `status: ok`
+  and the resulting page. Other outcomes include `inactive`, `busy`, `asleep`, `unavailable` and
+  `unknown`. Never automatically retry a command whose outcome is unknown.
+- `{"action":"look"}` returns the open page's type (`at`) and permitted IDs. A chat includes at most
+  20 visible `message_ids` and `composer` (`empty`, `agent_draft` or `in_use`). A private page returns
+  only `{"at":"private"}`. No text, browser history, selection or search terms are returned.
+
+The following routes under `/api/v1/screen` require the Owner's browser cookie. Writes require the
+same Origin. A random `tab_id` in session storage is reserved with a Web Lock and required on every call.
+
+| Method | Path or suffix | Additional fields |
+| --- | --- | --- |
+| GET | `?tab_id=…&passive=1` | Returns the current request, matching grant and any unclaimed command ID |
+| POST | `/start` | `agent_id` |
+| POST | `/allow`, `/decline` | `request_id` |
+| POST | `/extend` | `session_id` in the last two minutes |
+| DELETE | base path | `session_id` |
+| POST | `/claim` | `session_id`, `command_id` |
+| POST | `/ack` | `session_id`, `command_id`, `status` and on success `page` |
+
+Unnumbered Owner SSE hints (`screen_ask`, `screen_session`, `screen_cmd`) have no replay. Only the
+bound sign-in receives command hints. A claim and its acknowledgement share a five-second deadline.
+A fresh check on reconnect can recover an unclaimed command. Sign-out, Stop, expiry and restart end
+the grant. The tab also stops after 20 seconds without confirmation. Ctrl+Shift+. stops from the board.
+The guide's new proposals can enter the current chat's empty composer or update its own unchanged prior
+draft while idle. Undo and the 700 ms Send rest apply. All other proposals stay above the composer.
+
 #### Shared draft proposals (Task #548, MCP 1.2.8, schema 75)
 
 `draft_message` takes `conversation_id` and `text`. An admitted agent can propose a message for the Owner in
@@ -1479,7 +1521,7 @@ Atrium stores display preferences only. The header reads
 
 ### MCP and CLI
 
-In MCP 1.2.9 the agent catalog has 72 tools. The `calendar` tool takes `action` of `list`,
+In MCP 1.2.10 the agent catalog has 73 tools. The `calendar` tool takes `action` of `list`,
 `free_busy`, `conflicts`, `get`, `history`, `create`, `update`, `move`, `complete`,
 `reopen` or `cancel`. Use `from`, `to` and `tz` for windows, `entry_id` for an
 individual entry, and the REST fields for times, versions and reasons. The tool

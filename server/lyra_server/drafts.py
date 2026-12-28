@@ -143,6 +143,7 @@ def propose(app, actor, args):
     app.events.notify()
   if error:
     raise error
+  app.screen.proposal(actor['id'], cid, draft_id, version)
   return {'id': draft_id, 'conversation_id': cid, 'version': version, 'expires_at': now + TTL}
 
 

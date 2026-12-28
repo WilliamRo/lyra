@@ -1,0 +1,390 @@
+"""One Owner-approved tab. No commands, page reports or grants survive a restart."""
+from collections import deque
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import date
+import re
+import secrets
+import threading
+
+from . import read_scope
+from .db import loads
+from .events import ApiError
+from .registry import is_senator
+
+ASK_TTL = 60
+GRANT_TTL = 1800
+COMMAND_TTL = 5
+PRIVATE = {'at': 'private'}
+FIELDS = {'chat': 'conversation_id', 'message': 'message_id', 'task': 'task_id',
+          'project': 'project_id', 'widget': 'message_id'}
+
+
+def _id(x):
+  return type(x) is int and 0 < x < 2**63
+
+
+def _nonce():
+  return secrets.token_urlsafe(18)
+
+
+def _actor(app, c, pid):
+  row = app._principal(c, pid) if _id(pid) else None
+  if row and row['status'] == 'admitted' and (row['kind'] == 'owner' or row['kind'] == 'agent' and is_senator(row)):
+    return row
+
+
+def _person(row):
+  return {'id': row['id'], 'display_name': row['display_name'], 'avatar': loads(row['avatar'])}
+
+
+def _target(app, c, actor, raw):
+  """Return the authorized target and its unjoined chat IDs, or None. Checks alone never log a read."""
+  if not isinstance(raw, dict) or not isinstance(raw.get('kind'), str):
+    return None
+  kind = raw['kind']
+  if kind == 'calendar':
+    day = raw.get('day')
+    if set(raw) - {'kind', 'day', 'entry_id'} or not isinstance(day, str):
+      return None
+    try:
+      if date.fromisoformat(day).isoformat() != day:
+        return None
+    except ValueError:
+      return None
+    if 'entry_id' in raw:
+      eid = raw['entry_id']
+      # Even an Owner tab must not disclose a private part or its locked parent.
+      if not _id(eid):
+        return None
+      row = c.execute(
+        "SELECT e.kind, e.day_date FROM calendar_entries e LEFT JOIN calendar_entries p ON p.id=e.parent_id "
+        "WHERE e.id=? AND e.locked=0 AND e.status!='cancelled' "
+        "AND (e.parent_id IS NULL OR (p.locked=0 AND p.status='open'))", (eid,)).fetchone()
+      if not row:
+        return None
+      if row['kind'] == 'birthday':
+        # The parsed date above also rules out a February 29 occurrence in non-leap years.
+        if day[5:] != row['day_date'][5:]:
+          return None
+      elif day != row['day_date']:
+        return None
+    return dict(raw), set()
+  key = FIELDS.get(kind)
+  if not key or set(raw) != {'kind', key} or not _id(raw[key]):
+    return None
+  value = raw[key]
+  owner = actor['kind'] == 'owner'
+  all_chats = owner or app.mcp_read_all_effective(actor['id'], c)
+  if kind == 'project':
+    project = c.execute("SELECT cv.id FROM projects p JOIN conversations cv ON cv.project_id=p.id "
+                        "AND cv.kind='project' WHERE p.id=? AND p.status!='archived' AND "
+                        "(? OR EXISTS (SELECT 1 FROM project_members WHERE project_id=p.id AND principal_id=?))",
+                        (value, all_chats, actor['id'])).fetchone()
+    if not project:
+      return None
+    cid = project[0]
+  elif kind == 'task':
+    task = c.execute("SELECT t.*, cv.id AS conversation_id FROM tasks t JOIN projects p ON p.id=t.project_id "
+                     "JOIN conversations cv ON cv.task_id=t.id AND cv.kind='task' "
+                     "WHERE t.id=? AND p.status!='archived'", (value,)).fetchone()
+    if not task or not (all_chats or app._wakeup_can_read_task(c, actor, task, allow_read_all=False)):
+      return None
+    cid = task['conversation_id']
+  else:
+    cid = value
+    if kind != 'chat':
+      row = c.execute('SELECT conversation_id FROM messages WHERE id=? AND comment_thread_id IS NULL', (value,)).fetchone()
+      if not row or (kind == 'widget' and not c.execute(
+          'SELECT 1 FROM widget_states WHERE message_id=?', (value,)).fetchone()):
+        return None
+      if not owner and value in app._hidden_quiet_ids(c, actor, [value]):
+        return None
+      cid = row[0]
+    chat = c.execute('SELECT kind FROM conversations WHERE id=?', (cid,)).fetchone()
+    if not chat or chat[0] in ('human_dm', 'agent_guest'):
+      return None
+    if not all_chats and not app._can_chat(c, cid, actor):
+      return None
+    raw = dict(raw, conversation_id=cid)
+  unjoined = all_chats and not owner and not app._is_member(c, cid, actor['id'])
+  return dict(raw), {cid} if unjoined else set()
+
+
+def _page(app, c, actor, page):
+  # Never echo browser data, even from the bound tab. Validate each disclosed ID.
+  if not isinstance(page, dict) or not isinstance(page.get('at'), str):
+    return PRIVATE, set()
+  at = page['at']
+  if at in ('agents', 'projects'):
+    return {'at': at}, set()
+  key = FIELDS.get(at)
+  if at == 'calendar':
+    raw = {k: page[k] for k in ('day', 'entry_id') if k in page}
+  elif key:
+    raw = {key: page.get(key)}
+  else:
+    return PRIVATE, set()
+  checked = _target(app, c, actor, dict(raw, kind=at))
+  if not checked:
+    return PRIVATE, set()
+  out = dict(raw, at=at)
+  if at == 'chat':
+    ids = page.get('message_ids')
+    if not isinstance(ids, list):
+      ids = []
+    ids = list(dict.fromkeys(mid for mid in ids[:20] if _id(mid)))
+    hidden = app._hidden_quiet_ids(c, actor, ids) if actor['kind'] != 'owner' else set()
+    out['message_ids'] = [mid for mid in ids if mid not in hidden and c.execute(
+      'SELECT 1 FROM messages WHERE conversation_id=? AND id=? AND comment_thread_id IS NULL',
+      (raw['conversation_id'], mid)).fetchone()]
+    state = page.get('composer')
+    out['composer'] = state if state in ('empty', 'agent_draft') else 'in_use'
+  return out, checked[1]
+
+
+@dataclass
+class Command:
+  action: str
+  target: object
+  deadline: float
+  id: str = field(default_factory=_nonce)
+  done: threading.Event = field(default_factory=threading.Event)
+  claimed: bool = False
+  result: dict = field(default_factory=lambda: {'status': 'unknown'})
+
+
+@dataclass
+class ScreenSession:
+  auth: str
+  tab: str
+  agent: int
+  until: float
+  id: str = field(default_factory=_nonce)
+  shows: deque = field(default_factory=deque)
+  command: object = None
+
+
+class Screen:
+  def __init__(self, app):
+    self.app = app
+    self.active = self.pending = None
+    self.cooldown = {}
+    self.seq = 0
+    self.pokes = deque(maxlen=64)
+    self.boot = _nonce()
+
+  @contextmanager
+  def _locked(self):
+    # Serialize checks with logout, revocation and ACL edits. Never hold the
+    # database lock while waking SSE readers or waiting for a browser.
+    before = self.seq
+    try:
+      with self.app.db.lock:
+        c = self.app.db.conn
+        now = self.app.now()
+        self._expire(c, now)
+        yield c, now
+    finally:
+      if self.seq != before:
+        self.app.events.notify_sessions()
+
+  def _poke(self, event='screen_session', auth=None, **data):
+    self.pokes.append((self.seq + 1, auth, event, data))
+    self.seq += 1
+
+  def since(self, seq, auth):
+    with self.app.db.lock:
+      return self.seq, [(name, data) for n, scope, name, data in self.pokes
+                        if n > seq and scope in (None, auth)]
+
+  def _finish(self, result=None):
+    cmd = self.active.command
+    if cmd:
+      self.active.command = None
+      if result is not None:
+        cmd.result = result
+      cmd.done.set()
+
+  def _end(self):
+    self._finish()
+    self.active = None
+    self._poke()
+
+  @staticmethod
+  def _valid(c, auth, now):
+    return c.execute("SELECT 1 FROM web_sessions s JOIN users u ON u.id=s.user_id "
+                     "JOIN principals p ON p.id=u.principal_id WHERE s.id_hash=? AND s.expires_at>? "
+                     "AND u.status='active' AND p.kind='owner' AND p.status='admitted'", (auth, now)).fetchone()
+
+  def _expire(self, c, now):
+    if self.pending:
+      pid, _, until = self.pending
+      if until <= now or not _actor(self.app, c, pid):
+        if until <= now:
+          self.cooldown[pid] = ('timed_out', until + 600)
+        self.pending = None
+        self._poke()
+    s = self.active
+    if s:
+      if now >= s.until or not self._valid(c, s.auth, now) or not _actor(self.app, c, s.agent):
+        self._end()
+      elif s.command and s.command.deadline <= now:
+        self._finish()
+
+  def logout(self, auth):
+    with self._locked():
+      if self.active and self.active.auth == auth:
+        self._end()
+
+  def invalidate(self, pid=None):
+    """After an agent loses access, or the Owner resets credentials, wake waiters immediately."""
+    with self._locked():
+      if self.pending and (pid is None or self.pending[0] == pid):
+        self.pending = None
+        self._poke()
+      if self.active and self.active.agent == pid:
+        self._end()
+
+  def proposal(self, pid, cid, draft_id, version):
+    if self.active:
+      with self._locked():
+        s = self.active
+        if s and s.agent == pid:
+          self._poke('screen_session', s.auth, tab_id=s.tab, session_id=s.id, conversation_id=cid,
+                     draft_id=draft_id, version=version)
+
+  def _ask(self, pid, now):
+    if self.active and self.active.agent == pid:
+      return {'status': 'allowed'}
+    status, until = self.cooldown.get(pid, (None, 0))
+    if now < until:
+      return {'status': status}
+    if self.active or self.pending and self.pending[0] != pid:
+      return {'status': 'busy'}
+    if not self.pending:
+      self.pending = (pid, _nonce(), now + ASK_TTL)
+      self._poke('screen_ask')
+    return {'status': 'pending'}
+
+  def tool(self, principal, args):
+    with self._locked() as (c, now):
+      read_scope.check_mcp_credential(self.app, principal)
+      actor = _actor(self.app, c, principal['id'])
+      if not actor:
+        raise ApiError(403, 'forbidden', 'Screen access denied.')
+      action = args.get('action')
+      if action not in ('ask', 'show', 'look') or set(args) != (
+          {'action', 'target'} if action == 'show' else {'action'}):
+        raise ApiError(422, 'invalid_params', 'Expected ask, look, or show with one typed target.')
+      if action == 'ask':
+        return self._ask(actor['id'], now)
+      s = self.active
+      if not s or s.agent != actor['id']:
+        return {'status': 'inactive'}
+      if s.command:
+        return {'status': 'busy'}
+      if action == 'show':
+        while s.shows and now - s.shows[0] >= 60:
+          s.shows.popleft()
+        if len(s.shows) >= 20 or s.shows and now - s.shows[-1] < 1:
+          raise ApiError(429, 'rate_limited', 'Wait before showing another page.')
+        if not _target(self.app, c, actor, args['target']):
+          return {'status': 'unavailable'}
+        s.shows.append(now)
+      cmd = s.command = Command(action, args.get('target'), min(s.until, now + COMMAND_TTL))
+      self._poke('screen_cmd', s.auth, tab_id=s.tab, command_id=cmd.id)
+    cmd.done.wait(max(0, min(COMMAND_TTL, cmd.deadline - self.app.now())))
+    with self._locked() as (c, now):
+      if self.active is s and s.command is cmd:
+        self._finish()
+      if self.active is not s:
+        return {'status': 'unknown'}
+      read_scope.check_mcp_credential(self.app, principal)
+      if not cmd.result.get('page'):
+        return cmd.result
+      actor = _actor(self.app, c, s.agent)
+      page, unjoined = _page(self.app, c, actor, cmd.result['page'])
+      # A show may land on a different page. Audit each chat once, at disclosure.
+      if action == 'show':
+        checked = _target(self.app, c, actor, cmd.target)
+        if not checked:
+          return {'status': 'unavailable'}
+        unjoined.update(checked[1])
+      if unjoined:
+        self.app.note_mcp_read_all(actor['id'], unjoined, 'screen')
+      return page if action == 'look' else {'status': 'ok', 'page': page}
+
+  def _status(self, c, now, auth, tab):
+    out = {'boot': self.boot, 'now': now}
+    if self.pending:
+      pid, key, until = self.pending
+      out['ask'] = {'id': key, 'agent': _person(_actor(self.app, c, pid)), 'until': until}
+    s = self.active
+    if s and (auth, tab) == (s.auth, s.tab):
+      out['session'] = {'id': s.id, 'agent': _person(_actor(self.app, c, s.agent)), 'until': s.until,
+                        'scope': 'look_and_show'}
+      if s.command and not s.command.claimed:
+        out['command_id'] = s.command.id
+    return out
+
+  def browser(self, auth, op, data):
+    tab = data.get('tab_id')
+    if not isinstance(tab, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{16,96}', tab):
+      raise ApiError(422, 'invalid_tab', 'This tab needs a valid ID.')
+    with self._locked() as (c, now):
+      if not self._valid(c, auth, now):
+        raise ApiError(401, 'login_required', 'Please sign in.')
+      if op == 'status':
+        return self._status(c, now, auth, tab)
+      s = self.active
+      if op in ('start', 'allow', 'decline'):
+        if op == 'start':
+          pid = data.get('agent_id')
+          if not (_actor(self.app, c, pid) and is_senator(self.app._principal(c, pid))):
+            raise ApiError(403, 'forbidden', 'Choose an admitted Senator or Consul.')
+        else:
+          if not self.pending or data.get('request_id') != self.pending[1]:
+            raise ApiError(409, 'stale_request', 'The request has ended.')
+          pid = self.pending[0]
+        self.pending = None
+        if op == 'decline':
+          self.cooldown[pid] = ('declined', now + 3600)
+        else:
+          if s:
+            self._end()
+          self.cooldown.pop(pid, None)
+          self.active = ScreenSession(auth, tab, pid, now + GRANT_TTL)
+        self._poke()
+        return self._status(c, now, auth, tab)
+      if not s or (auth, tab, data.get('session_id')) != (s.auth, s.tab, s.id):
+        raise ApiError(409, 'stale_session', 'Session ended.')
+      if op == 'stop':
+        self._end()
+        return {'stopped': True}
+      if op == 'extend':
+        if s.until - now > 120:
+          raise ApiError(409, 'too_early', 'Extend in the last two minutes.')
+        s.until = now + GRANT_TTL
+        self._poke()
+        return self._status(c, now, auth, tab)
+      cmd = s.command
+      if not cmd or cmd.id != data.get('command_id') or cmd.claimed != (op == 'ack'):
+        raise ApiError(409, 'stale_command', 'Command unavailable.')
+      actor = _actor(self.app, c, s.agent)
+      target = _target(self.app, c, actor, cmd.target) if cmd.action == 'show' else None
+      if cmd.action == 'show' and not target:
+        self._finish({'status': 'unavailable'})
+        raise ApiError(409, 'stale_command', 'Command unavailable.')
+      if op == 'claim':
+        cmd.claimed = True
+        return {'action': cmd.action, 'target': target[0] if target else None,
+                'remaining_ms': int(1000 * (cmd.deadline - now))}
+      status = data.get('status')
+      if status not in ('ok', 'asleep', 'busy', 'unavailable', 'unknown'):
+        raise ApiError(422, 'invalid_status', 'Invalid result.')
+      result = {'status': status}
+      if status == 'ok':
+        result['page'], _ = _page(self.app, c, actor, data.get('page'))
+      self._finish(result)
+      return {'acknowledged': True}

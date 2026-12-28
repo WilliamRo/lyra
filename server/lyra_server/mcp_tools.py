@@ -631,6 +631,17 @@ MCP_TOOLS = (
       'additionalProperties': False,
     },
   },
+  _tool_schema('screen', 'Ask the Owner to share one Lyra tab for 30 minutes. Only Senators and Consuls may '
+               'guide it. Ask returns pending, allowed, declined, timed_out or busy. Look returns typed page '
+               'IDs only. Show takes kind chat (conversation_id), message or widget (message_id), project '
+               '(project_id), task (task_id) or calendar (day YYYY-MM-DD, optional entry_id). Never retry unknown.',
+               ('action',), action={'type': 'string', 'enum': ['ask', 'look', 'show']},
+               target={'type': 'object', 'required': ['kind'], 'additionalProperties': False,
+                       'properties': {'kind': {'type': 'string', 'enum': ['chat', 'message', 'widget', 'task',
+                                                                        'project', 'calendar']},
+                                      'day': {'type': 'string'},
+                                      **{k: {'type': 'integer', 'minimum': 1} for k in (
+                                          'conversation_id', 'message_id', 'project_id', 'task_id', 'entry_id')}}}),
   {
     'name': 'draft_message',
     'description': 'Propose plain text for the Owner to review. Never sends or reads the composer. Use in your '
@@ -1520,6 +1531,10 @@ def _delivery_args(app, principal, args):
   elif 'steer_target' in args:
     target = _req_int(args, 'steer_target')
   return {'mode': mode, 'steer_target_id': target, 'mcp_steer': True}
+
+
+def _h_screen(app, principal, args):
+  return 200, {}, _tool_ok(app.screen.tool(principal, args))
 
 
 def _h_draft_message(app, principal, args):
@@ -2646,6 +2661,7 @@ _HANDLERS = {
   'read_attachment': _h_read_attachment,
   'upload_attachment': _h_upload_attachment,
   'get_pending_messages': _h_get_pending_messages,
+  'screen': _h_screen,
   'draft_message': _h_draft_message,
   'send_message': _h_send_message,
   'reply_message': _h_reply_message,

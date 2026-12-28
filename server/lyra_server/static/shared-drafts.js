@@ -89,6 +89,7 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
       if (ticket !== sequence || cid !== active()) return;
       clearTimeout(expiry);
       proposal = data.draft;
+      window.LyraScreen?.offer();
       if (proposal) {
         const delay = Math.max(0, (proposal.expires_at - data.server_time) * 1000);
         expiry = setTimeout(() => { proposal = null; draw(); }, delay);
@@ -117,9 +118,9 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
     return false;
   }
 
-  function changed(text, start, end, direction) {
+  function changed(text, start, end, direction, auto) {
     box.value = text;
-    box.focus({ preventScroll: true });
+    if (!auto) box.focus({ preventScroll: true });
     box.setSelectionRange(start, end, direction);
     restingUntil = performance.now() + 700;
     clearTimeout(restTimer);
@@ -134,12 +135,24 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
     typedFrame();
   }
 
+  let original;
+  function composer() {
+    if (TY.ime || S.sending || held.size || S.staged.length || S.replyTo) return 'in_use';
+    return !box.value ? 'empty' : accepted && original === box.value ? 'agent_draft' : 'in_use';
+  }
+
+  function place(match) {
+    if (!busy() && cid && cid === active() && proposal && match(proposal, accepted, composer()))
+      insert(null, proposal, !!box.value, false);
+  }
+
   function insert(ev, p, occupied, appended) {
-    if (!canChange(ev) || proposal !== p || occupied !== !!box.value) return;
+    if ((ev && !canChange(ev)) || proposal !== p || occupied !== !!box.value) return;
     undo = { text: box.value, start: box.selectionStart, end: box.selectionEnd, direction: box.selectionDirection };
+    original = appended ? null : p.text;
     accepted = { id: p.id, version: p.version, name: p.display_name, appended };
     const text = (appended ? box.value + '\n\n' : '') + p.text;
-    changed(text, text.length, text.length, 'none');
+    changed(text, text.length, text.length, 'none', !ev);
   }
 
   function restore(ev) {
@@ -162,7 +175,7 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
 
   function reset() {
     ++sequence;
-    cid = proposal = accepted = undo = null;
+    cid = proposal = accepted = undo = original = null;
     recent = false;
     lastKey = -Infinity;
     restingUntil = 0;
@@ -205,5 +218,5 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
 
   const mark = () => cid && cid === active() && box.value ? accepted : null;
   const local = () => mark() ? { ...accepted, before: undo } : null;
-  return { reset, sync, refresh, input, resting, sent: retire, stale: mark => retire(mark, true), mark, local };
+  return { place, composer, reset, sync, refresh, input, resting, sent: retire, stale: mark => retire(mark, true), mark, local };
 };

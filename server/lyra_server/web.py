@@ -2834,6 +2834,23 @@ def h_atrium_audit(ctx):
   return ctx.app.atrium_audit_list(ctx.principal, before=before, limit=limit)
 
 
+@route('GET', r'/api/v1/screen', ADMIN)
+def h_screen_status(ctx):
+  _require_owner(ctx)
+  return ctx.app.screen.browser(token_hash(ctx.cookie()), 'status', ctx.query())
+
+
+@route('POST', r'/api/v1/screen/(start|allow|decline|extend|claim|ack)', ADMIN)
+def h_screen(ctx, op):
+  _require_owner(ctx)
+  return ctx.app.screen.browser(token_hash(ctx.cookie()), op, ctx.body())
+
+
+@route('DELETE', r'/api/v1/screen', ADMIN)
+def h_screen_stop(ctx):
+  return h_screen(ctx, 'stop')
+
+
 @route('GET', r'/api/v1/conversations/(\d+)/draft', ADMIN)
 def h_draft(ctx, cid):
   _require_owner(ctx)
@@ -4000,6 +4017,7 @@ class Handler(BaseHTTPRequestHandler):
                         h_record_remove, h_record_moderate, h_record_react, h_record_read,
                         h_idle_policy, h_idle_policy_put,
                         h_schedule_set, h_schedule_list, h_schedule_runs, h_schedule_control,
+                        h_screen_status, h_screen, h_screen_stop,
                         h_draft, h_draft_dismiss, h_wakeup_set, h_wakeup_list, h_wakeup_cancel):
             self._json(ctx.response_status, out, ctx.cookie_out, cache='private, no-store')
           else:
@@ -4195,6 +4213,8 @@ class Handler(BaseHTTPRequestHandler):
     app = self.server.app
     if ctx.is_guest:
       return self._guest_sse(ctx)
+    screen = getattr(app, 'screen', None) if ctx.principal['kind'] == 'owner' else None
+    screen_seq = screen.seq if screen else 0
     q = ctx.query()
     resume2 = q.get('resume') == '2'
     raw_last = self.headers.get('Last-Event-ID') or q.get('last')
@@ -4235,6 +4255,13 @@ class Handler(BaseHTTPRequestHandler):
             auth_expires = float(row['expires_at'])
           except (TypeError, ValueError, KeyError, IndexError):
             auth_expires = float('inf')
+        if screen and screen.seq != screen_seq:
+          # Private hints have no event id, resume cursor or database row.
+          screen_seq, hints = screen.since(screen_seq, token_hash(ctx.cookie()))
+          for name, payload in hints:
+            self.wfile.write(f'event: {name}\ndata: {json.dumps(payload)}\n\n'.encode('utf-8'))
+          if hints:
+            self.wfile.flush()
         # Task #329 N2: tick whenever nothing went out for a tick interval, even while events this viewer
         # cannot see keep waking the loop (after the session check, so an expired session hears signed-out).
         if due or time.monotonic() - last_write >= OWNER_TICK_SEC:

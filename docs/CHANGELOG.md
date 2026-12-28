@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Share one tab (Task #549, MCP 1.2.10).** The Owner can let a Senator or Consul guide one
+  tab for 30 minutes with `screen`. Back restores the starting view. Stop works offline. The
+  guide can suggest drafts and open permitted pages without seeing typed text or marking a chat
+  read. Grants are held in memory and end on restart. Schema 76 is unchanged.
+
 - **Calendar, schema 76 and MCP 1.2.9 (Task #546).** Month marks and Coming Up show
   annual birthdays and selected dates. Edit errands, add private files and longer notes,
   schedule parts inside an event and resize the desktop sidebar. The existing calendar

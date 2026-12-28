@@ -926,7 +926,7 @@ class McpPhase1Tests(unittest.TestCase):
     tools_by_name = {t['name']: t for t in d_tl['result']['tools']}
     expected_tools = {
       'list_conversations', 'read_conversation', 'get_pending_messages',
-      'draft_message', 'send_message', 'reply_message', 'react_message', 'ack_message',
+      'screen', 'draft_message', 'send_message', 'reply_message', 'react_message', 'ack_message',
       'list_tasks', 'get_task',
       'read_diary', 'write_diary', 'edit_diary', 'delete_diary',
       'get_memory_snapshot', 'get_memory_delta', 'ack_memory_read', 'list_memory', 'add_memory',
@@ -943,8 +943,8 @@ class McpPhase1Tests(unittest.TestCase):
       'atrium', 'widget_records', 'widget_inspect', 'widget_source', 'widget_media', 'widget_revisions', 'widget_rollback', 'wakeup',
       'wakeup_schedule', 'calendar',
     }
-    self.assertEqual(len(expected_tools), 72)
-    self.assertEqual(len(d_tl['result']['tools']), 72)
+    self.assertEqual(len(expected_tools), 73)
+    self.assertEqual(len(d_tl['result']['tools']), 73)
     self.assertEqual(set(tools_by_name), expected_tools)
     for tname, tdef in tools_by_name.items():
       self.assertIs(tdef['inputSchema']['additionalProperties'], False, tname)

@@ -52,13 +52,15 @@ class AccountsMixin:
     if len(password or '') < PASSWORD_MIN:
       raise ApiError(422, 'weak_password', f'password must be at least {PASSWORD_MIN} characters')
     with self.db.tx() as c:
-      row = c.execute('SELECT id FROM users WHERE username=?', (username,)).fetchone()
+      row = c.execute('SELECT id, role FROM users WHERE username=?', (username,)).fetchone()
       if not row:
         raise ApiError(404, 'no_user', 'unknown username')
       c.execute('UPDATE users SET password_hash=? WHERE id=?',
                 (security.hash_password(password), row['id']))
       hashes = [r[0] for r in c.execute('SELECT id_hash FROM web_sessions WHERE user_id=?', (row['id'],)).fetchall()]
       c.execute('DELETE FROM web_sessions WHERE user_id=?', (row['id'],))
+    if row['role'] == 'admin':
+      self.screen.invalidate()
     self._clear_shell_touches(hashes)
     self.events.notify_sessions()
     return {'username': username, 'sessions_cleared': True}
@@ -160,6 +162,7 @@ class AccountsMixin:
           pid = row['principal_id']
         c.execute('DELETE FROM web_sessions WHERE id_hash=?', (security.token_hash(token),))
       if pid is not None:
+        self.screen.logout(security.token_hash(token))
         self._drop_audio_sessions_for_viewer(pid, reason='signed_out')
       self.events.notify_sessions()
 

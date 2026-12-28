@@ -1644,6 +1644,7 @@ function showLogin(ended = false, error) {
   hiddenWaits.clear();
   widgetSession += 1;
   atriumUI?.on('reset');
+  window.LyraScreen?.reset();
   window.LyraCalendar?.reset();
   if (S.me) {
     purgeAudioAccount(S.me.principal_id, true);  // Task #373: cancel transfers & purge account audio DB across tabs
@@ -3010,7 +3011,7 @@ function invalidate(flags) {
 
 const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'roster_order', 'project', 'message', 'message_state',
   'message_progress', 'queue_reordered', 'reaction', 'question', 'comment', 'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read',
-  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'wakeup', 'widget', 'widget_action', 'widget_chat', 'widget_lease', 'atrium', 'calendar', 'screen_draft', 'replay_end', 'reset', 'tick'];
+  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'wakeup', 'widget', 'widget_action', 'widget_chat', 'widget_lease', 'atrium', 'calendar', 'screen_draft', 'screen_ask', 'screen_session', 'screen_cmd', 'replay_end', 'reset', 'tick'];
 
 function stopEvents(keepGrace) {
   if (S.es) { S.es.close(); S.es = null; }
@@ -3022,8 +3023,20 @@ function stopEvents(keepGrace) {
   if (!keepGrace) { clearTimeout(S.conn.grace); S.conn.grace = 0; }
 }
 
-// A stream frame: this tab's own, or relayed by the sharing leader (sse-share.js).
+// Stream or shared relay.
+function screenEvent(type, data) {
+  if (S.role !== 'owner') return;
+  const session = S.session;
+  MOD.lazy.load('screen-control').then(() => {
+    if (S.session === session) return window.LyraScreen.event(type, data);
+  }).catch(() => {});
+}
+
 function sseEvent(t, ev) {
+  if (t.startsWith('screen_') && t !== 'screen_draft') {
+    S.conn.lastBeat = Date.now();
+    return screenEvent(t, ev.data);
+  }
   if (t === 'signed-out') return showLogin(isGuest());
   if (t !== 'workspace') return onEvent(t === 'task_history' ? 'project' : t, ev);
   S.conn.lastBeat = Date.now();
@@ -3524,6 +3537,7 @@ function onEvent(type, ev) {
 }
 
 function setConn(up, text) {
+  if (up && !S.conn.up) screenEvent('connect');
   S.conn.up = up;
   const live = $('live');
   const syncing = up && S.resync.pending && !S.conn.quiet;    // connected, but the board is not current yet
@@ -6599,7 +6613,7 @@ function threadVisible() {
 }
 
 function threadReadable() {
-  if (!threadVisible() || $('main').hidden || document.visibilityState !== 'visible' || !document.hasFocus()) return false;
+  if (window.LyraScreen?.readingPaused() || !threadVisible() || $('main').hidden || document.visibilityState !== 'visible' || !document.hasFocus()) return false;
   if (S.unreadMenu || document.querySelector('dialog[open], #lightbox:not([hidden])')) return false;
   const box = $('messages');
   return box.clientWidth > 0 && box.clientHeight > 0;
@@ -6698,17 +6712,14 @@ function draftKey() {
   return null;
 }
 
-// The live tail of the conversation being left goes to the transcript cache, so opening it again
-// paints at once and then revalidates.
+// Cache the live tail for warm opens.
 function cacheTail() {
   if (!S.conv || S.conv.id == null || S.msgsConvId !== S.conv.id) return;
   noteView();
   B.lruPut(S.cache, S.conv.id, B.cacheEntry(S.msgs, S.win, S.win.view), B.CACHE.size);
 }
 
-// Where the reader is: the top visible message, its offset from the top of the thread, and whether
-// they are at the bottom. Read only while the thread is on screen (a phone's list view hides it), so
-// the last reading survives until the conversation is left.
+// Preserve the last visible anchor while the thread is hidden.
 function noteView() {
   const box = $('messages');
   if (!S.conv || S.msgsConvId !== S.conv.id || !box.clientHeight) return;
@@ -6719,7 +6730,7 @@ function noteView() {
     offset: node ? Math.round(node.getBoundingClientRect().top - top) : 0 };
 }
 
-// Back where the reader left: the anchor message at the same offset (a warm open that was scrolled up).
+// Restore the visible anchor.
 function restoreAnchor(r) {
   const box = $('messages');
   const node = r && msgNode(r.id);
@@ -6771,7 +6782,7 @@ function leaveConv(keepRemote = false) {
   if (!keepRemote) window.LyraFederation?.closeRemoteThread?.();
 }
 
-// opts.around: open the conversation on a window centred on that message (a jump), not the newest 25.
+// around selects a message window.
 async function openConv(id, opts) {
   const o = opts || {};
   if (o.user && o.cardIndex == null && S.currentQuestionKey) {
@@ -6799,8 +6810,7 @@ async function openConv(id, opts) {
     // A task chat comes back with its project, and its project opens to show it.
     const projects = (S.board && S.board.projects) || null;
     const parent = B.projectOfTaskConv(id, projects);
-    // A pinned task chat opened from Pinned, x or the switcher leaves a hidden project hidden; opening it
-    // from Projects (reveal), or an unpinned one, brings the project back and opens it to the task.
+    // Reveal the parent unless a pinned task was opened directly.
     if (parent && (o.reveal || !(meta && meta.pinned))) {
       if (parent.conversation_id != null) unhideConv(parent.conversation_id);
       if (!S.view.expandedProjectIds.includes(parent.id)) { S.view.expandedProjectIds.push(parent.id); saveView(); }
@@ -6815,7 +6825,7 @@ async function openConv(id, opts) {
   }
   if (o.user || o.restore) {
     const projects = S.board?.projects;
-    // An agent DM or a group chat opened from elsewhere (menu, switcher, X, a task): page the list to it.
+    // Page to explicit selections only.
     const all = B.convGroups(S.convs, { hiddenIds: S.view.hiddenConvIds, projects, activeId: id, view: S.view });
     const pat = (all.pinnedAll || all.pinned).findIndex((c) => c.id === id || (all.pinnedTasks[c.id]?.tasksAll || []).some((t) => t.id === id));
     if (pat !== -1) S.pinnedPage = B.pageForIndex(pat, B.LIST_PAGE_SIZE);
@@ -6830,6 +6840,7 @@ async function openConv(id, opts) {
     if (child >= 0) S.taskPages[node.project.id] = Math.floor(child / B.TASKS_SHOWN) + 1;
     if (gat !== -1) S.groupPage = Math.floor(gat / B.GROUP_PAGE_SIZE) + 1;
   }
+  if (o.screen && !o.screen()) return;
   const same = !!(S.conv && S.conv.id === id);
   let restore = null;
   if (!same) {
@@ -6864,13 +6875,13 @@ async function openConv(id, opts) {
     saveView();
     restoreDraft();
   }
-  // Tapping the same conversation again after going back must reopen it on phones.
+  // Reopen on phones.
   if (o.user && !mqWide.matches && S.view.mobileChatView !== 'thread') { S.view.mobileChatView = 'thread'; saveView(); }
-  // Start the jump before showing the tab: a cached or previously visible tail cannot clear the mention.
+  // Set the read limit before displaying a cached tail.
   if (o.user) S.conv.mentionReadLimit = mention;
   const read = { markRead: !!o.user, propagate: !!o.propagate, onOpenFailed: o.onOpenFailed };
   const jump = around != null ? loadWindow(B.aroundQuery(around), {
-    ...read, jumpTo: around, cardIndex: o.cardIndex,
+    ...read, initialRead: o.initialRead, jumpTo: around, cardIndex: o.cardIndex,
     commentThreadId: o.commentThreadId, commentMessageId: o.commentMessageId,
   }) : null;
   if (o.user) setTab('chats');
@@ -6889,6 +6900,7 @@ async function openConv(id, opts) {
       }
     }
   }
+  else if (o.screen) await loadWindow(B.latestQuery(), { ...read, initialRead: o.initialRead, toBottom: true });
   else if (!same && S.win.cached) await reloadConv(read);   // stays put if the reader scrolled
   else if (!same) {
     const savedPos = around == null ? convScrollPos.get(id) : null;
@@ -8023,7 +8035,7 @@ function renderThreadHeader() {
           : p.effective_status === 'detached' ? 'detached: messages wait until a consumer attaches'
           : p.online ? modeListLabel(p.modes)
             : 'offline: messages wait until it reconnects'].filter(Boolean).join(', ') })),
-    ...[workBtn, memBtn, widgetsBtn, ovBtn, searchBtn].filter(Boolean));
+    ...[window.LyraScreen?.trigger(a), workBtn, memBtn, widgetsBtn, ovBtn, searchBtn].filter(Boolean));
   if (ovBtn && S.convOverflowMenu) S.convOverflowMenu.anchor = ovBtn;
   const refocus = focusedWork === String(a.id) ? workBtn : focusedMem === String(a.id) ? memBtn : null;
   if (refocus && refocus !== document.activeElement) refocus.focus({ preventScroll: true });

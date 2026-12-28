@@ -10,6 +10,7 @@ import time
 
 from . import __version__, drafts
 from .accounts import AccountsMixin
+from .screen import Screen
 from .atrium import AtriumMixin
 from .atrium_bar import AtriumBarMixin
 from .attachments import AttachmentMixin
@@ -76,6 +77,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     self.now = clock
     self.db = Database(settings.db_path, clock=clock, shell_days=settings.guest_shell_remember_days)
     self.events = EventLog(self.db, clock)
+    self.screen = Screen(self)
     self.throttle = LoginThrottle(settings.login_max_failures, settings.login_window_sec, clock)
     self._policy_hooks = self._compiled_hooks(self.db.conn)
     self._init_guest_limits()

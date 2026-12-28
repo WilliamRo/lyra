@@ -652,6 +652,18 @@
       }
       if (slip) renew(slip);
     }
+    // Resolve the exact occurrence from the current list, including the meeting
+    // of a nested part. A detached slip or a missing parent is private.
+    function sharedItem(id, d) {
+      const i = store.find(id, d);
+      if (!i || i.lock) return null;
+      if (i.row.parent_id) {
+        const parent = store.find(i.row.parent_id, d);
+        if (!parent || parent.lock) return null;
+      }
+      return i;
+    }
+    const sharedDay = ({ row }) => row.kind === 'birthday' ? row.day_date : row.origin_day || row.day_date;
     function blockFor(id, d) {
       return sections.get(d)?.lane.querySelector('[data-id="' + CSS.escape(String(id)) + '"]');
     }
@@ -2886,6 +2898,48 @@
         return true;
       },
       busy,
+      async goto({ day, entry, current = () => true }) {
+        let d = Date.parse(day) / 864e5;
+        if (!Number.isInteger(d) || stopped || !current() || write || store.loading) return null;
+        if (entry) {
+          // The grid can draw a stored event in a different time zone, or an old errand today.
+          const item = store.find(entry, d) || store.find(entry);
+          if (!item || sharedDay(item) !== day || !sharedItem(entry, item.d)) return null;
+          d = item.d;
+        }
+        if (d < FROM || d > TO) return null;
+        closePanel();
+        closeSlip();
+        go(d);
+        // The grid scroll and resize observer can dismiss a slip opened too early.
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+        if (stopped || !current() || write || store.loading) return null;
+        if (!entry) return sections.get(d)?.head;
+        const item = sharedItem(entry, d);
+        if (!item || sharedDay(item) !== day) return null;
+        if (item.row.kind === 'event') {
+          // The part has its own slip, but the grid block belongs to its meeting.
+          await show({ item });
+        } else {
+          if (item.row.kind === 'errand') unfolded = d;
+          openErrands(d, false);
+          if (panel && item.row.kind === 'errand') panel.shownErrand = item.id;
+          const at = lineOf('id', item.id);
+          if (!at()) return null;
+          at().scrollIntoView({ block: 'nearest' });
+          await show({ item, at, over: true });
+        }
+        if (stopped || !current() || slip?.item.id !== item.id || !sharedItem(entry, d)) return null;
+        return blockOf(slip) || slip.at?.() || slip.n;
+      },
+      page() {
+        if (write || store.loading || slip?.full?.locked) return { at: 'private' };
+        if (!slip && !panel) return { at: 'calendar', day: iso(first) };
+        const item = slip ? sharedItem(slip.item.id, slip.item.d)
+          : panel.shownErrand && sharedItem(panel.shownErrand, panel.d);
+        if (!item) return { at: 'private' };
+        return { at: 'calendar', day: sharedDay(item), entry_id: Number(item.id) };
+      },
       enter() {
         if (panel) return inPanel().focus({ preventScroll: true });
         const s = sections.get(first);
@@ -3371,11 +3425,13 @@
       v.ui.enter();
     };
     document.addEventListener('keydown', v.keys, true);
-    v.store.load();
+    return v.store.load();
   }
 
   window.LyraCalendar = {
     open,
+    goto: target => view?.ui.goto(target),
+    page: () => view?.ui.page(),
     reset,
     invalidate() {
       view?.store.invalidate();
