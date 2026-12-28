@@ -266,16 +266,20 @@
 
   function sanitizeDraft(d) {
     if (!d || typeof d !== 'object' || typeof d.text !== 'string') return null;
+    const before = d.proposal?.before, span = before?.span;
     return {
       text: d.text.slice(0, MAX_DRAFT),
       ...(d.text && d.proposal && Number.isSafeInteger(d.proposal.id) && Number.isSafeInteger(d.proposal.version)
         && typeof d.proposal.name === 'string' ? { proposal: {
           id: d.proposal.id, version: d.proposal.version, name: d.proposal.name, appended: d.proposal.appended === true,
-          before: typeof d.proposal.before?.text === 'string' ? {
-            text: d.proposal.before.text.slice(0, MAX_DRAFT),
-            start: Number.isSafeInteger(d.proposal.before.start) ? d.proposal.before.start : 0,
-            end: Number.isSafeInteger(d.proposal.before.end) ? d.proposal.before.end : 0,
-            direction: ['forward', 'backward'].includes(d.proposal.before.direction) ? d.proposal.before.direction : 'none',
+          before: typeof before?.text === 'string' ? {
+            text: before.text.slice(0, MAX_DRAFT),
+            start: Number.isSafeInteger(before.start) ? before.start : 0,
+            end: Number.isSafeInteger(before.end) ? before.end : 0,
+            direction: ['forward', 'backward'].includes(before.direction) ? before.direction : 'none',
+            ...(typeof span?.text === 'string' && span.text.length <= MAX_DRAFT && Number.isSafeInteger(span.start)
+              ? { span: { text: span.text, start: span.start,
+                separator: Number.isSafeInteger(span.separator) ? span.separator : -1 } } : {}),
           } : null,
         } } : {}),
       replyToId: Number.isInteger(d.replyToId) ? d.replyToId : null,

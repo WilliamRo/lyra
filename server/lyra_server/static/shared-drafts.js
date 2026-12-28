@@ -1,6 +1,6 @@
 // Only the Owner can insert a proposal.
 'use strict';
-window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, saveDraft, sendOff, typedFrame, closeMention, B, memberHandles, layout }) {
+window.LyraSharedDrafts = function ({ S, TY, $, api, icon, toast, saveDraft, sendOff, typedFrame, closeMention, layout }) {
   const box = $('compose-body'), slip = $('draft-slip'), warning = $('draft-guests');
   const send = $('compose-send'), held = new Set();
   let cid, proposal, accepted, undo, expiry, restTimer, noticeTimer, recent, occupied;
@@ -14,8 +14,7 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
   }
   const same = (a, b) => a && b && a.id === b.id && a.version === b.version;
   const busy = () => S.sending || held.size || TY.ime || performance.now() - lastKey < 2500;
-  const action = (label, cls, onclick) =>
-    h('button', { type: 'button', class: 'ctl-face ' + cls, text: label, onclick });
+  let editor;
 
   send.addEventListener('pointerdown', ev => held.add(ev.pointerId));
   function release(ev) {
@@ -41,29 +40,17 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
   function renderSlip() {
     slip.replaceChildren();
     slip.hidden = true;
-    if (!cid || cid !== active()) return;
-    if (accepted) {
-      const title = recent ? accepted.name + ' changed this draft just now' : accepted.name + '’s draft';
-      slip.append(h('div', { class: 'draft-line draft-used' }, h('span', { text: title }),
-        action(undo ? 'Undo' : 'Remove credit', 'quiet', restore)));
+    if (!cid || cid !== active() || !(proposal || accepted)) return;
+    if (!editor) {
+      ensureComposerExtras().then(ui => {
+        editor ||= ui.bindDraftSlip(box, slip, { insert, restore, dismiss });
+        window.LyraScreen?.offer();
+        draw();
+      }, () => toast('Could not load draft controls'));
+      return;
     }
-    if (proposal && !same(proposal, accepted)) {
-      const p = proposal;
-      const author = { id: p.author_id, kind: 'agent', display_name: p.display_name, avatar: p.avatar };
-      const hasText = !!box.value;
-      occupied = hasText;
-      const copy = h('div', { class: 'draft-copy', dir: 'auto' });
-      const members = memberHandles();
-      const mentions = B.extractMentions(p.text).filter(name => members.includes(name));
-      window.LyraMarkdown.appendMentionText(copy, p.text, mentions);
-      slip.append(h('div', { class: 'draft-offer' },
-        h('div', { class: 'draft-line' }, avatar(author, 'sm'), h('strong', { text: p.display_name + ' suggests' }),
-          action('Dismiss', 'quiet', () => dismiss(p))),
-        copy,
-        h('div', { class: 'draft-actions' },
-          action(hasText ? 'Add below mine' : 'Use this', 'primary', ev => insert(ev, p, hasText, hasText)),
-          hasText && action('Replace mine', '', ev => insert(ev, p, true, false)))));
-    }
+    occupied = !!box.value;
+    editor.render(accepted, undo, recent, same(proposal, accepted) ? null : proposal, occupied);
     slip.hidden = !slip.childElementCount;
   }
 
@@ -111,7 +98,10 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
       }
       draw();
     } catch (err) {
-      if (ticket === sequence && err.status) { proposal = null; draw(); }
+      if (ticket === sequence) {
+        if (err.status) proposal = null;
+        draw();
+      }
     }
   }
 
@@ -133,10 +123,7 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
     return false;
   }
 
-  function changed(text, start, end, direction, auto) {
-    box.value = text;
-    if (!auto) box.focus({ preventScroll: true });
-    box.setSelectionRange(start, end, direction);
+  function changed() {
     restingUntil = performance.now() + 700;
     clearTimeout(restTimer);
     restTimer = setTimeout(endRest, 700);
@@ -157,28 +144,28 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
   }
 
   function place(match) {
-    if (!busy() && cid && cid === active() && proposal && match(proposal, accepted, composer()))
+    if (editor && !busy() && cid && cid === active() && proposal && match(proposal, accepted, composer()))
       insert(null, proposal, !!box.value, false);
   }
 
   function insert(ev, p, occupied, appended) {
     if ((ev && !canChange(ev)) || proposal !== p || occupied !== !!box.value) return;
-    undo = { text: box.value, start: box.selectionStart, end: box.selectionEnd, direction: box.selectionDirection };
-    original = appended ? null : p.text;
+    undo = editor.accept(p.text, appended, !ev);
+    original = appended ? null : box.value;
     accepted = { id: p.id, version: p.version, name: p.display_name, appended };
-    const text = (appended ? box.value + '\n\n' : '') + p.text;
-    changed(text, text.length, text.length, 'none', !ev);
+    changed();
   }
 
   function restore(ev) {
     if (!canChange(ev)) return;
-    const previous = undo;
-    accepted = undo = null;
-    if (previous) changed(previous.text, previous.start, previous.end, previous.direction);
-    else { draw(); saveDraft(); }
+    if (undo) editor.undo(undo, accepted.appended, same(proposal, accepted) && proposal);
+    accepted = undo = original = null;
+    changed();
   }
 
   function input() {
+    if (editor?.editing) return;
+    editor?.track(undo);
     lastKey = performance.now();
     if (!box.value && accepted) {
       accepted = undo = null;
@@ -210,9 +197,10 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
       if (cid && box.value && saved) {
         const { before, ...mark } = saved;
         accepted = mark;
-        undo = before;
+        undo = before && { ...before, last: box.value };
       }
-      draw();
+      // Legacy snapshots need the matching proposal before presenting Undo.
+      if (!undo || undo.span) draw();
       refresh();
     } else if (proposal && !same(proposal, accepted) && !!box.value !== occupied) draw();
     guests(S.conv);
@@ -231,6 +219,10 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
   }
 
   const mark = () => cid && cid === active() && box.value ? accepted : null;
-  const local = () => mark() ? { ...accepted, before: undo } : null;
+  function local() {
+    if (!mark()) return null;
+    editor?.track(undo); // Programmatic edits may save without firing input.
+    return { ...accepted, before: undo };
+  }
   return { place, composer, reset, sync, refresh, input, resting, sent: retire, stale: mark => retire(mark, true), mark, local };
 };

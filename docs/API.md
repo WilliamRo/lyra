@@ -318,9 +318,15 @@ Only the Owner's browser session receives `screen_draft` invalidations containin
 author details) and server time for an available conversation. To dismiss, POST `id` and `if_version` to
 `/api/v1/conversations/{id}/draft/dismiss` with the session cookie and same-origin Origin header.
 
-The proposal stays outside the local draft until the Owner chooses Use this, Replace mine or Add below mine.
-The browser keeps the accepted ID, version and Undo snapshot with the per-chat draft. Clearing the text
-removes its credit. On send or reply, the Owner may supply `based_on_draft_id`. The board includes
+The browser keeps the accepted ID, version and Undo snapshot in the local draft for that chat.
+For Use this, Add below mine and active-session placement, Undo removes the intact suggestion and
+any unchanged separator it added. For Replace mine or an automatic revision, it restores the previous
+text in the suggestion's place. Text typed on either side stays. If the Owner edited the suggestion
+itself, Undo keeps the entire current message and explains that it removed the credit. Older snapshots
+without a tracked range require a matching proposal ID, version and unambiguous text for removal.
+Otherwise the same keep-text rule applies. Undo or clearing the composer removes credit.
+
+On send or reply, the Owner may supply `based_on_draft_id`. The board includes
 `based_on_draft_version` and `draft_appended`, never the Undo snapshot. The server checks the open proposal
 in the same transaction as insertion. Stale or cross-chat references return `409 stale_draft`. A failed
 send preserves the proposal. A duplicate client message ID replays the original credit.

@@ -199,6 +199,122 @@
     return false;
   }
 
+  // Keep the private Undo snapshot separate from the proposal currently offered by the server.
+  function bindDraftSlip(box, slip, { insert, restore, dismiss }) {
+    const action = (label, cls, onclick) =>
+      h('button', { type: 'button', class: 'ctl-face ' + cls, text: label, onclick });
+
+    function render(accepted, undo, recent, p, hasText) {
+      if (accepted) {
+        const title = recent ? accepted.name + ' changed this draft just now' : accepted.name + '’s draft';
+        slip.append(h('div', { class: 'draft-line draft-used' }, h('span', { text: title }),
+          action(undo ? 'Undo' : 'Remove credit', 'quiet', restore)));
+      }
+      if (!p) return;
+      const author = { id: p.author_id, kind: 'agent', display_name: p.display_name, avatar: p.avatar };
+      const copy = h('div', { class: 'draft-copy', dir: 'auto' });
+      const members = memberHandles();
+      const mentions = B.extractMentions(p.text).filter(name => members.includes(name));
+      window.LyraMarkdown.appendMentionText(copy, p.text, mentions);
+      slip.append(h('div', { class: 'draft-offer' },
+        h('div', { class: 'draft-line' }, avatar(author, 'sm'), h('strong', { text: p.display_name + ' suggests' }),
+          action('Dismiss', 'quiet', () => dismiss(p))),
+        copy,
+        h('div', { class: 'draft-actions' },
+          action(hasText ? 'Add below mine' : 'Use this', 'primary', ev => insert(ev, p, hasText, hasText)),
+          hasText && action('Replace mine', '', ev => insert(ev, p, true, false)))));
+    }
+
+    // Use one native edit so Cmd/Ctrl+Z can bring the suggestion back. Auto-placement must not steal focus.
+    let editing = false, selection;
+    box.addEventListener('beforeinput', e => {
+      selection = { start: box.selectionStart, end: box.selectionEnd, deleting: e.inputType?.startsWith('delete') };
+    });
+    function replace(start, end, text, auto = false) {
+      if (!auto) box.focus({ preventScroll: true });
+      editing = true;
+      try {
+        box.setSelectionRange(start, end);
+        if (document.activeElement !== box || !document.execCommand?.('insertText', false, text))
+          box.setRangeText(text, start, end, 'end');
+      } finally {
+        editing = false;
+        selection = null;
+      }
+    }
+
+    const normalize = text => text.replace(/\r\n?/g, '\n');
+    function accept(text, appended, auto) {
+      const before = { text: box.value, start: box.selectionStart, end: box.selectionEnd, direction: box.selectionDirection };
+      const at = appended ? before.text.length : 0;
+      text = normalize(text);
+      replace(at, before.text.length, (appended ? '\n\n' : '') + text, auto);
+      before.span = { start: appended ? at + 2 : 0, text, separator: appended ? at : -1 };
+      before.last = box.value;
+      return before;
+    }
+
+    // Offsets are textarea UTF-16 positions. Only move a range when the change is entirely
+    // on one side. Never search for another copy in the Owner's text after an inside edit.
+    function track(before) {
+      const range = selection;
+      selection = null;
+      if (!before?.span || before.last === box.value) return;
+      const old = before.last, value = box.value, span = before.span, delta = value.length - old.length;
+      // Backspace and Delete begin with a collapsed selection. The next character
+      // may equal the deleted one, so use the actual deleted range before comparing text.
+      if (range?.deleting && delta < 0) {
+        range.start = box.selectionStart;
+        range.end = range.start - delta;
+      }
+      function shift(start, text) {
+        const end = start + text.length;
+        if (start < 0 || !text || !old.startsWith(text, start)) return -1;
+        if (range && range.start < end && range.end > start) return -1;
+        const left = value.endsWith(old.slice(start)), right = value.startsWith(old.slice(0, end));
+        if (left && (!right || (range ? range.end <= start : box.selectionStart <= start + delta))) return start + delta;
+        if (right) return start;
+        // Some composer helpers wrap the whole text in one programmatic edit.
+        const at = !range ? value.indexOf(old) : -1;
+        return at >= 0 && at === value.lastIndexOf(old) ? at + start : -1;
+      }
+      span.start = shift(span.start, span.text);
+      span.separator = shift(span.separator, '\n\n');
+      if (span.start < 0) span.text = '';
+      before.last = value;
+    }
+
+    function undo(before, appended, proposal) {
+      const value = box.value;
+      track(before);
+      let span = before.span;
+      // Legacy saves only have the old selection and text. Require the very same proposal version
+      // and an unambiguous match, even if a newer suggestion is now displayed.
+      if (!span && proposal) {
+        const text = normalize(proposal.text), insert = (appended ? '\n\n' : '') + text;
+        const at = value.indexOf(insert), exact = appended && value === before.text + insert;
+        if (exact) span = { start: before.text.length + 2, text, separator: before.text.length };
+        else if (at >= 0 && at === value.lastIndexOf(insert) && !(appended && before.text.includes(insert)))
+          span = { start: appended ? at + 2 : at, text, separator: appended ? at : -1 };
+      }
+      if (!span?.text || span.start < 0 || !value.startsWith(span.text, span.start)) {
+        toast('Credit removed. Your edited message was kept.');
+        return;
+      }
+      let { start, separator } = span;
+      const end = start + span.text.length;
+      let replacement = appended ? '' : before.text;
+      if (appended && separator >= 0 && separator + 2 <= start && value.startsWith('\n\n', separator)) {
+        replacement = value.slice(separator + 2, start);
+        start = separator;
+      }
+      const original = appended ? before.text + '\n\n' + span.text : span.text;
+      replace(start, end, replacement);
+      if (original === value) box.setSelectionRange(before.start, before.end, before.direction);
+    }
+    return { render, accept, undo, track, get editing() { return editing; } };
+  }
+
   function bindGuestReaders(initial, openWhenReady) {
     const warning = $('draft-guests'), box = $('compose-body');
     const panel = $('guest-readers'), list = panel.querySelector('ul'), title = $('guest-readers-title');
@@ -286,6 +402,7 @@
   }
 
   root.LyraComposerExtras = {
+    bindDraftSlip,
     bindGuestReaders: bindGuestReaders,
     openUnreadMenu: openUnreadMenu,
     closeUnreadMenu: closeUnreadMenu,
