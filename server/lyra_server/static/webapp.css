@@ -43,7 +43,11 @@ body.webapp.is-typing { position: fixed; inset: var(--app-top) 0 auto; height: v
   #wa-guide button:last-child { grid-row: 1; grid-column: 3; align-self: start; }
   #wa-guide :is(a,button):not(:last-child) { justify-self: start; padding: 0 6px; }
 }
-@media (display-mode: standalone) { #wa-guide:not(.is-asked) { display: none; } }
+@media (display-mode: standalone) {
+  #wa-guide:not(.is-asked) { display: none; }
+  html:has(> body.webapp) > head { background-color: var(--bg); }
+  html:has(> body.webapp.is-typing) > head { top: var(--app-top, 0px); }
+}
 
 .wa-panel { width: min(360px, 94%); max-height: 100%; overflow: auto; margin: auto; padding: 24px;
   background: var(--card); border-radius: 16px; border: 1px solid var(--line); }
