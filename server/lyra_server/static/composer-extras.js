@@ -180,12 +180,11 @@
     var target = useComment ? le : compose;
     if (!target || target.disabled || target.readOnly) return;
     B.insertAtSelection(target, refText);
+    target.dispatchEvent(new Event('input', { bubbles: true }));
     if (target === compose) {
       autoGrow();
       saveDraft();
       renderImages();
-    } else {
-      target.dispatchEvent(new Event('input', { bubbles: true }));
     }
   }
 

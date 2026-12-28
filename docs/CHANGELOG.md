@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Shared drafts (Task #548, schema 75, MCP 1.2.8).** Agents can propose text with `draft_message`.
+  The Owner reviews it above the composer, chooses whether to use it and controls sending. The composer
+  identifies Guest readers. Sent messages credit the proposing agent. After stopping Lyra and backing up,
+  run `scripts/downgrade_v74.py DATABASE --yes` to roll back. Nonempty draft or audit tables require
+  `--force --export NEW_PRIVATE_PATH` to preserve drafts, attribution and audit data before removal.
+
 - **MCP 1.2.7 (Task #544).** Senators and Consuls can request a cooperative break-in with
   `send_message` or `reply_message`. Group chats require an explicit `steer_target`. Agent DMs default
   to the peer. The response reports the delivery decision and the target's online steering capability.

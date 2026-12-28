@@ -252,6 +252,7 @@
     const before = ta.value.slice(0, ta.selectionStart ?? ta.value.length);
     const prefix = before && !/\s$/.test(before) ? ' ' : '';
     B.insertAtSelection(ta, `${prefix}@${handle} `);
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
     closeMention();
     saveDraft();
     autoGrow();

@@ -3,7 +3,21 @@ from contextlib import closing
 import sqlite3
 
 
+def as_v74(path):
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '75':
+      raise AssertionError('fixture must be schema 75')
+    c.execute('BEGIN')
+    if c.execute('SELECT 1 FROM screen_drafts UNION ALL SELECT 1 FROM screen_draft_audit LIMIT 1').fetchone():
+      raise AssertionError('unexpected v75 draft data')
+    c.execute('DROP TABLE screen_draft_audit')
+    c.execute('DROP TABLE screen_drafts')
+    c.execute("UPDATE meta SET value='74' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=74')
+
+
 def as_v73(path):
+  as_v74(path)
   with closing(sqlite3.connect(path)) as c, c:
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '74':
       raise AssertionError('fixture must be schema 74')

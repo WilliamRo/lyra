@@ -1044,7 +1044,7 @@
     var last = 0;
     var m;
     MENTION_RE.lastIndex = 0;
-    while ((m = MENTION_RE.exec(text)) !== null) {
+    while ((m = MENTION_RE.exec(ctx.prose || text)) !== null) {
       var handle = m[2].toLowerCase();
       var at = m.index + m[1].length;
       if (ctx.mentions.indexOf(handle) === -1) continue;
@@ -1972,6 +1972,9 @@
     parse: parse,
     parseInline: parseInline,
     mentionProse: mentionProse,
+    appendMentionText: function (parent, text, mentions) {
+      appendText(parent, text, { doc: parent.ownerDocument, mentions: mentions, prose: maskInlineCode(text) });
+    },
     messageRefs: messageRefs,
     render: render,
     renderInline: renderInline,

@@ -28,7 +28,7 @@ from .config import is_loopback
 from .events import ApiError
 from .widgets import HTML_LIMIT
 from .favorites import favorite_audience
-from . import read_scope
+from . import drafts, read_scope
 from .mcp import JsonRpcError, OAuthError
 from .ci import MAX_BODY_BYTES as CI_MAX_BODY_BYTES
 from .security import token_hash
@@ -134,7 +134,7 @@ def personal_layer_audience(ev, principal):
   payload = ev.get('payload') or {}
   if kind == 'calendar':
     return calendar_allowed(principal)
-  if kind in ('skill', 'skill_read', 'atrium', 'wakeup'):
+  if kind in ('skill', 'skill_read', 'atrium', 'wakeup', 'screen_draft'):
     return bool(principal and principal['kind'] == 'owner')
   if kind == 'guest_atrium':
     return bool(principal and principal['kind'] == 'guest' and payload.get('principal_id') == principal['id'])
@@ -2834,14 +2834,37 @@ def h_atrium_audit(ctx):
   return ctx.app.atrium_audit_list(ctx.principal, before=before, limit=limit)
 
 
+@route('GET', r'/api/v1/conversations/(\d+)/draft', ADMIN)
+def h_draft(ctx, cid):
+  _require_owner(ctx)
+  return drafts.current(ctx.app, int(cid))
+
+
+@route('POST', r'/api/v1/conversations/(\d+)/draft/dismiss', ADMIN)
+def h_draft_dismiss(ctx, cid):
+  _require_owner(ctx)
+  return drafts.dismiss(ctx.app, ctx.principal, int(cid), ctx.body())
+
+
+def _draft_args(ctx, body):
+  keys = {'based_on_draft_id', 'based_on_draft_version', 'draft_appended'}
+  if not keys.intersection(body):
+    return {}
+  _require_owner(ctx)
+  if not ctx.is_admin or type(body.get('based_on_draft_id')) is not int:
+    raise ApiError(422, 'invalid_draft', 'A proposal id is required.')
+  return {k: body[k] for k in keys if k in body}
+
+
 @route('POST', r'/api/v1/messages', SHARED)
 def h_send(ctx):
   b = ctx.body()
+  attribution = _draft_args(ctx, b)
   return ctx.app.send(ctx.principal, b.get('to'), b.get('body'), mode=b.get('mode'),
                       awaiting_owner=b.get('awaiting_owner', False), hook_fallback=b.get('hook_fallback', False),
                       client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
                       client_sent_at=b.get('client_sent_at'),
-                      conversation_id=_int(b.get('conversation_id')), compact=b.get('compact'))
+                      conversation_id=_int(b.get('conversation_id')), compact=b.get('compact'), **attribution)
 
 
 @route('POST', r'/api/v1/conversations/(\d+)/messages', SHARED)
@@ -2849,22 +2872,24 @@ def h_conv_send(ctx, cid):
   if ctx.guest_shell:
     cid = _shell_write_chat(ctx, cid)
   b = ctx.body()
+  attribution = _draft_args(ctx, b)
   if ctx.guest_api:
     return ctx.app.guest_post(ctx.principal, int(cid), b, 'guest_api')
   return ctx.app.send(ctx.principal, None, b.get('body'), mode=b.get('mode'),
                       awaiting_owner=b.get('awaiting_owner', False), hook_fallback=b.get('hook_fallback', False),
                       client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
-                      client_sent_at=b.get('client_sent_at'), conversation_id=int(cid), compact=b.get('compact'))
+                      client_sent_at=b.get('client_sent_at'), conversation_id=int(cid), compact=b.get('compact'), **attribution)
 
 
 @route('POST', r'/api/v1/messages/(\d+)/reply', SHARED)
 def h_reply(ctx, mid):
   b = ctx.body()
+  attribution = _draft_args(ctx, b)
   return ctx.app.reply(ctx.principal, int(mid), b.get('body'), mode=b.get('mode'),
                        awaiting_owner=b.get('awaiting_owner', False), hook_fallback=b.get('hook_fallback', False),
                        client_msg_id=b.get('client_msg_id'), attachment_ids=b.get('attachment_ids'),
                        client_sent_at=b.get('client_sent_at'), compact=b.get('compact'),
-                       question_card_index=b.get('question_card_index'))
+                       question_card_index=b.get('question_card_index'), **attribution)
 
 
 @route('GET', r'/api/v1/conversations/(\d+)/comment-mention-candidates', SHARED)
@@ -3975,7 +4000,7 @@ class Handler(BaseHTTPRequestHandler):
                         h_record_remove, h_record_moderate, h_record_react, h_record_read,
                         h_idle_policy, h_idle_policy_put,
                         h_schedule_set, h_schedule_list, h_schedule_runs, h_schedule_control,
-                        h_wakeup_set, h_wakeup_list, h_wakeup_cancel):
+                        h_draft, h_draft_dismiss, h_wakeup_set, h_wakeup_list, h_wakeup_cancel):
             self._json(ctx.response_status, out, ctx.cookie_out, cache='private, no-store')
           else:
             self._json(ctx.response_status, out, ctx.cookie_out)

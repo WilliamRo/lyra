@@ -1494,6 +1494,7 @@ class RegistryMixin(CompactionMixin):
   # --- revocation ----------------------------------------------------------
 
   def revoke(self, pid):
+    from . import drafts
     now = self.now()
     with self.db.tx() as c:
       p = c.execute("SELECT * FROM principals WHERE id=? AND kind='agent'", (pid,)).fetchone()
@@ -1503,6 +1504,7 @@ class RegistryMixin(CompactionMixin):
         raise ApiError(409, 'not_admitted', 'agent is not admitted')
       c.execute("UPDATE principals SET status='revoked', role=NULL, consul_since=NULL, "
                 'revoked_at=?, pool_account_key=NULL WHERE id=?', (now, pid))
+      drafts.retire_for_revocation(self, c, pid, now)
       self._clear_mcp_read_all(c, pid, 'revoked')
       if p['role'] == 'consul':
         self._cancel_departing_consul_requests(c, pid, now)

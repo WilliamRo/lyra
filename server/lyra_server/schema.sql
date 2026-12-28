@@ -2312,3 +2312,36 @@ BEGIN
   SELECT RAISE(ABORT, 'calendar history is append-only');
 END;
 -- Calendar v74 end
+
+-- Shared drafts v75 begin
+CREATE TABLE IF NOT EXISTS screen_drafts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+  author_id INTEGER NOT NULL REFERENCES principals(id),
+  version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1),
+  text TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('open','used','dismissed','expired')),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  expires_at REAL NOT NULL,
+  used_message_id INTEGER UNIQUE REFERENCES messages(id) ON DELETE SET NULL,
+  credit TEXT CHECK(credit IN ('drafted_by','drafted_with'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_screen_drafts_open ON screen_drafts(conversation_id) WHERE status='open';
+CREATE INDEX IF NOT EXISTS ix_screen_drafts_expiry ON screen_drafts(expires_at) WHERE status='open';
+
+-- Invalid requests can name nonexistent conversations. Store no arguments or text.
+CREATE TABLE IF NOT EXISTS screen_draft_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor_id INTEGER NOT NULL,
+  conversation_id INTEGER,
+  proposal_id INTEGER,
+  outcome TEXT NOT NULL,
+  error_code TEXT,
+  created_at REAL NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS screen_draft_audit_update BEFORE UPDATE ON screen_draft_audit
+BEGIN SELECT RAISE(ABORT, 'draft audit is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS screen_draft_audit_delete BEFORE DELETE ON screen_draft_audit
+BEGIN SELECT RAISE(ABORT, 'draft audit is append-only'); END;
+-- Shared drafts v75 end

@@ -43,7 +43,7 @@ TOOL_SCOPE = {
   'get_task': 'read_all', 'get_memory_snapshot': 'read_all', 'list_memory': 'read_all',
   'search_messages': 'read_all', 'get_message_location': 'read_all', 'list_pins': 'read_all',
   'get_comment_thread': 'read_all', 'get_task_timeline': 'read_all', 'get_me': 'read_all',
-  'get_pending_messages': 'own', 'send_message': 'own', 'reply_message': 'own', 'react_message': 'own',
+  'get_pending_messages': 'own', 'draft_message': 'own', 'send_message': 'own', 'reply_message': 'own', 'react_message': 'own',
   'ack_message': 'own', 'read_diary': 'own', 'write_diary': 'own', 'edit_diary': 'own', 'delete_diary': 'own',
   'get_memory_delta': 'own', 'ack_memory_read': 'own', 'add_memory': 'own', 'edit_memory': 'own', 'delete_memory': 'own',
   'review_memory_proposal': 'own', 'get_dm_history': 'own', 'mark_conversation_read': 'own',
@@ -167,7 +167,7 @@ class McpReadAllTests(unittest.TestCase):
   # --- tests -----------------------------------------------------------------
 
   def test_all_56_tools_are_classified(self):
-    self.assertEqual(len(_HANDLERS), 71)
+    self.assertEqual(len(_HANDLERS), 72)
     self.assertEqual(set(TOOL_SCOPE), set(_HANDLERS))
 
   def test_calendar_locked_entries_keep_the_same_boundary_with_read_all(self):
@@ -324,7 +324,7 @@ class McpReadAllTests(unittest.TestCase):
     self.assertNotIn('memory_sync_hint', self._ok('get_pending_messages'))
 
   def test_schema_v33_migration_and_backup_allowlist(self):
-    self.assertEqual(SCHEMA_VERSION, 74)
+    self.assertEqual(SCHEMA_VERSION, 75)
     self.assertIn('mcp_read_all_audit', backup.TABLES)
     cols = {r[1] for r in self.app.db.conn.execute('PRAGMA table_info(principals)')}
     self.assertTrue({'mcp_read_all', 'mcp_read_all_granted_at', 'mcp_read_all_granted_by'} <= cols)
@@ -339,7 +339,7 @@ class McpReadAllTests(unittest.TestCase):
     conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '74')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '75')
       self.assertIsNotNone(db.one("SELECT name FROM sqlite_master WHERE name='mcp_read_all_audit'"))
     finally:
       db.close()
@@ -468,6 +468,7 @@ class McpReadAllTests(unittest.TestCase):
       'edit_skill': {**target, 'title': 'Own title'},
       'archive_skill': target,
       'review_skill_proposal': {**target, 'decision': 'approve'},
+      'draft_message': {'conversation_id': self.proj_cid, 'text': ''},
       'get_pending_messages': {'wait': 0}, 'send_message': {'conversation_id': self.proj_cid, 'body': 'own-1'},
       'reply_message': {'message_id': self.proj_msg['id'], 'body': 'own-2'},
       'react_message': {'message_id': self.proj_msg['id'], 'emoji': '\U0001f44d'},

@@ -14,7 +14,7 @@ import secrets
 import threading
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from . import __version__, security
+from . import __version__, drafts, security
 from .db import dumps, loads
 from .events import ApiError
 from .mcp_tools import (
@@ -855,6 +855,8 @@ class McpMixin:
     args = params.get('arguments')
     if args is None:
       args = {}
+    if name == 'draft_message' and (not isinstance(args, dict) or FORBIDDEN_TOOL_ARGS.intersection(args)):
+      drafts.audit_rejected(self, principal, args)
     if not isinstance(args, dict):
       raise JsonRpcError(200, -32602, 'arguments must be an object', rpc_id)
     bad_injected = FORBIDDEN_TOOL_ARGS.intersection(args.keys())

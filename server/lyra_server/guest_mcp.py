@@ -2,7 +2,7 @@
 
 from contextlib import nullcontext
 
-from . import __version__, guest_redact
+from . import __version__, drafts, guest_redact
 from .events import ApiError
 from .guest_tokens import guest_api_error, guest_identity
 from .guest_views import guest_message, guest_pin
@@ -118,10 +118,14 @@ def handle_guest_rpc(app, guest, req, protocol):
     raise JsonRpcError(200, -32602, 'params must be an object', rpc_id)
   name = params.get('name')
   write = method == 'tools/call' and name in ('send_message', 'mark_conversation_read', 'widget_send', 'widget_patch')
-  if method == 'tools/call' and name in ('send_message', 'widget_send', 'widget_patch'):
+  if method == 'tools/call' and name in ('send_message', 'widget_send', 'widget_patch', 'draft_message'):
     app.charge_guest_write(guest)
   else:
     app.charge_guest_read(guest)
+  if method == 'tools/call' and name == 'draft_message':
+    drafts.audit_rejected(app, guest, params.get('arguments'), 'forbidden')
+    return 200, {}, {'jsonrpc': '2.0', 'id': rpc_id,
+                     'result': _tool_err('forbidden', 'Draft access denied', status=403)}
   loaded = None
   if method == 'tools/call' and name == 'read_attachment' and _valid(_SCHEMAS[name], params.get('arguments', {})):
     try:

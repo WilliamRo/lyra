@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 74
+SCHEMA_VERSION = 75
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -972,6 +972,9 @@ COMMIT;""")
       if v < 74:
         self._migrate_v74()
         v = 74
+      if v < 75:
+        self._migrate_v75()
+        v = 75
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1166,6 +1169,17 @@ COMMIT;""")
     ]
     try:
       self.conn.executescript(''.join(steps))
+    except Exception:
+      if self.conn.in_transaction:
+        self.conn.rollback()
+      raise
+
+  def _migrate_v75(self):
+    """Task #548: install private drafts and audit atomically, initially empty."""
+    ddl = _schema_sql().split('-- Shared drafts v75 begin', 1)[1].split('-- Shared drafts v75 end', 1)[0]
+    try:
+      self.conn.executescript('BEGIN IMMEDIATE;' + ddl +
+                              "PRAGMA user_version=75; UPDATE meta SET value='75' WHERE key='schema_version'; COMMIT;")
     except Exception:
       if self.conn.in_transaction:
         self.conn.rollback()

@@ -8,7 +8,7 @@ import json
 import math
 import re
 
-from . import read_scope
+from . import drafts, read_scope
 from .attachments import FILE_TYPES, file_extension
 from .db import loads
 from .diary import DIARY_ENTRY_MAX, DIARY_MAX_TAGS
@@ -624,6 +624,24 @@ MCP_TOOLS = (
         'limit': {'type': 'integer', 'minimum': 1, 'maximum': 10, 'default': 1},
         'coalesce_conv': {'type': 'boolean', 'default': False},
       },
+      'additionalProperties': False,
+    },
+  },
+  {
+    'name': 'draft_message',
+    'description': 'Propose plain text for the Owner to review. Never sends or reads the composer. Use in your '
+                   'writable Owner chats, projects and tasks. Senators and Consuls can propose across those chats. '
+                   'No slash commands, files, delivery controls or human DMs. Supply if_version to revise your '
+                   'proposal or replace=true to supersede another agent. Expires after 24 hours.',
+    'inputSchema': {
+      'type': 'object',
+      'properties': {
+        'conversation_id': _pos_int_schema(),
+        'text': {'type': 'string', 'minLength': 1},
+        'if_version': _pos_int_schema(),
+        'replace': {'type': 'boolean'},
+      },
+      'required': ['conversation_id', 'text'],
       'additionalProperties': False,
     },
   },
@@ -1498,6 +1516,10 @@ def _delivery_args(app, principal, args):
   elif 'steer_target' in args:
     target = _req_int(args, 'steer_target')
   return {'mode': mode, 'steer_target_id': target, 'mcp_steer': True}
+
+
+def _h_draft_message(app, principal, args):
+  return 200, {}, _tool_ok(drafts.propose(app, principal, args))
 
 
 def _h_send_message(app, principal, args):
@@ -2620,6 +2642,7 @@ _HANDLERS = {
   'read_attachment': _h_read_attachment,
   'upload_attachment': _h_upload_attachment,
   'get_pending_messages': _h_get_pending_messages,
+  'draft_message': _h_draft_message,
   'send_message': _h_send_message,
   'reply_message': _h_reply_message,
   'react_message': _h_react_message,

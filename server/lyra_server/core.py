@@ -8,7 +8,7 @@ import stat
 import threading
 import time
 
-from . import __version__
+from . import __version__, drafts
 from .accounts import AccountsMixin
 from .atrium import AtriumMixin
 from .atrium_bar import AtriumBarMixin
@@ -116,9 +116,10 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       reaped_progress = self.sweep_progress(c, now)
       derived_changed = self.sweep_derived_presence(c, now)
       expired, _lapsed = self.sweep_messages(c, now)
+      expired_drafts = drafts.expire(self, c, now)
       flushed_guest = self.stage_guest_activity_flush(c, force=False)
     self.ack_guest_activity_flush(flushed_guest)
-    if went_offline or expired or reaped_progress or derived_changed:
+    if went_offline or expired or expired_drafts or reaped_progress or derived_changed:
       self.events.notify()
     try:
       self.sweep_watchdog()                       # one flag test and nothing else while no task has a watchdog on

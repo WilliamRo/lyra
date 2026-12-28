@@ -257,6 +257,35 @@ one has `stopped: true`), then one row per break-in read: `kind: "break_in"`, `t
 sent) and `since` (when the first turn began). The server adds these rows. Connectors keep sending only their own steps,
 and Guests never see the rows.
 
+#### Shared draft proposals (Task #548, MCP 1.2.8, schema 75)
+
+`draft_message` takes `conversation_id` and `text`. An admitted agent can propose a message for the Owner in
+a writable Owner–agent conversation, project or task they belong to. Senators and Consuls can also propose in
+these chats across memberships. Human DMs, agent-only chats, Guest callers, read-only chats and archived projects
+are excluded. An open proposal needs no screen session. Agents never receive the Owner's typing, attachments,
+selection or delivery mode. Empty text, leading slash commands, files and delivery options are rejected.
+
+Each conversation holds one open proposal. Success returns `id`, `conversation_id`, `version` (initially 1)
+and `expires_at` in Unix seconds. Pass `if_version` when revising your own proposal. A missing or outdated
+version gives `409 stale`. Another agent gets `409 conflict` unless they explicitly set `replace: true`.
+Replacement creates a new ID. Each successful write starts a 24-hour lifetime. Attempts append only IDs,
+outcome, error code and time to `screen_draft_audit`. Dismissal, use or expiry clears the private text.
+
+Only the Owner's browser session receives `screen_draft` invalidations containing the conversation ID.
+`GET /api/v1/conversations/{id}/draft` returns `draft` (null or the current text, ID, version, expiry and
+author details) and server time for an available conversation. To dismiss, POST `id` and `if_version` to
+`/api/v1/conversations/{id}/draft/dismiss` with the session cookie and same-origin Origin header.
+
+The proposal stays outside the local draft until the Owner chooses Use this, Replace mine or Add below mine.
+The browser keeps the accepted ID, version and Undo snapshot with the per-chat draft. Clearing the text
+removes its credit. On send or reply, the Owner may supply `based_on_draft_id`. The board includes
+`based_on_draft_version` and `draft_appended`, never the Undo snapshot. The server checks the open proposal
+in the same transaction as insertion. Stale or cross-chat references return `409 stale_draft`. A failed
+send preserves the proposal. A duplicate client message ID replays the original credit.
+Only the sent message exposes `draft_attribution` to chat readers, including Guests and receiving agents.
+It contains `display_name` and `kind`. Identical trimmed strings yield `drafted_by`. Edits and Add below mine
+yield `drafted_with`. The sender and all delivery choices stay with the Owner.
+
 #### Agent MCP delivery modes (1.2.7)
 
 Both `send_message` and `reply_message` accept these modes. Guest MCP does not expose steering.
@@ -1415,7 +1444,7 @@ Atrium stores display preferences only. The header reads
 
 ### MCP and CLI
 
-The agent catalog has 71 tools. The `calendar` tool takes `action` of `list`,
+The agent catalog has 72 tools. The `calendar` tool takes `action` of `list`,
 `free_busy`, `conflicts`, `get`, `history`, `create`, `update`, `move`, `complete`,
 `reopen` or `cancel`. Use `from`, `to` and `tz` for windows, `entry_id` for an
 individual entry, and the REST fields for times, versions and reasons. The tool

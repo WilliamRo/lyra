@@ -3010,7 +3010,7 @@ function invalidate(flags) {
 
 const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'roster_order', 'project', 'message', 'message_state',
   'message_progress', 'queue_reordered', 'reaction', 'question', 'comment', 'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read',
-  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'wakeup', 'widget', 'widget_action', 'widget_chat', 'widget_lease', 'atrium', 'calendar', 'replay_end', 'reset', 'tick'];
+  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'wakeup', 'widget', 'widget_action', 'widget_chat', 'widget_lease', 'atrium', 'calendar', 'screen_draft', 'replay_end', 'reset', 'tick'];
 
 function stopEvents(keepGrace) {
   if (S.es) { S.es.close(); S.es = null; }
@@ -3053,6 +3053,7 @@ function connectEvents() {
   es.onopen = () => {
     if (es !== S.es) return;
     const recovered = S.conn.wasDown;
+    if (recovered) sharedDrafts.refresh();
     const quiet = S.conn.quiet = recovered && !!S.conn.grace && $('conn-banner').hidden;
     clearTimeout(S.conn.grace);
     S.conn.grace = 0;
@@ -3305,6 +3306,7 @@ function onEvent(type, ev) {
     clearTimeout(S.resync.replayTimer);
     S.resync.replayTimer = null;
     resetNoticeStream();
+    sharedDrafts.refresh();
     startResync(d.latest_id);
     return;
   }
@@ -3451,6 +3453,9 @@ function onEvent(type, ev) {
       if (!inConv && d.conversation_id != null) S.cache.delete(d.conversation_id);
       widgetsUI?.onEvent(type, d, 'local');
       if (inConv && type === 'widget_action') invalidate(d.status === 'pending' ? { convAppend: true } : { convDirtyId: d.action_message_id });
+      break;
+    case 'screen_draft':
+      if (d.conversation_id === S.conv?.id) sharedDrafts.refresh();
       break;
     case 'atrium': callAtrium(d.count, 'atrium', d); break;
     case 'calendar': invalidateCalendar(); break;
@@ -8294,6 +8299,8 @@ function messageNode(m, ctx, questions) {
     team && m.recipient ? h('span', { text: `to ${m.recipient.display_name}` }) : null,
     h('time', { datetime: new Date((m.created_at || now()) * 1000).toISOString(), 'data-tip': fullTime(m.created_at),
       text: shortTime(m.created_at) }),
+    m.draft_attribution ? h('span', { class: 'draft-credit',
+      text: (m.draft_attribution.kind === 'drafted_by' ? 'drafted by ' : 'drafted with ') + m.draft_attribution.display_name }) : null,
     pinInfo ? h('span', { class: 'msg-pin-badge', role: 'img', 'aria-label': `Pinned by ${pinnedBy}`,
       'data-tip': `Pinned by ${pinnedBy}` }, icon('pin', 12)) : null,
     !ext && !isGuest() && m.mode === 'steer'
@@ -9149,6 +9156,7 @@ function restoreDraft() {
   const key = draftKey();
   const d = key && store ? store.drafts.load(key) : null;
   $('compose-body').value = d ? d.text : '';
+  sharedDrafts.sync(d?.proposal || null);
   S.replyTo = null;
   if (d && d.replyToId) S.replyTo = { id: d.replyToId, pending: true };
   S.draftMode = d ? d.mode : null;
@@ -9171,6 +9179,11 @@ function attachmentMeta(img, name) {
 // waits 300 ms, or a blur, hide, send or chat switch; a live refresh redraws the composer after 500 ms of quiet.
 const TY = { at: 0, frame: 0, ime: false, draft: 0, late: 0, h: '' };
 
+const sharedDrafts = window.LyraSharedDrafts({
+  S, TY, $, h, api, icon, avatar, toast, saveDraft, sendOff, typedFrame, closeMention, B, memberHandles,
+  layout: change => keepMessagesAtEnd(() => { change(); autoGrow(); }),
+});
+
 function saveDraft() {
   clearTimeout(TY.draft);
   TY.draft = 0;
@@ -9179,7 +9192,7 @@ function saveDraft() {
   const attachments = S.staged.filter((i) => i.image).map((i) => attachmentMeta(i.image, i.name));
   const persistedMode = composeMode() === 'steer' ? 'queue' : composeMode();
   store.drafts.save(key, { text: $('compose-body').value, replyToId: S.replyTo ? S.replyTo.id : null,
-    mode: persistedMode, attachments });
+    mode: persistedMode, attachments, proposal: sharedDrafts.local() });
   const hint = $('compose-body').value || attachments.length ? 'Draft saved' : '';
   if ($('draft-hint').textContent !== hint) $('draft-hint').textContent = hint;
 }
@@ -9189,6 +9202,7 @@ function flushDraft() { if (TY.draft) saveDraft(); }
 // Every way out of a chat: the draft is written while S.conv still names it, and nothing is left waiting.
 function resetTyping() {
   flushDraft();
+  sharedDrafts.reset();
   cancelAnimationFrame(TY.frame);
   clearTimeout(TY.late);
   Object.assign(TY, { at: 0, frame: 0, ime: false, late: 0, h: '' });
@@ -9454,6 +9468,7 @@ function renderComposer() {
   $('read-only').hidden = !(S.conv && ro);
   $('read-only').textContent = B.readOnlyNote(S.conv, viewer().id);
   $('composer').hidden = ro;
+  sharedDrafts.sync();
   if (ro) { closeMention(); return; }
   resolveReply();
   const group = inGroup();
@@ -9648,7 +9663,7 @@ function renderImages() {
 }
 
 function sendOff() {
-  $('compose-send').disabled = S.sending || S.staged.some((item) => !item.image || (item.checking && isFileAttachment(item.image)))
+  $('compose-send').disabled = S.sending || sharedDrafts.resting() || S.staged.some((item) => !item.image || (item.checking && isFileAttachment(item.image)))
     || !($('compose-body').value.trim() || S.staged.length);
 }
 
@@ -9736,8 +9751,10 @@ function typedFrame() {
   renderRoute();
   updateMention();
 }
-$('compose-body').addEventListener('input', () => {
+$('compose-body').addEventListener('input', ev => {
+  if (ev.isComposing === false) TY.ime = false;
   TY.at = Date.now();
+  sharedDrafts.input();
   sendOff();
   clearTimeout(TY.draft);
   TY.draft = setTimeout(saveDraft, 300);
@@ -9831,7 +9848,7 @@ function clientId() {
 
 $('composer').addEventListener('submit', (ev) => {
   ev.preventDefault();
-  if ($('compose-send').disabled || !S.conv || S.conv.read_only) return;
+  if (TY.ime || sharedDrafts.resting() || $('compose-send').disabled || !S.conv || S.conv.read_only) return;
   flushDraft();
   closeMention();
   const group = inGroup();
@@ -9881,7 +9898,7 @@ function baseEntry(mode) {
     reply_to: S.replyTo ? { id: S.replyTo.id, sender_name: S.replyTo.sender ? S.replyTo.sender.display_name : '',
       excerpt: B.plainExcerpt(S.replyTo.body || attachmentExcerpt(S.replyTo.attachments)).slice(0, 160) } : null,
     created_at: now(), sender: { id: S.me.principal_id, kind: isGuest() ? 'guest' : 'owner', display_name: S.me.display_name || 'You' },
-    conversation_id: S.conv.id, draftKey: draftKey(),
+    conversation_id: S.conv.id, draftKey: draftKey(), proposal: sharedDrafts.mark(),
   };
 }
 
@@ -9892,6 +9909,10 @@ function finishSentEntry(entry, convId, fromLoad) {
   if (!removed) return sameConv;
   // Retrying a failed bubble must not clear newer edits in the composer.
   const unchanged = sameConv && sameDraft(entry);
+  if (sameConv && entry.proposal) {
+    sharedDrafts.sent(entry.proposal);
+    if (!unchanged) saveDraft();
+  }
   if (store && entry.draftKey && (!sameConv || unchanged)) {
     store.drafts.migrate(entry.draftKey, store.drafts.key({ convId }));
   }
@@ -9919,6 +9940,11 @@ async function sendEntry(entry) {
   renderImages();
   const payload = { body: entry.body, mode: entry.mode, attachment_ids: entry.attachment_ids,
     client_msg_id: entry.client_msg_id, client_sent_at: entry.client_sent_at };
+  if (entry.proposal) {
+    payload.based_on_draft_id = entry.proposal.id;
+    payload.based_on_draft_version = entry.proposal.version;
+    payload.draft_appended = entry.proposal.appended;
+  }
   const [sendPath, sendBody] = entry.reply_to_id ? [`/api/v1/messages/${entry.reply_to_id}/reply`, payload]
     : (entry.group || (entry.human_dm && entry.conversation_id != null))
       ? [`/api/v1/conversations/${entry.conversation_id}/messages`, payload]
@@ -9950,6 +9976,25 @@ async function sendEntry(entry) {
     if (sameConv) await refreshAfterSend(thread, readLimit);
   } catch (e) {
     const code = e.data && e.data.error;
+    if (code === 'stale_draft' && entry.proposal) {
+      // Keep edits, discard only this version's credit.
+      const idx = S.optimistic.indexOf(entry);
+      if (idx < 0 || session !== S.session) return;
+      S.optimistic.splice(idx, 1);
+      const mark = entry.proposal;
+      entry.proposal = null;
+      if (sameChat(entry)) {
+        sharedDrafts.stale(mark);
+        setComposeError('Not sent. ' + e.message, { kind: 'send' });
+        renderMessages({ toBottom: true });
+      } else if (store && entry.draftKey) {
+        const saved = store.drafts.load(entry.draftKey);
+        if (saved?.proposal?.id === mark.id && saved.proposal.version === mark.version) {
+          store.drafts.save(entry.draftKey, { ...saved, proposal: null });
+        }
+      }
+      return;
+    }
     if (entry.human_dm && (code === 'no_shared_scope' || code === 'recipient_not_admitted' || code === 'no_recipient')) {
       const idx = S.optimistic.indexOf(entry);
       if (idx >= 0) S.optimistic.splice(idx, 1);
@@ -9972,7 +10017,7 @@ async function sendEntry(entry) {
     if (sameChat(entry) && sameUploads(entry)) {
       const missing = S.staged.filter((_, i) => gone[i]);
       if (missing.length && FILES) FILES.recover(entry, missing);
-      else setComposeError(`Not sent: ${entry.local_error}. Your text is still in the box.`, { kind: 'send' });
+      else setComposeError(`Not sent: ${entry.local_error.replace(/\.$/, '')}. Your text is still in the box.`, { kind: 'send' });
     }
     renderMessages({ toBottom: true });
   } finally {
@@ -9982,7 +10027,10 @@ async function sendEntry(entry) {
 }
 
 function sameDraft(entry) {
-  return entry.body === $('compose-body').value && entry.reply_to_id === (S.replyTo?.id ?? null) && sameUploads(entry);
+  const mark = sharedDrafts.mark();
+  return entry.proposal?.id === mark?.id && entry.proposal?.version === mark?.version
+    && entry.proposal?.appended === mark?.appended
+    && entry.body === $('compose-body').value && entry.reply_to_id === (S.replyTo?.id ?? null) && sameUploads(entry);
 }
 
 function sameChat(entry, convId = entry.conversation_id) {
@@ -9996,7 +10044,7 @@ function sameUploads(entry) {
 }
 
 function retrySend(entry) {
-  if (S.sending) return;
+  if (S.sending || sharedDrafts.resting() || TY.ime) return;
   setComposeError('');
   sendEntry(entry);
 }

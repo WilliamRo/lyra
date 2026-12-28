@@ -17,7 +17,7 @@ SCRIPTS = TESTS.parents[1] / 'scripts'
 sys.path[:0] = [str(TESTS.parent), str(TESTS), str(SCRIPTS)]
 import downgrade_v73 as downgrade  # noqa: E402
 from lyra_server import backup, db  # noqa: E402
-from schema_fixtures import as_v73  # noqa: E402
+from schema_fixtures import as_v73, as_v74  # noqa: E402
 
 
 class CalendarStorageTests(unittest.TestCase):
@@ -49,7 +49,7 @@ class CalendarStorageTests(unittest.TestCase):
     self.assertNotIn('Private fixture', buf.getvalue())
 
   def test_migration_fresh_parity_idempotence_and_offline_empty_round_trip(self):
-    self.assertEqual(db.SCHEMA_VERSION, 74)
+    self.assertEqual(db.SCHEMA_VERSION, 75)
     as_v73(self.path)
     with closing(sqlite3.connect(self.path)) as c:
       before = self.shape(c)
@@ -58,10 +58,12 @@ class CalendarStorageTests(unittest.TestCase):
     for _ in range(2):
       with closing(db.Database(self.path)) as store:
         self.assertEqual(store.one('PRAGMA temp_store')[0], 2)
-        self.assert_version(store.conn, 74)
+        self.assert_version(store.conn, 75)
         self.assertEqual(self.shape(store.conn), self.current)
         store._migrate_v74()
+        store._migrate_v75()
         self.assertEqual(self.shape(store.conn), self.current)
+      as_v74(self.path)
       p = subprocess.run([sys.executable, '-B', str(SCRIPTS / 'downgrade_v73.py'), str(self.path), '--yes'],
                          capture_output=True, timeout=30)
       self.assertEqual(p.returncode, 0, p.stderr)
@@ -175,6 +177,7 @@ class CalendarStorageTests(unittest.TestCase):
     pref = '{"pinned":true}'
     with closing(db.Database(self.path)) as store:
       store.conn.execute("INSERT INTO meta VALUES ('atrium_native_calendar', ?)", (pref,))
+    as_v74(self.path)
     self.command(2, '--yes')
     self.command(0, '--yes', '--force', '--export', str(self.out))
     data = json.loads(self.out.read_text(encoding='utf-8'))

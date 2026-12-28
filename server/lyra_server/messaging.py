@@ -11,7 +11,7 @@ import threading
 import time
 import unicodedata
 
-from . import read_scope
+from . import drafts, read_scope
 from .attachments import attachment_view, shell_attachment_limits
 from .break_in import STOP_NOTE, stopped_steps, with_carried
 from .db import dumps, loads
@@ -728,7 +728,8 @@ class MessagingMixin:
   def send(self, sender, to=None, body=None, mode=None, client_msg_id=None, reply_to_id=None,
            attachment_ids=None, client_sent_at=None, conversation_id=None, *, steer_target_id=None,
            awaiting_owner=False, hook_fallback=False, legatus_transport=False, compact=None,
-           question_card_index=None, mcp_steer=False):
+           question_card_index=None, mcp_steer=False, based_on_draft_id=None,
+           based_on_draft_version=None, draft_appended=False):
     """Sender always comes from the credential, never from the request body."""
     with self.db.tx() as c:
       if mcp_steer:
@@ -744,6 +745,9 @@ class MessagingMixin:
         legatus_transport=legatus_transport, compact=compact, question_card_index=question_card_index,
         mcp_steer=mcp_steer,
       )
+      if based_on_draft_id is not None and not res['duplicate']:
+        drafts.credit(self, c, sender, res['message'], based_on_draft_id, based_on_draft_version, draft_appended)
+        res['message'] = self.message_view(res['message']['id'], c=c, viewer=sender)
       if mcp_steer:
         summary = self._mcp_steer_summary(c, res)
     result = self._finish_send(res)
@@ -1399,8 +1403,11 @@ class MessagingMixin:
 
   def reply(self, sender, message_id, body, mode=None, client_msg_id=None, attachment_ids=None,
             client_sent_at=None, *, awaiting_owner=False, hook_fallback=False, legatus_transport=True, compact=None,
-            question_card_index=None, steer_target_id=None, mcp_steer=False):
+            question_card_index=None, steer_target_id=None, mcp_steer=False, based_on_draft_id=None,
+            based_on_draft_version=None, draft_appended=False):
     return self.send(sender, None, body, mode=mode, client_msg_id=client_msg_id,
+                     based_on_draft_id=based_on_draft_id, based_on_draft_version=based_on_draft_version,
+                     draft_appended=draft_appended,
                      steer_target_id=steer_target_id, mcp_steer=mcp_steer,
                      reply_to_id=int(message_id), attachment_ids=attachment_ids,
                      client_sent_at=client_sent_at, awaiting_owner=awaiting_owner, hook_fallback=hook_fallback,
@@ -1836,12 +1843,14 @@ class MessagingMixin:
       's.kind AS sender_kind, r.display_name AS recipient_name, r.handle AS recipient_handle, '
       's.avatar AS sender_avatar, r.avatar AS recipient_avatar, s.role AS sender_role, r.role AS recipient_role, '
       'r.kind AS recipient_kind, cv.kind AS conversation_kind, cv.project_id AS project_id, '
-      'cv.task_id AS task_id, '
+      'cv.task_id AS task_id, sd.credit, da.display_name AS draft_author_name, '
       "CASE WHEN cv.kind='task' THEN tk.title WHEN cv.kind='project' THEN pr.name ELSE NULL END AS conversation_title "
       'FROM messages m '
       'JOIN principals s ON s.id = m.sender_id JOIN principals r ON r.id = m.recipient_id '
       'JOIN conversations cv ON cv.id = m.conversation_id '
       'LEFT JOIN projects pr ON pr.id = cv.project_id '
+      'LEFT JOIN screen_drafts sd ON sd.used_message_id = m.id '
+      'LEFT JOIN principals da ON da.id = sd.author_id '
       'LEFT JOIN tasks tk ON tk.id = cv.task_id WHERE m.id IN ({marks})', ids)}
     found = [i for i in ids if i in rows]
     if not found:
@@ -1942,6 +1951,8 @@ class MessagingMixin:
       out.append({
         'id': m['id'], 'conversation_id': m['conversation_id'],
         'message_kind': m['message_kind'], **widgets.get(mid, {}),
+        **({'draft_attribution': {'kind': m['credit'], 'display_name': m['draft_author_name']}}
+           if m['credit'] else {}),
         **({'compact': compact_view} if compact_view is not None else {}),
         'conversation_kind': m['conversation_kind'],
         'conversation_title': m['conversation_title'],

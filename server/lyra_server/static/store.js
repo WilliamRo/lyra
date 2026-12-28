@@ -268,6 +268,16 @@
     if (!d || typeof d !== 'object' || typeof d.text !== 'string') return null;
     return {
       text: d.text.slice(0, MAX_DRAFT),
+      ...(d.text && d.proposal && Number.isSafeInteger(d.proposal.id) && Number.isSafeInteger(d.proposal.version)
+        && typeof d.proposal.name === 'string' ? { proposal: {
+          id: d.proposal.id, version: d.proposal.version, name: d.proposal.name, appended: d.proposal.appended === true,
+          before: typeof d.proposal.before?.text === 'string' ? {
+            text: d.proposal.before.text.slice(0, MAX_DRAFT),
+            start: Number.isSafeInteger(d.proposal.before.start) ? d.proposal.before.start : 0,
+            end: Number.isSafeInteger(d.proposal.before.end) ? d.proposal.before.end : 0,
+            direction: ['forward', 'backward'].includes(d.proposal.before.direction) ? d.proposal.before.direction : 'none',
+          } : null,
+        } } : {}),
       replyToId: Number.isInteger(d.replyToId) ? d.replyToId : null,
       mode: d.mode === 'jump' ? 'jump' : 'queue',
       attachments: sanitizeAttachments(d.attachments),
