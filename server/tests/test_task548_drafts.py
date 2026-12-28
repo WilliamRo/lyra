@@ -14,7 +14,7 @@ sys.path[:0] = [str(TESTS.parent), str(TESTS), str(TESTS.parents[1] / 'scripts')
 import downgrade_v74
 from lyra_server import db, backup, guest_mcp, web
 from lyra_server.events import ApiError
-from schema_fixtures import as_v74
+from schema_fixtures import as_v74, as_v75
 from test_server import ServerCase, Client, PASSWORD
 
 
@@ -257,6 +257,7 @@ class DraftStorage(unittest.TestCase):
       path = Path(folder) / 'db.sqlite'
       out = path.with_suffix('.json')
       db.Database(path).close()
+      as_v75(path)
       with closing(sqlite3.connect(path)) as c, c:
         c.execute('PRAGMA foreign_keys=OFF')
         c.execute("INSERT INTO task_history(task_id,kind,summary,created_at) VALUES(999,'note','legacy',1)")
@@ -290,6 +291,7 @@ class DraftStorage(unittest.TestCase):
       with closing(db.Database(path)) as store:
         self.assertEqual(store.all("SELECT sql FROM sqlite_master WHERE name LIKE '%screen_draft%' ORDER BY name"), ddl)
       with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        as_v75(path)
         self.assertEqual(downgrade_v74.main([str(path), '--yes']), 0)
         with closing(db.Database(path)) as store, store.tx() as c:
           c.execute("INSERT INTO principals(id,kind,display_name,status,created_at) VALUES(1,'agent','Iris','admitted',1)")
@@ -304,6 +306,7 @@ class DraftStorage(unittest.TestCase):
         backup.restore(snap, restored)
         with closing(db.Database(restored)) as store:
           self.assertEqual(store.one('SELECT text FROM screen_drafts')[0], 'private text')
+        as_v75(path)
         for opts in ([], ['--force'], ['--export', str(out)]):
           self.assertEqual(downgrade_v74.main([str(path), '--yes', *opts]), 2)
         self.assertEqual(downgrade_v74.main([str(path), '--yes', '--force', '--export', str(out)]), 0)
@@ -311,6 +314,6 @@ class DraftStorage(unittest.TestCase):
       self.assertEqual(export['screen_drafts'][0]['text'], 'private text')
       self.assertEqual(export['screen_draft_audit'][0]['outcome'], 'created')
       with closing(db.Database(path)) as store:
-        self.assertEqual(store._version(), 75)
+        self.assertEqual(store._version(), db.SCHEMA_VERSION)
         self.assertEqual(store.one('PRAGMA integrity_check')[0], 'ok')
         self.assertEqual(store.all('PRAGMA foreign_key_check'), [])

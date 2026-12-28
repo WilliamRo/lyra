@@ -4589,6 +4589,21 @@ class CalendarCliTests(Base):
                             'start_minute': 555, 'end_minute': 585}, retries=0)
     self.assertEqual(text.strip(), 'Conflict: 2026-01-01 Thursday 09:00-10:00 Busy')
 
+  def test_birthday_and_part_details(self):
+    req = self.client.request
+    self.invoke('create', '--kind', 'birthday', '--title', 'Birthday', '--date', '2028-02-29', '--important')
+    req.assert_called_with('POST', self.base + '/entries',
+                           dict(kind='birthday', title='Birthday', day_date='2028-02-29', important=True), retries=0)
+    self.invoke('update', '2', '--expected-version', '1', '--reason', 'Edit', '--parent-id', '3',
+                '--attachment-id', '5', '--attachment-id', '6', '--no-important', '--notes', 'a'*16384)
+    req.assert_called_with('PATCH', self.base + '/entries/2',
+                           dict(action='update', expected_version=1, reason='Edit', parent_id=3,
+                                attachment_ids=[5, 6], important=False, notes='a'*16384), retries=0)
+    self.invoke('update', '2', '--expected-version', '2', '--reason', 'Remove', '--no-parent', '--clear-attachments')
+    req.assert_called_with('PATCH', self.base + '/entries/2',
+                           dict(action='update', expected_version=2, reason='Remove', parent_id=None,
+                                attachment_ids=[]), retries=0)
+
   def test_create_event_and_errand_then_versioned_changes(self):
     req = self.client.request
     event = {'kind': 'event', 'title': 'Walk', 'timezone': 'UTC', 'day_date': '2026-01-01',

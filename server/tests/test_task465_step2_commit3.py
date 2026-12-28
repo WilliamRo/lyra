@@ -1,5 +1,6 @@
 """Commit 3 tests for Task #465 Step 2: 30+90 backup/restore matrices, 40-night simulation, Rules 4a-4d, release check & room."""
 
+from contextlib import closing
 import hashlib
 import itertools
 import json
@@ -109,7 +110,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
         snap = Path(res['backup'])
 
         # 1) Release check DB_PROBE must PASS on ALL 30 combinations!
-        ok, summary, reason = _run_probe(snap, 75, src_dir / 'avatars')
+        ok, summary, reason = _run_probe(snap, 76, src_dir / 'avatars')
         self.assertTrue(ok, (rstate, disk_state, has_bk, summary, reason))
 
         # Verify expected bucket!
@@ -124,7 +125,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
           self.assertEqual((res['files'], res['external_files'], len(res['missing_files'])), (0, 0, 1))
 
         # 2) Snapshot itself has mode='restored' (Claude Smaller Point 5)!
-        with sqlite3.connect(str(snap)) as sc:
+        with closing(sqlite3.connect(str(snap))) as sc:
           self.assertEqual(sc.execute('SELECT mode FROM external_store WHERE id=1').fetchone()[0], 'restored')
 
         # 3) Restore into a brand new directory with NO external storage!
@@ -139,7 +140,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
         else:
           self.assertEqual(len(r_res.get('missing_files', [])), 1)
 
-        with sqlite3.connect(str(dst_dir / 'lyra.db')) as rc_db:
+        with closing(sqlite3.connect(str(dst_dir / 'lyra.db'))) as rc_db:
           self.assertEqual(rc_db.execute('SELECT mode FROM external_store WHERE id=1').fetchone()[0], 'restored')
           self.assertIsNone(rc_db.execute("SELECT 1 FROM sqlite_master WHERE name='backup_external_files'").fetchone())
 
@@ -194,7 +195,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
 
         res = backup.backup(src_dir / 'lyra.db')
         snap = Path(res['backup'])
-        ok, summary, reason = _run_probe(snap, 75, src_dir / 'avatars')
+        ok, summary, reason = _run_probe(snap, 76, src_dir / 'avatars')
         self.assertTrue(ok, (rstate, d1, d2, has_bk, summary, reason))
         backup.restore(snap, dst_dir / 'lyra.db')
         # If EITHER attachment had a good live copy, BOTH restored cards MUST have intact local files!
@@ -337,7 +338,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
       with mock.patch.object(backup, '_snapshot', unlink_during_backup):
         res = backup.backup(src_dir / 'lyra.db')
       snap = Path(res['backup'])
-      ok, summary, reason = _run_probe(snap, 75, src_dir / 'avatars')
+      ok, summary, reason = _run_probe(snap, 76, src_dir / 'avatars')
       self.assertTrue(ok, (summary, reason))
       self.assertEqual(res['external_files'], 2)
       self.assertEqual(res['missing_files'], [])
@@ -369,7 +370,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
         snap = d_dir / 'backups' / f'snap-v{ver}.sqlite'
         backup.backup(db_p, out=snap)
         # Drop backup_external_files to faithfully replicate a snapshot made by schema 67-70 code!
-        with sqlite3.connect(str(snap)) as c:
+        with closing(sqlite3.connect(str(snap))) as c:
           c.execute('DROP TABLE IF EXISTS backup_external_files')
           c.commit()
         ok, summary, reason = _run_probe(snap, ver, d_dir / 'avatars')
@@ -398,7 +399,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
       self.assertEqual(summary['external_files'], 1)
 
       # Tamper remote_files state to 'copying' -> DB_PROBE MUST reject!
-      with sqlite3.connect(str(snap)) as c:
+      with closing(sqlite3.connect(str(snap))) as c:
         c.execute("UPDATE remote_files SET state='copying'")
         c.commit()
       ok_bad, _sum, reason_bad = _run_probe(snap, 71, d71 / 'avatars')

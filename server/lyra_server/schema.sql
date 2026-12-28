@@ -2233,15 +2233,15 @@ CREATE TABLE IF NOT EXISTS store_deletes (
 );
 -- External store v71 end
 
--- Calendar v74 begin
+-- Calendar v76 begin
 CREATE TABLE IF NOT EXISTS calendar_entries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  kind TEXT NOT NULL CHECK (kind IN ('event','errand')),
+  kind TEXT NOT NULL CHECK (kind IN ('event','errand','birthday')),
   scope TEXT NOT NULL CHECK (scope IN ('personal','lyra')),
   locked INTEGER NOT NULL CHECK (locked IN (0,1)),
   title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 160 AND trim(title)=title
     AND instr(title,char(0))=0 AND title NOT GLOB ('*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*')),
-  notes TEXT NOT NULL DEFAULT '' CHECK (length(notes)<=2000),
+  notes TEXT NOT NULL DEFAULT '' CHECK (length(notes)<=16384),
   day_date TEXT NOT NULL CHECK (date(day_date,'+0 days') IS day_date),
   start_minute INTEGER,
   end_minute INTEGER,
@@ -2266,10 +2266,16 @@ CREATE TABLE IF NOT EXISTS calendar_entries (
   version INTEGER NOT NULL DEFAULT 1 CHECK (version>=1),
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL,
+  important INTEGER NOT NULL DEFAULT 0 CHECK (important IN (0,1)),
+  important_owner_vetoed INTEGER NOT NULL DEFAULT 0 CHECK (important_owner_vetoed IN (0,1)),
+  parent_id INTEGER REFERENCES calendar_entries(id) ON DELETE SET NULL,
+  parent_review INTEGER NOT NULL DEFAULT 0 CHECK (parent_review IN (0,1)),
+  CHECK (important + important_owner_vetoed <= 1),
+  CHECK (parent_id IS NULL OR (kind='event' AND parent_id<>id)),
   CHECK ((kind='event' AND typeof(start_minute)='integer' AND typeof(end_minute)='integer'
           AND start_minute BETWEEN 0 AND 1439 AND end_minute BETWEEN start_minute+1 AND 1440
           AND typeof(start_at)='real' AND typeof(end_at)='real' AND end_at>start_at)
-      OR (kind='errand' AND start_minute IS NULL AND end_minute IS NULL AND start_at IS NULL AND end_at IS NULL))
+      OR (kind IN ('errand','birthday') AND start_minute IS NULL AND end_minute IS NULL AND start_at IS NULL AND end_at IS NULL))
 );
 CREATE INDEX IF NOT EXISTS ix_calendar_day ON calendar_entries(day_date, start_minute, id);
 CREATE INDEX IF NOT EXISTS ix_calendar_start ON calendar_entries(start_at, id);
@@ -2277,6 +2283,18 @@ CREATE INDEX IF NOT EXISTS ix_calendar_end ON calendar_entries(end_at);
 CREATE INDEX IF NOT EXISTS ix_calendar_open_errands ON calendar_entries(day_date, id)
   WHERE kind='errand' AND status='open';
 
+CREATE INDEX IF NOT EXISTS ix_calendar_parent ON calendar_entries(parent_id, status, start_at);
+CREATE TABLE IF NOT EXISTS calendar_entry_attachments (
+  entry_id INTEGER NOT NULL REFERENCES calendar_entries(id) ON DELETE CASCADE,
+  attachment_id INTEGER NOT NULL REFERENCES attachments(id),
+  added_by INTEGER NOT NULL REFERENCES principals(id),
+  added_at REAL NOT NULL,
+  PRIMARY KEY (entry_id, attachment_id)
+);
+CREATE INDEX IF NOT EXISTS ix_calendar_attachment ON calendar_entry_attachments(attachment_id);
+
+-- Calendar v76 end
+-- Calendar v74 history
 CREATE TABLE IF NOT EXISTS calendar_entry_history (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   entry_id INTEGER NOT NULL REFERENCES calendar_entries(id) ON DELETE CASCADE,

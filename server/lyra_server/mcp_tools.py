@@ -509,7 +509,8 @@ _WIDGET_READ_TOOLS = (
 _CALENDAR_DAY = {'type': 'string', 'pattern': '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'}
 _CALENDAR_ZONE = {'type': 'string', 'minLength': 1, 'maxLength': 128, 'description': 'IANA timezone'}
 _CALENDAR_TIME = {'day_date', 'start_minute', 'end_minute', 'timezone'}
-_CALENDAR_DETAIL = {'title', 'notes', 'source_message_id', 'source_conversation_id', 'source_task_id'}
+_CALENDAR_DETAIL = {'title', 'notes', 'important', 'attachment_ids', 'parent_id',
+                     'source_message_id', 'source_conversation_id', 'source_task_id'}
 _CALENDAR_CHANGE = {'entry_id', 'expected_version', 'reason'}
 _CALENDAR_FIELDS = {
   'list': {'from', 'to', 'tz'},
@@ -541,17 +542,20 @@ MCP_TOOLS = (
   *_ATRIUM_TOOLS,
   _tool_schema(
     'calendar',
-    'Senators and Consuls only. List shared events and errands by inclusive local dates (from, to, tz), '
+    'Senators and Consuls only. List shared events, birthdays and errands by inclusive local dates (from, to, tz), '
     'check free_busy, or preview conflicts for a time range. Private events show only Busy. '
     'To create, give kind, title, day_date and timezone. Events also need start_minute and end_minute '
-    'since local midnight. Get and history use entry_id. Changes require entry_id and expected_version. '
+    'since local midnight. Birthdays repeat annually. Use parent_id for a timed part. '
+    'attachment_ids replaces the file list. Get and history use entry_id. Changes require entry_id and expected_version. '
     'Give a reason for update, move or cancel. Review conflicts before rescheduling.',
     ('action',), action={'type': 'string', 'enum': list(_CALENDAR_FIELDS)},
     **{'from': _CALENDAR_DAY, 'to': _CALENDAR_DAY, 'tz': _CALENDAR_ZONE},
     entry_id=_pos_int_schema(), expected_version=_pos_int_schema(),
-    kind={'type': 'string', 'enum': ['event', 'errand']},
+    kind={'type': 'string', 'enum': ['event', 'errand', 'birthday']},
+    important={'type': 'boolean'}, parent_id={'type': ['integer', 'null'], 'minimum': 1},
+    attachment_ids={'type': 'array', 'items': _pos_int_schema(), 'uniqueItems': True},
     title={'type': 'string', 'minLength': 1, 'maxLength': 160},
-    notes={'type': 'string', 'maxLength': 2000}, reason={'type': 'string', 'maxLength': 240},
+    notes={'type': 'string', 'maxLength': 16384}, reason={'type': 'string', 'maxLength': 240},
     day_date=_CALENDAR_DAY, timezone=_CALENDAR_ZONE,
     start_minute={'type': 'integer', 'minimum': 0, 'maximum': 1439},
     end_minute={'type': 'integer', 'minimum': 1, 'maximum': 1440},

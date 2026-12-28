@@ -302,6 +302,7 @@ class AttachmentMixin:
           count, used = c.execute(
             'SELECT count(*), coalesce(sum(size_bytes), 0) FROM attachments a WHERE uploader_id=? '
             'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) '
+            'AND NOT EXISTS (SELECT 1 FROM calendar_entry_attachments ca WHERE ca.attachment_id=a.id) '
             'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)',
             (uploader['id'],)).fetchone()
           if count >= SHELL_PENDING_FILES or used + len(data) > SHELL_PENDING_BYTES:
@@ -364,6 +365,18 @@ class AttachmentMixin:
       owner_dm = row['conversation_kind'] == 'agent_guest' and viewer['kind'] == 'owner'
       allowed = (self._can_chat(self.db.conn, cid, viewer)
                  or self._can_observe(self.db.conn, viewer, row['conversation_kind'], include_all or owner_dm))
+    # A Calendar grant is independent of chat membership. A bound upload
+    # is no longer a draft, even if the viewer originally uploaded it.
+    if cid is None or not allowed:
+      links = self.db.one(
+        'SELECT count(*), max(e.locked=0 AND coalesce(p.locked,0)=0) '
+        'FROM calendar_entry_attachments ca JOIN calendar_entries e ON e.id=ca.entry_id '
+        'LEFT JOIN calendar_entries p ON p.id=e.parent_id WHERE ca.attachment_id=?', (aid,))
+      if links[0]:
+        from .calendar import calendar_allowed
+        live = self.db.one('SELECT * FROM principals WHERE id=?', (viewer['id'],))
+        allowed = (calendar_allowed(live) and live['kind'] == viewer['kind']
+                   and (live['kind'] == 'owner' or links[1]))
     if cid is None and allowed and viewer['kind'] == 'guest':
       staged = self.db.one('SELECT conversation_id FROM guest_upload_chats WHERE attachment_id=?', (aid,))
       allowed = staged and self._can_chat(self.db.conn, staged[0], viewer)
@@ -502,6 +515,8 @@ class AttachmentMixin:
         raise ApiError(403, 'attachment_forbidden', 'attachment has no assigned chat')
       if staged and not c.execute('SELECT 1 FROM messages WHERE id=? AND conversation_id=?', (mid, staged[0])).fetchone():
         raise ApiError(403, 'attachment_forbidden', 'attachment belongs to another chat')
+      if c.execute('SELECT 1 FROM calendar_entry_attachments WHERE attachment_id=?', (aid,)).fetchone():
+        raise ApiError(409, 'attachment_in_use', 'This file is already in use')
       if c.execute('SELECT 1 FROM message_attachments WHERE attachment_id=?', (aid,)).fetchone():
         raise ApiError(409, 'attachment_in_use', 'attachment already belongs to a message')
       if c.execute('SELECT 1 FROM widget_attachments WHERE attachment_id=? LIMIT 1', (aid,)).fetchone():
@@ -561,6 +576,7 @@ class AttachmentMixin:
   def sweep_orphan_attachments(self, c, now):
     rows = c.execute('SELECT id, storage_relpath FROM attachments a WHERE created_at < ? '
                      'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) '
+                     'AND NOT EXISTS (SELECT 1 FROM calendar_entry_attachments ca WHERE ca.attachment_id=a.id) '
                      'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)',
                      (now - self.settings.orphan_attachment_ttl_sec,)).fetchall()
     for row in rows:

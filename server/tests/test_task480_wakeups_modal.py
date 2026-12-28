@@ -36,7 +36,7 @@ class Task480BackendPolishTests(WakeupBase):
     return [{'id': r['id'], 'type': r['type'], 'payload': json.loads(r['payload'])} for r in rows]
 
   def test_schema_stays_71(self):
-    self.assertEqual(SCHEMA_VERSION, 75)
+    self.assertEqual(SCHEMA_VERSION, 76)
 
   def test_wakeup_sse_owner_only_content_free_and_all_transitions(self):
     # 0. Audience check: strictly Owner-only; Consul, regular agent, and Guest are rejected.

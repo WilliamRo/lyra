@@ -216,13 +216,28 @@ class McpReadAllTests(unittest.TestCase):
         self.assertEqual(self._err('calendar', dict(fields, **source))['status'], 422)
     self.assertFalse(self._ok('calendar', {'action': 'list', 'from': fields['day_date']})['entries'])
 
+  def test_calendar_annual_entries_parts_and_previews(self):
+    self._appoint()
+    base = dict(action='create', title='Review', day_date='2032-01-01', important=True, attachment_ids=[])
+    b = self._ok('calendar', dict(base, kind='birthday'))['entry']
+    self.assertEqual((b['important'], b['kind'], b['start_at']), (1, 'birthday', None))
+    event = self._ok('calendar', dict(base, start_minute=600, end_minute=720))['entry']
+    child = self._ok('calendar', dict(base, parent_id=event['id'], start_minute=660, end_minute=700,
+                                       notes='x'*16384))['entry']
+    self.assertEqual(child['parent_id'], event['id'])
+    result = self._ok('calendar', {'action': 'list', 'from': '2032-01-01'})
+    self.assertFalse(any('notes' in entry for entry in result['entries']))
+    self.assertEqual(sum(row['child_count'] for row in result['entries']), 1)
+
   def test_calendar_collaborative_actions_and_version_conflicts(self):
     self._appoint()
     entry = self._ok('calendar', dict(action='create', kind='event', title='Review', day_date='2032-01-01',
                                      timezone='UTC', start_minute=600, end_minute=660))['entry']
     self.assertEqual((entry['locked'], entry['scope'], entry['weekday']), (0, 'lyra', 'Thursday'))
     eid = entry['id']
-    self.assertEqual(self._ok('calendar', dict(action='get', entry_id=eid))['entry'], entry)
+    detail = self._ok('calendar', dict(action='get', entry_id=eid))['entry']
+    self.assertEqual(detail.pop('history')[0]['action'], 'create')
+    self.assertEqual(detail, dict(entry, children=[], attachments=[]))
     for fields in (dict(action='move', day_date='2032-01-02'), dict(action='update', title='New title'),
                    dict(action='cancel')):
       self.assertEqual(self._err('calendar', dict(fields, entry_id=eid, expected_version=1))['status'], 422)
@@ -324,7 +339,7 @@ class McpReadAllTests(unittest.TestCase):
     self.assertNotIn('memory_sync_hint', self._ok('get_pending_messages'))
 
   def test_schema_v33_migration_and_backup_allowlist(self):
-    self.assertEqual(SCHEMA_VERSION, 75)
+    self.assertEqual(SCHEMA_VERSION, 76)
     self.assertIn('mcp_read_all_audit', backup.TABLES)
     cols = {r[1] for r in self.app.db.conn.execute('PRAGMA table_info(principals)')}
     self.assertTrue({'mcp_read_all', 'mcp_read_all_granted_at', 'mcp_read_all_granted_by'} <= cols)
@@ -339,7 +354,7 @@ class McpReadAllTests(unittest.TestCase):
     conn.close()
     db = Database(path)
     try:
-      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '75')
+      self.assertEqual(db.one("SELECT value FROM meta WHERE key='schema_version'")[0], '76')
       self.assertIsNotNone(db.one("SELECT name FROM sqlite_master WHERE name='mcp_read_all_audit'"))
     finally:
       db.close()

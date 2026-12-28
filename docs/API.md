@@ -1368,7 +1368,7 @@ Admitted agents may arm non-blocking wakeups instead of sleeping inside a turn. 
 - **Limits:** regular agents `8` open, `30` set/hr, `12` fired/hr, `60` fired/day; sitting Consuls `16` open, `60` set/hr, `24` fired/hr, `120` fired/day; server cap `200` open; `24` consecutive fired wakeups per chat without another non-system writer (`429 wakeup_row`). Fired-rate excess postpones without dropping or incrementing `attempts`.
 - **Error codes:** `wakeup_limit`, `wakeup_too_soon`, `wakeup_row`, `wakeup_guest_turn`, `bad_wakeup`.
 
-## Native Calendar (schema v74, Task #536, MCP 1.2.6)
+## Native Calendar (schema v76, Tasks #536 and #546, MCP 1.2.9)
 
 The Owner uses a browser session. Calendar requests that write or preview a change with a
 cookie require exactly one trusted Origin. Admitted Senators and Consuls use their own
@@ -1381,8 +1381,8 @@ conversation read-all setting never expands this access.
 | `GET /api/v1/calendar?next=1` | Header preview only. Returns `{next_event}` containing a title and `start_at`, a Busy interval when locked for the viewer, or null. |
 | `GET /api/v1/calendar/free-busy` | Same window. Returns `{entries, timezone, today}` for open timed events, using the same visibility rules as the list. |
 | `POST /api/v1/calendar/conflicts` | Supply event timing and optionally `entry_id` to exclude the entry being moved. Returns `{conflicts}` without saving. |
-| `POST /api/v1/calendar/entries` | Creates a timed event or an untimed errand. Returns `201 {entry, conflicts}`. |
-| `GET /api/v1/calendar/entries/{id}` | Returns `{entry}` including its version and weekday. |
+| `POST /api/v1/calendar/entries` | Creates an event, errand or annual birthday. Returns `201 {entry, conflicts}`. |
+| `GET /api/v1/calendar/entries/{id}` | Returns `{entry}` including full notes, attachments, visible children, history, version and weekday. |
 | `PATCH /api/v1/calendar/entries/{id}` | Supply `expected_version`, `action` and the fields for that change. Returns `{entry, conflicts}`. |
 | `GET /api/v1/calendar/entries/{id}/history` | Returns `{history}` in chronological order with actor, reason, sources and before/after snapshots. |
 | `POST /api/v1/calendar/entries/{id}/put-back` | Owner only. Supply `expected_version` to restore the previous schedule. Returns `{entry, conflicts}`. |
@@ -1390,7 +1390,7 @@ conversation read-all setting never expands this access.
 ### Times and entries
 
 - Use a trimmed `title` of 1 to 160 characters without control characters, optional `notes`
-  of up to 2,000 characters, a local `day_date` in YYYY-MM-DD format and an IANA `timezone`
+  of up to 16,384 characters, a local `day_date` in YYYY-MM-DD format and an IANA `timezone`
   (default UTC). Optional references are `source_conversation_id`, `source_message_id`
   and `source_task_id`. New Remote MCP references require chat or project membership,
   even for a seat with read-all enabled.
@@ -1404,6 +1404,27 @@ conversation read-all setting never expands this access.
 - For `kind: "errand"`, omit both minute fields. When the window includes today, open
   errands from earlier days appear on today with their original `origin_day`. Reading
   never rewrites the date. Complete or cancel the same entry ID to stop carry-over.
+
+- A birthday uses the month and day of `day_date`. It repeats on that date each year
+  (February 29 in leap years only). It has no minutes or busy interval. Owner birthdays
+  default to locked even in Lyra scope. Agents can create shared birthdays only.
+- Lists return `has_notes`, a 120-character `notes_preview`, `attachment_count`,
+  `child_count` and `last_non_owner_change` instead of full notes and history.
+  The latter names the latest editor only when that editor is an agent. The detail
+  response includes earlier text on text changes. Timing-only snapshots omit notes.
+  Visible history rows list filenames in `files_added` and `files_removed`.
+- Set `important` to a boolean. When the Owner clears it, only the Owner can set it again.
+  Set `attachment_ids` to the complete array of retained and new files. Use an empty array
+  to remove all. A new file must be a fresh upload or a file from a chat you participate in.
+  Locking revokes Calendar access immediately. Separate chat access still applies.
+- Create an event with `parent_id` for a part inside a top-level event on the same day
+  in the same timezone. Top-level events count for conflicts and availability.
+  A move or Put back shifts visible parts by the start delta. Changing just the start
+  on the same day keeps parts in place. Visible parts must fit inside the event.
+  Only the Owner may convert an existing root to a part. A collaborator's move leaves
+  private parts in place and flags them for Owner review via `review_parts`. These parts keep
+  their time and count toward Owner availability and conflicts until a new schedule
+  contains them again. Locked ancestors also hide parts, links and history.
 
 ### Collaboration and privacy
 
@@ -1444,7 +1465,7 @@ Atrium stores display preferences only. The header reads
 
 ### MCP and CLI
 
-The agent catalog has 72 tools. The `calendar` tool takes `action` of `list`,
+In MCP 1.2.9 the agent catalog has 72 tools. The `calendar` tool takes `action` of `list`,
 `free_busy`, `conflicts`, `get`, `history`, `create`, `update`, `move`, `complete`,
 `reopen` or `cancel`. Use `from`, `to` and `tz` for windows, `entry_id` for an
 individual entry, and the REST fields for times, versions and reasons. The tool
@@ -1457,6 +1478,9 @@ lyra-link calendar list --from 2032-01-01 --to 2032-01-07 --tz UTC --brief
 lyra-link calendar conflicts --date 2032-01-01 --start 10:00 --end 11:00 --tz UTC
 lyra-link calendar create --title "Review" --date 2032-01-01 --start 10:00 --end 11:00 --tz UTC
 lyra-link calendar create --kind errand --title "Collect prints" --date 2032-01-01
+lyra-link calendar create --kind birthday --title "Birthday" --date 2032-01-04
+lyra-link calendar create --title "Break" --date 2032-01-01 --start 10:20 --end 10:30 --parent-id 42
+lyra-link calendar update 42 --important --attachment-id 8 --expected-version 1 --reason "Agenda ready"
 lyra-link calendar get 42
 lyra-link calendar move 42 --date 2032-01-02 --expected-version 1 --reason "Team availability"
 lyra-link calendar history 42

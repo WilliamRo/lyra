@@ -2301,10 +2301,18 @@ def calendar_commands(sub):
     if op == 'conflicts':
       p.add_argument('--id', dest='entry_id', type=int, help='exclude this entry while previewing a move')
     if op == 'create':
-      p.add_argument('--kind', choices=('event', 'errand'), default='event')
+      p.add_argument('--kind', choices=('event', 'errand', 'birthday'), default='event')
     if op in ('create', 'update'):
       p.add_argument('--title', required=op == 'create')
       p.add_argument('--notes')
+      p.add_argument('--important', action=argparse.BooleanOptionalAction, default=None)
+      parent = p.add_mutually_exclusive_group()
+      parent.add_argument('--parent-id', type=int)
+      parent.add_argument('--no-parent', action='store_true')
+      files = p.add_mutually_exclusive_group()
+      files.add_argument('--attachment-id', dest='attachment_ids', action='append', type=int,
+                         help='repeat to replace the attached file list')
+      files.add_argument('--clear-attachments', dest='attachment_ids', action='store_const', const=[])
       for key in ('conversation', 'message', 'task'):
         p.add_argument('--source-' + key, dest=f'source_{key}_id', type=int)
     if change:
@@ -2327,6 +2335,10 @@ def _calendar_brief(result):
       bits.append('Busy')
     else:
       bits.append(row['title'])
+      if row.get('kind') == 'birthday':
+        bits.append('(birthday)')
+      if row.get('important'):
+        bits.append('(important)')
       if 'id' in row:
         bits.append(f"#{row['id']}")
       if 'version' in row:
@@ -2349,9 +2361,12 @@ def calendar_command(a):
   elif a.action in ('get', 'history'):
     result = client.calendar_get(a.entry_id, history=a.action == 'history')
   else:
-    fields = ('kind', 'title', 'notes', 'day_date', 'timezone', 'reason', 'expected_version',
+    fields = ('kind', 'title', 'notes', 'important', 'parent_id', 'attachment_ids',
+              'day_date', 'timezone', 'reason', 'expected_version',
               'source_conversation_id', 'source_message_id', 'source_task_id')
     payload = {k: getattr(a, k) for k in fields if getattr(a, k, None) is not None}
+    if getattr(a, 'no_parent', False):
+      payload['parent_id'] = None
     for key in ('start', 'end'):
       if getattr(a, key, None) is not None:
         payload[key + '_minute'] = _calendar_minute(getattr(a, key), end=key == 'end')
@@ -2362,7 +2377,7 @@ def calendar_command(a):
     elif a.action == 'create':
       if a.kind == 'event' and (a.start is None or a.end is None):
         raise ValueError('events require --start and --end')
-      if a.kind == 'errand' and (a.start is not None or a.end is not None):
+      if a.kind != 'event' and (a.start is not None or a.end is not None):
         raise ValueError('errands do not have --start or --end')
       result = client.calendar_create(payload)
     else:

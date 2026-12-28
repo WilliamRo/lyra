@@ -356,6 +356,7 @@ class GuestAtriumIsolationAndAclTests(GuestAtriumBase):
 class GuestAtriumSchemaBackupDowngradeTests(GuestAtriumBase):
   def _to_v69(self, path):
     with redirect_stdout(io.StringIO()):
+      self.assertEqual(load_script('downgrade_v75').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v74').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v73').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v72').main([str(path), '--yes']), 0)
@@ -377,7 +378,7 @@ class GuestAtriumSchemaBackupDowngradeTests(GuestAtriumBase):
     )
 
   def test_schema_v69_backup_restore_and_downgrade_v68_safety(self):
-    self.assertEqual(SCHEMA_VERSION, 75)
+    self.assertEqual(SCHEMA_VERSION, 76)
     self.assertIn('guest_atrium_items', backup.TABLES)
     self.assertIn('guest_atrium_state', backup.TABLES)
     script = TESTS.parents[1] / 'scripts/downgrade_v68.py'
@@ -426,9 +427,10 @@ class GuestAtriumSchemaBackupDowngradeTests(GuestAtriumBase):
           down_shape = self._shape(raw)
         self.assertEqual(self._run_downgrade(empty, '--yes')[0], 2)  # already v68
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self._shape(db.conn)), (75, 75, current))
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self._shape(db.conn)), (76, 76, current))
           db._migrate_v69(), db._migrate_v70(), db._migrate_v71(), db._migrate_v72(), db._migrate_v73(), db._migrate_v74()
-          db._migrate_v75()  # idempotent
+          db._migrate_v75()
+          db._migrate_v76()  # idempotent
           self.assertEqual(self._shape(db.conn), current)
 
       with closing(Database(fixture)):
@@ -466,7 +468,7 @@ class GuestAtriumSchemaBackupDowngradeTests(GuestAtriumBase):
 
       # Re-upgrade downgraded DB back to v71 cleanly (empty Guest Atrium, healthy integrity).
       with closing(Database(copy)) as db:
-        self.assertEqual((db._version(), self._shape(db.conn)), (75, current))
+        self.assertEqual((db._version(), self._shape(db.conn)), (76, current))
         self.assertEqual(db.one('SELECT COUNT(*) FROM guest_atrium_items')[0], 0)
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
 

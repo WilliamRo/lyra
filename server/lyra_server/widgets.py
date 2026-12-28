@@ -1526,6 +1526,8 @@ class WidgetsMixin:
       ).fetchone()
 
       is_pending = (not already_here) and (msg_row is None) and (not wid_rows)
+      if is_pending and c.execute('SELECT 1 FROM calendar_entry_attachments WHERE attachment_id=?', (aid,)).fetchone():
+        raise ApiError(403, 'attachment_forbidden', 'attachment is not available for this widget')
       bind_denied = 'attachment is not available for this widget'
       if not already_here:
         if msg_row is not None:

@@ -14,7 +14,7 @@ import test_task536_calendar_e2e as t536  # noqa: E402  (module import: its Test
 from test_task536_navigation import native  # noqa: E402
 
 NAME, PATH, ROOT, node = t536.NAME, t536.PATH, t536.ROOT, t536.node
-LISTED = "[...document.querySelectorAll('.cal-panel .er1')].map(e => [e.querySelector('.tx').firstChild.textContent, e.getAttribute('aria-checked') === 'true'])"
+LISTED = "[...document.querySelectorAll('.cal-panel .er1')].map(e => [e.nextElementSibling.querySelector('.tx').firstChild.textContent, e.getAttribute('aria-checked') === 'true'])"
 TOAST = "document.querySelector('.cal-toast')?.textContent"
 # Every request for the calendar waits this long before it leaves, or never arrives.
 LATER = """((ms) => { const real = window.__real ||= window.fetch; window.fetch = async function (path, o) {
@@ -65,8 +65,8 @@ class CalendarPhoneE2E(unittest.TestCase):
     self.press(c, '.cal-day.is-today .cal-head')
     c.wait_for(f'{LISTED}.length === 4', timeout=6)
     old = self.today - timedelta(days=9)
-    self.assertEqual(c.eval(f"{node('.cal-panel .er1 small')}.textContent"), f'since {old.day} {old:%b}')
-    points = c.eval("[...document.querySelectorAll('.cal-panel .er1')].map(e => { const r = e.getBoundingClientRect(); return [r.left + 40, r.top + r.height / 2]; })")
+    self.assertEqual(c.eval(f"{node('.cal-panel .er-open small')}.textContent"), f'since {old.day} {old:%b}')
+    points = c.eval("[...document.querySelectorAll('.cal-panel .er1')].map(e => { const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })")
     c.eval(f'{LATER}(300)')
     for n in (0, 1, 3):
       c.tap(*points[n])

@@ -366,6 +366,8 @@ class LargeFilesMixin:
       if not is_large_row(row):
         raise ApiError(422, 'not_removable', 'only files sent as large files can be removed')
       sent = c.execute('SELECT message_id FROM message_attachments WHERE attachment_id=?', (aid,)).fetchone()
+      if c.execute('SELECT 1 FROM calendar_entry_attachments WHERE attachment_id=?', (aid,)).fetchone():
+        raise ApiError(409, 'attachment_in_use', 'This file is in use')
       if sent and unsent_only:
         raise ApiError(409, 'attachment_in_use', 'this file has already been sent')
       if not sent:

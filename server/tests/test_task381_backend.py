@@ -75,7 +75,7 @@ class _Task381Base(_GuestFederationBase):
 
 class Task381SchemaBackupDowngradeTests(_Task381Base):
   def test_schema_v57_backup_cancel_trigger_cascade_and_downgrade_v56(self):
-    self.assertEqual(SCHEMA_VERSION, 75)
+    self.assertEqual(SCHEMA_VERSION, 76)
     self.assertIn('widget_names', backup.TABLES)
     self.assertEqual(backup.TABLES.index('widget_names'), backup.TABLES.index('widget_attachments') + 1)
     self.assertLess(backup.TABLES.index('widget_states'), backup.TABLES.index('widget_names'))
@@ -104,11 +104,12 @@ class Task381SchemaBackupDowngradeTests(_Task381Base):
         self.assertNotIn('widget_names', tables)
         self.assertEqual(raw.execute('PRAGMA user_version').fetchone()[0], 56)
       with closing(Database(v56_db)) as upgraded:
-        self.assertEqual(upgraded._version(), 75)
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 75)
+        self.assertEqual(upgraded._version(), 76)
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 76)
         self.assertEqual(upgraded.all('PRAGMA foreign_key_check'), [])
 
       # Empty v58 DB steps down cleanly v58 -> v57 -> v56 without requiring --force.
+      self.assertEqual(load_script('downgrade_v75').main([str(v56_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v74').main([str(v56_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v73').main([str(v56_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v72').main([str(v56_db), '--yes']), 0)
@@ -136,6 +137,7 @@ class Task381SchemaBackupDowngradeTests(_Task381Base):
       counts = backup.backup(self.settings.db_path, snap)['rows']
       self.assertEqual(counts['widget_names'], 2)
       self.assertEqual(backup.restore(snap, copy)['rows'], counts)
+      self.assertEqual(load_script('downgrade_v75').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v74').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v73').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v72').main([str(copy), '--yes']), 0)
@@ -233,8 +235,8 @@ class Task381SchemaBackupDowngradeTests(_Task381Base):
       # (d) Idempotent re-upgrade v56 -> v57 (twice).
       for _ in range(2):
         with closing(Database(copy)) as reopened:
-          self.assertEqual(reopened._version(), 75)
-          self.assertEqual(reopened.one('PRAGMA user_version')[0], 75)
+          self.assertEqual(reopened._version(), 76)
+          self.assertEqual(reopened.one('PRAGMA user_version')[0], 76)
           self.assertEqual(reopened.all('PRAGMA foreign_key_check'), [])
           self.assertEqual(reopened.one('SELECT COUNT(*) FROM widget_names')[0], 0)
 

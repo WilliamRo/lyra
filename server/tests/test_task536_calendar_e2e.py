@@ -170,8 +170,8 @@ class CalendarChangesE2E(unittest.TestCase):
     c = self.board(phone=True)
     self.press(c, '.cal-day.is-today .cal-head')
     carry = f'.cal-panel .er1[data-id="{eid}"]'
-    c.wait_for(f"!!{node(carry + ' small')}", timeout=6)
-    self.assertIn('since', c.eval(f"{node(carry + ' small')}.textContent").lower())
+    c.wait_for(f"!!{node(carry + ' + .er-open small')}", timeout=6)
+    self.assertIn('since', c.eval(f"{node(carry + ' + .er-open small')}.textContent").lower())
     self.assertEqual(c.eval(f"{node(carry)}.getAttribute('aria-checked')"), 'false')
     self.press(c, carry)
     c.wait_for(f"!{node('.cal-day.is-today .cal-head .er')}", timeout=6)
@@ -185,7 +185,7 @@ class CalendarChangesE2E(unittest.TestCase):
     self.ime(c, field, '打印')
     t258._key(c, 'Enter', 'Enter', 13)
     row = '.cal-panel li:nth-last-child(2) .er1'
-    c.wait_for(f"{node(row)}?.textContent.includes('打印')", timeout=6)
+    c.wait_for(f"{node(row)}?.nextElementSibling.textContent.includes('打印')", timeout=6)
     errands = self.home.owner.call('GET', self.window)['errands_today']
     self.assertEqual([(r['title'], r['scope'], r['locked']) for r in errands], [('打印', 'personal', 1)])
     self.assertEqual(c.eval('__errs'), [])

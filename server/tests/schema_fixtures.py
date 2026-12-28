@@ -3,10 +3,28 @@ from contextlib import closing
 import sqlite3
 
 
-def as_v74(path):
+SCHEMA_V75 = 75
+SCHEMA_V76 = 76
+
+
+def as_v75(path):
+  from pathlib import Path
+  import importlib.util
+  spec = importlib.util.spec_from_file_location('downgrade_v75', Path(__file__).resolve().parents[2] / 'scripts' / 'downgrade_v75.py')
+  tool = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(tool)
   with closing(sqlite3.connect(path)) as c, c:
-    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '75':
-      raise AssertionError('fixture must be schema 75')
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != str(SCHEMA_V76):
+      raise AssertionError(f'fixture must be schema {SCHEMA_V76}')
+    c.execute('BEGIN')
+    tool.revert(c)
+
+
+def as_v74(path):
+  as_v75(path)
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != str(SCHEMA_V75):
+      raise AssertionError(f'fixture must be schema {SCHEMA_V75}')
     c.execute('BEGIN')
     if c.execute('SELECT 1 FROM screen_drafts UNION ALL SELECT 1 FROM screen_draft_audit LIMIT 1').fetchone():
       raise AssertionError('unexpected v75 draft data')
@@ -17,6 +35,10 @@ def as_v74(path):
 
 
 def as_v73(path):
+  with closing(sqlite3.connect(path)) as c:
+    if c.execute("SELECT 1 FROM calendar_entries UNION ALL SELECT 1 FROM calendar_entry_history "
+                 "UNION ALL SELECT 1 FROM meta WHERE key='atrium_native_calendar' LIMIT 1").fetchone():
+      raise AssertionError('unexpected calendar data')
   as_v74(path)
   with closing(sqlite3.connect(path)) as c, c:
     if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != '74':

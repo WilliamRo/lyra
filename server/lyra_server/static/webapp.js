@@ -26,13 +26,19 @@
     location.reload();   // Re-enter the *same* route with the current cookie and CSP.
   }
 
-  async function api(method, url, body, signal, extra) {
+  async function api(method, url, body, signalOrHeaders, extra) {
     if (leaving || (app && LyraBrand.authEpoch() !== epoch)) {
       reset();
       throw new DOMException('Session changed', 'AbortError');
     }
-    const options = { method, credentials: 'same-origin', signal: extra ? extra.signal : signal };
-    if (body !== undefined) {
+    // Calendar passes upload headers as the fourth argument. Keep the file
+    // intact and apply the same session checks as for JSON requests.
+    const file = body instanceof File;
+    const options = { method, credentials: 'same-origin', signal: extra ? extra.signal : file ? undefined : signalOrHeaders };
+    if (file) {
+      options.headers = signalOrHeaders;
+      options.body = body;
+    } else if (body !== undefined) {
       options.headers = { 'Content-Type': 'application/json' };
       options.body = JSON.stringify(body);
     }

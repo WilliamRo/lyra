@@ -659,6 +659,7 @@ class ExternalStoreMixin:
         'JOIN message_attachments ma ON ma.attachment_id=a.id '
         'LEFT JOIN remote_files rf ON rf.sha256=a.sha256 '
         "WHERE a.removed_at IS NULL AND a.storage_relpath LIKE '%.bin' AND a.size_bytes > ? "
+        'AND NOT EXISTS (SELECT 1 FROM calendar_entry_attachments ca WHERE ca.attachment_id=a.id) '
         'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id) '
         "AND (rf.state IS NULL OR rf.state = 'copying')",
         (move_over,),
@@ -3041,6 +3042,7 @@ class ExternalStoreMixin:
       'JOIN messages m ON m.id=ma.message_id '
       "JOIN remote_files rf ON rf.sha256=a.sha256 AND rf.state='moved' "
       "WHERE a.removed_at IS NULL AND a.storage_relpath LIKE '%.bin' "
+      'AND NOT EXISTS (SELECT 1 FROM calendar_entry_attachments ca WHERE ca.attachment_id=a.id) '
       'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id) '
       'ORDER BY m.created_at ASC, a.id ASC'
     )
@@ -3149,6 +3151,7 @@ class ExternalStoreMixin:
           'JOIN message_attachments ma ON ma.attachment_id=a.id '
           'JOIN messages m ON m.id=ma.message_id '
           "WHERE a.sha256=? AND a.removed_at IS NULL AND a.storage_relpath LIKE '%.bin' AND m.created_at <= ? "
+          'AND NOT EXISTS (SELECT 1 FROM calendar_entry_attachments ca WHERE ca.attachment_id=a.id) '
           'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)',
           (sha, moved_at),
         )]
@@ -3174,6 +3177,7 @@ class ExternalStoreMixin:
       'JOIN message_attachments ma ON ma.attachment_id=a.id '
       'LEFT JOIN remote_files rf ON rf.sha256=a.sha256 '
       "WHERE a.removed_at IS NULL AND a.storage_relpath LIKE '%.bin' "
+      'AND NOT EXISTS (SELECT 1 FROM calendar_entry_attachments ca WHERE ca.attachment_id=a.id) '
       'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id) '
       "AND ((rf.state = 'copying') OR (rf.state IS NULL AND a.size_bytes > ?)) "
       "ORDER BY CASE WHEN rf.state='copying' THEN 0 ELSE 1 END, a.created_at ASC, a.id ASC",

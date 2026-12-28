@@ -314,6 +314,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       orphan_row = c.execute("""
         SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM attachments a
         WHERE NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id)
+          AND NOT EXISTS (SELECT 1 FROM calendar_entry_attachments ca WHERE ca.attachment_id=a.id)
           AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)
       """).fetchone()
     total_bytes = db_bytes + att_bytes + thumbs_bytes + bk_bytes + cache_bytes
@@ -368,6 +369,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
         rows = c.execute(
           'SELECT id, storage_relpath FROM attachments a WHERE created_at < ? '
           'AND NOT EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=a.id) '
+          'AND NOT EXISTS (SELECT 1 FROM calendar_entry_attachments ca WHERE ca.attachment_id=a.id) '
           'AND NOT EXISTS (SELECT 1 FROM widget_attachments wa WHERE wa.attachment_id=a.id)',
           (cutoff,),
         ).fetchall()

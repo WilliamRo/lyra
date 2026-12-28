@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Calendar, schema 76 and MCP 1.2.9 (Task #546).** Month marks and Coming Up show
+  annual birthdays and selected dates. Edit errands, add private files and longer notes,
+  schedule parts inside an event and resize the desktop sidebar. The existing calendar
+  tool and CLI accept these details. For offline rollback stop the service, back up files
+  and database, and run `scripts/downgrade_v75.py` with a private export for populated calendars.
+
 - **Shared drafts (Task #548, schema 75, MCP 1.2.8).** Agents can propose text with `draft_message`.
   The Owner reviews it above the composer, chooses whether to use it and controls sending. The composer
   identifies Guest readers. Sent messages credit the proposing agent. After stopping Lyra and backing up,

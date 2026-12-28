@@ -35,6 +35,22 @@ class CalendarTests(ServerCase):
     with self.app.db.tx() as c:
       c.execute('DELETE FROM calendar_entries')
 
+  def summary(self, original):
+    row = original.copy()
+    notes = row.pop('notes')
+    latest = None if row['updated_by'] not in (self.consul.pid, self.sen.pid) else dict(actor_id=row['updated_by'], at=row['updated_at'])
+    return dict(row, has_notes=bool(notes), notes_preview=notes[:120], attachment_count=0,
+                child_count=0, last_non_owner_change=latest)
+
+  def detail(self, entry):
+    row = self.api(self.admin, 'GET', f"{ENTRIES}/{entry['id']}")['entry']
+    self.assertEqual(row.pop('history'), self.history(self.admin, entry))
+    self.assertEqual(row.pop('attachments'), [])
+    self.assertEqual(row.pop('children'), [])
+    if 'parent_review' not in entry:
+      self.assertEqual(row.pop('parent_review'), 0)
+    return row
+
   def _trust(self, owner, guest, origin):
     self.api(owner, 'PATCH', f'admin/guests/{guest.pid}', {'trusted_origin': origin})
 
@@ -157,7 +173,7 @@ class CalendarTests(ServerCase):
     self.restore(self.admin, a, 409)
     with mock.patch.object(self.app, '_send_in_tx', side_effect=ApiError(409, 'busy')):
       self.restore(self.admin, b, 409)
-    self.assertEqual(self.api(self.admin, 'GET', f"{ENTRIES}/{b['id']}")['entry'], b)
+    self.assertEqual(self.detail(b), b)
     last = self.app.db.one('SELECT coalesce(max(id),0) FROM messages')[0]
     restored = self.restore(self.admin, b)['entry']
     self.assertEqual(restored['version'], 4)
@@ -188,7 +204,7 @@ class CalendarTests(ServerCase):
     self.assertEqual(self.restore(self.admin, moved, 409)['error'], 'version_conflict')
     self.assertEqual(self.restore(self.admin, closed, 409)['error'], 'calendar_status')
 
-    self.assertEqual(self.api(self.admin, 'GET', f"{ENTRIES}/{closed['id']}")['entry'], closed)
+    self.assertEqual(self.detail(closed), closed)
     self.assertEqual(self.history(self.admin, closed), history)
     self.assertEqual(self.app.events.latest_id(), before)
     self.assertIsNone(self.app.db.one('SELECT 1 FROM messages WHERE id>?', (last,)))
@@ -219,7 +235,7 @@ class CalendarTests(ServerCase):
     self.assertEqual((a, b), (200, 409))
     self.assertEqual((conflict['error'], conflict['current']['version']), ('version_conflict', 2))
     self.assertEqual(len(self.history(self.admin, entry)), 2)
-    self.assertEqual(self.api(self.admin, 'GET', f"{ENTRIES}/{entry['id']}")['entry'], conflict['current'])
+    self.assertEqual(self.detail(conflict['current']), conflict['current'])
 
   def test_conflicts_are_half_open_cross_zone_redacted_and_skip_closed(self):
     secret = self.create(self.admin, notes='Secret', title='Private appointment')
@@ -229,26 +245,28 @@ class CalendarTests(ServerCase):
     preview = {k: candidate[k] for k in ('day_date', 'timezone', 'start_minute', 'end_minute')}
     preview_result = self.api(self.sen, 'POST', 'calendar/conflicts', preview)
     self.assertEqual(preview_result['conflicts'][0], expected)
-    self.assertEqual(preview_result['conflicts'][1], visible)
+    self.assertEqual(preview_result['conflicts'][1], {k: v for k, v in visible.items() if k != 'notes'})
     self.api(self.sen, 'POST', 'calendar/conflicts', dict(preview, entry_id=secret['id']), 403)
     result = self.api(self.sen, 'POST', ENTRIES, candidate, 201)
     self.assertEqual(result['conflicts'], preview_result['conflicts'])
     moved = self.patch(self.consul, result['entry'], action='move', end_minute=1140, reason='Avoid the overlap')
     self.assertEqual(moved['conflicts'], [expected])
     updated = self.patch(self.admin, moved['entry'], title='Revised')
-    self.assertEqual(updated['conflicts'], [secret])
+    self.assertEqual(updated['conflicts'], [{k: v for k, v in secret.items() if k != 'notes'}])
     self.patch(self.admin, secret, action='cancel')
     self.assertEqual(self.api(self.sen, 'POST', 'calendar/conflicts',
                              dict(preview, end_minute=1140, entry_id=moved['entry']['id']))['conflicts'], [])
     busy = self.api(self.admin, 'GET', 'calendar/free-busy')['entries']
     self.assertEqual(len(busy), 2)
-    self.assertEqual(busy, [updated['entry'], visible])
+    self.assertEqual(busy, [self.summary(updated['entry']), self.summary(dict(visible, parent_review=0))])
+    for row in busy:
+      row.pop('parent_review')
     self.assertEqual(self.api(self.sen, 'GET', 'calendar/free-busy')['entries'], busy)
 
   def test_windows_clock_range_and_skipped_midnight(self):
     for day in ('1969-12-31', '3201-01-01'):
       item = self.create(self.admin, day_date=day)
-      self.assertEqual(self.api(self.admin, 'GET', 'calendar?from=' + day)['entries'], [item])
+      self.assertEqual(self.api(self.admin, 'GET', 'calendar?from=' + day)['entries'], [self.summary(item)])
     # Cairo skips from 23:59 to 01:00. The end of the 23rd coincides with
     # the start of the calendar window on the 24th.
     fields = dict(timezone='Africa/Cairo', start_minute=1380, end_minute=1440)
@@ -267,9 +285,9 @@ class CalendarTests(ServerCase):
     fold = self.create(self.admin, day_date='2026-11-01', timezone=zone, start_minute=90, end_minute=150)
     self.assertEqual(fold['end_at'] - fold['start_at'], 7200)
     for day in ('2026-03-08', '2026-03-09'):
-      self.assertEqual(self.api(self.admin, 'GET', 'calendar?from='+day)['entries'], [short])
+      self.assertEqual(self.api(self.admin, 'GET', 'calendar?from='+day)['entries'], [self.summary(short)])
     self.assertEqual(self.api(self.admin, 'GET', 'calendar?from=2026-03-09&tz='+zone)['entries'], [])
-    self.assertEqual(self.api(self.admin, 'GET', 'calendar?from=2026-02-01')['next_event'], fold)
+    self.assertEqual(self.api(self.admin, 'GET', 'calendar?from=2026-02-01')['next_event'], self.summary(fold))
     self.assertEqual(self.api(self.admin, 'GET', 'calendar?next=1')['next_event'],
                      dict(title=fold['title'], start_at=fold['start_at']))
     self.assertEqual(set(self.api(self.sen, 'GET', 'calendar?next=1')['next_event']), BUSY_KEYS)
@@ -281,28 +299,28 @@ class CalendarTests(ServerCase):
     today = self.create(self.consul, ERRAND)
     self.create(self.admin, ERRAND, day_date='2026-03-01', title='Quiet')
     earlier = 'calendar?from=2026-03-02&to=2026-03-04'
-    self.assertEqual(self.api(self.sen, 'GET', earlier)['entries'], [old])
+    self.assertEqual(self.api(self.sen, 'GET', earlier)['entries'], [self.summary(old)])
     no_carry = self.api(self.sen, 'GET', 'calendar?from='+DAY+'&tz=Pacific/Honolulu')
     self.assertEqual(no_carry['today'], '2026-03-08')
     self.assertEqual(no_carry['errands_today'], [])
-    self.assertEqual(no_carry['entries'], [today])
+    self.assertEqual(no_carry['entries'], [self.summary(today)])
     before = self.app.events.latest_id()
     for _ in range(2):
       r = self.api(self.sen, 'GET', 'calendar?from=2026-03-01&to='+DAY)
-      self.assertEqual(r['errands_today'], [dict(old, origin_day=old['day_date'], day_date=DAY), today])
+      self.assertEqual(r['errands_today'], [dict(self.summary(old), origin_day=old['day_date'], day_date=DAY), self.summary(today)])
       self.assertEqual(r['entries'], r['errands_today'])
     self.assertEqual(before, self.app.events.latest_id())
     self.assertEqual(len(self.history(self.admin, old)), 1)
     done = self.patch(self.consul, old, action='complete')['entry']
     self.assertEqual(done['day_date'], old['day_date'])
     self.assertEqual(done['done_at'], self.clock())
-    self.assertEqual(self.api(self.sen, 'GET', 'calendar')['entries'], [today])
+    self.assertEqual(self.api(self.sen, 'GET', 'calendar')['entries'], [self.summary(today)])
     revived = self.patch(self.sen, done, action='reopen')['entry']
     self.assertIsNone(revived['done_at'])
     self.assertEqual(len(self.api(self.sen, 'GET', 'calendar')['errands_today']), 2)
     cancelled = self.patch(self.consul, revived, action='cancel', reason='Handled')['entry']
     self.assertEqual(cancelled['cancelled_at'], self.clock())
-    self.assertEqual(self.api(self.sen, 'GET', 'calendar')['errands_today'], [today])
+    self.assertEqual(self.api(self.sen, 'GET', 'calendar')['errands_today'], [self.summary(today)])
 
   def test_rules_versions_and_actor_evidence(self):
     for who in (self.sen, self.consul):
@@ -333,7 +351,7 @@ class CalendarTests(ServerCase):
     before = self.app.events.latest_id()
     for bad in (dict(start_minute=True), dict(end_minute=600), dict(end_minute=1441), dict(start_minute=-1),
                 dict(start_minute=20.5), dict(kind='errand'), dict(kind='other'), dict(title=' '), dict(title='a'*161),
-                dict(title='red\nblue'), dict(title='text\0'), dict(title='\ud800'), dict(notes='x'*2001),
+                dict(title='red\nblue'), dict(title='text\0'), dict(title='\ud800'), dict(notes='x'*16385),
                 dict(day_date='2026-02-29'), dict(day_date='20261231'), dict(day_date=None), dict(locked=0.5),
                 dict(scope='public'), dict(timezone='Bad/Zone'), dict(source_conversation_id=True),
                 dict(source_message_id=2**64), dict(source_task_id=999999), dict(created_by=1), dict(start_at=9)):
@@ -343,7 +361,7 @@ class CalendarTests(ServerCase):
       self.api(self.admin, 'GET', 'calendar?'+query, expected=422)
     self.assertEqual(self.app.events.latest_id(), before)
     self.assertEqual(self.app.db.one('SELECT COUNT(*) FROM calendar_entry_history')[0], 0)
-    self.create(self.admin, title='a'*160, notes='x'*2000, start_minute=1439, end_minute=1440)
+    self.create(self.admin, title='a'*160, notes='x'*16384, start_minute=1439, end_minute=1440)
 
   def test_sse_is_an_empty_invalidation_and_respects_audience(self):
     before = self.app.events.latest_id()

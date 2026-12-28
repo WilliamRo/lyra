@@ -49,7 +49,7 @@ class CalendarStorageTests(unittest.TestCase):
     self.assertNotIn('Private fixture', buf.getvalue())
 
   def test_migration_fresh_parity_idempotence_and_offline_empty_round_trip(self):
-    self.assertEqual(db.SCHEMA_VERSION, 75)
+    self.assertEqual(db.SCHEMA_VERSION, 76)
     as_v73(self.path)
     with closing(sqlite3.connect(self.path)) as c:
       before = self.shape(c)
@@ -58,10 +58,11 @@ class CalendarStorageTests(unittest.TestCase):
     for _ in range(2):
       with closing(db.Database(self.path)) as store:
         self.assertEqual(store.one('PRAGMA temp_store')[0], 2)
-        self.assert_version(store.conn, 75)
+        self.assert_version(store.conn, 76)
         self.assertEqual(self.shape(store.conn), self.current)
         store._migrate_v74()
         store._migrate_v75()
+        store._migrate_v76()
         self.assertEqual(self.shape(store.conn), self.current)
       as_v74(self.path)
       p = subprocess.run([sys.executable, '-B', str(SCRIPTS / 'downgrade_v73.py'), str(self.path), '--yes'],
@@ -110,7 +111,7 @@ class CalendarStorageTests(unittest.TestCase):
       for col, value in [('day_date', '2028-02-30'), ('day_date', '2028-2-29'), ('timezone', ''),
                          ('kind', 'errand'), ('kind', 'todo'), ('scope', 'group'), ('locked', 2),
                          ('status', 'active'), ('title', ''), ('title', ' lead'), ('title', 'a\nb'),
-                         ('title', 'a\x00b'), ('title', 'a'*161), ('notes', 'a'*2001), ('version', 0),
+                         ('title', 'a\x00b'), ('title', 'a'*161), ('notes', 'a'*16385), ('version', 0),
                          ('start_minute', -1), ('start_minute', 1.1), ('end_minute', 0),
                          ('start_minute', 1440), ('end_minute', 1441), ('end_at', 1835395200),
                          ('last_move_reason', 'x'*241), ('created_by', 9), ('source_message_id', 9)]:
@@ -149,6 +150,10 @@ class CalendarStorageTests(unittest.TestCase):
     with closing(db.Database(dest)) as store:
       for table, rows in expected.items():
         self.assertEqual([dict(r) for r in store.all(f'SELECT * FROM {table} ORDER BY id')], rows)
+    as_v74(self.path)
+    for entry in expected["calendar_entries"]:
+      for k in ("important", "important_owner_vetoed", "parent_id", "parent_review"):
+        entry.pop(k)
     self.command(0, '--dry-run', '--force', '--export', str(self.out))
     for opts in ([], ['--force'], ['--export', str(self.out)]):
       self.command(2, '--yes', *opts)

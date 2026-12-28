@@ -17,7 +17,7 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 75
+SCHEMA_VERSION = 76
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
@@ -975,6 +975,9 @@ COMMIT;""")
       if v < 75:
         self._migrate_v75()
         v = 75
+      if v < 76:
+        self._migrate_v76()
+        v = 76
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1174,6 +1177,39 @@ COMMIT;""")
         self.conn.rollback()
       raise
 
+  def _migrate_v76(self):
+    """Rebuild the two widened CHECK constraints without cascading into history."""
+    c = self.conn
+    ddl = _schema_sql().split('-- Calendar v76 begin', 1)[1].split('-- Calendar v76 end', 1)[0]
+    c.execute('PRAGMA foreign_keys=OFF')
+    try:
+      c.execute('BEGIN IMMEDIATE')
+      columns = [r[1] for r in c.execute('PRAGMA table_info(calendar_entries)')]
+      if 'important' not in columns:
+        c.execute('CREATE TEMP TABLE cal_copy AS SELECT * FROM calendar_entries')
+        seq = c.execute("SELECT seq FROM sqlite_sequence WHERE name='calendar_entries'").fetchone()
+        c.execute('DROP TABLE calendar_entries')
+        for stmt in ddl.split(';'):
+          if stmt.strip():
+            c.execute(stmt)
+        c.execute(f"INSERT INTO calendar_entries({','.join(columns)}) SELECT * FROM cal_copy")
+        c.execute('DROP TABLE cal_copy')
+        if seq:
+          c.execute("UPDATE sqlite_sequence SET seq=? WHERE name='calendar_entries'", (seq[0],))
+      # Only the rebuilt table and its dependants belong to this migration.
+      # Legacy task history can contain references to tasks that no longer exist.
+      for table in ('calendar_entries', 'calendar_entry_history', 'calendar_entry_attachments'):
+        if c.execute(f'PRAGMA foreign_key_check({table})').fetchone():
+          raise RuntimeError(f'calendar migration failed foreign key check in {table}')
+      c.execute("UPDATE meta SET value='76' WHERE key='schema_version'")
+      c.execute('PRAGMA user_version=76')
+      c.commit()
+    except Exception:
+      c.rollback()
+      raise
+    finally:
+      c.execute('PRAGMA foreign_keys=ON')
+
   def _migrate_v75(self):
     """Task #548: install private drafts and audit atomically, initially empty."""
     ddl = _schema_sql().split('-- Shared drafts v75 begin', 1)[1].split('-- Shared drafts v75 end', 1)[0]
@@ -1187,7 +1223,8 @@ COMMIT;""")
 
   def _migrate_v74(self):
     """Task #536: add the private calendar and history atomically, initially empty."""
-    ddl = _schema_sql().split('-- Calendar v74 begin', 1)[1].split('-- Calendar v74 end', 1)[0]
+    from .calendar_v74 import ENTRIES
+    ddl = ENTRIES + _schema_sql().split('-- Calendar v74 history', 1)[1].split('-- Calendar v74 end', 1)[0]
     try:
       self.conn.executescript('BEGIN IMMEDIATE;' + ddl +
                               "PRAGMA user_version=74; UPDATE meta SET value='74' WHERE key='schema_version'; COMMIT;")

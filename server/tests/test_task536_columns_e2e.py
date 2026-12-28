@@ -208,7 +208,7 @@ class CalendarColumnsE2E(unittest.TestCase):
         c.send('Input.insertText', {'text': 'Pick up parcel'})
         key(c, 'Enter', vk=13, text='\r')
         item = f"document.querySelector('{pane} .er1')"
-        c.wait_for(f"{item}?.textContent.includes('Pick up parcel')", timeout=6)
+        c.wait_for(f"{item}?.nextElementSibling.textContent.includes('Pick up parcel')", timeout=6)
         press(pane + ' .er1')
         c.wait_for(f"{item}?.getAttribute('aria-checked') === 'true'", timeout=6)
         if phone:
