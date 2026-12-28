@@ -71,7 +71,11 @@ class DraftBrowser(DraftCase):
         if not mobile:
           c.eval("q('.seg-btn[data-group=provider]').click()")
         self.slip(c)
-        self.assertEqual(c.eval('q("#draft-guests").textContent'), 'Guests Jonas and Mira can read this chat')
+        self.assertEqual(c.eval('q("#draft-guests").textContent'), '2 guests')
+        c.click_in_place('#draft-guests')
+        self.assertEqual(c.eval('[...document.querySelectorAll("#guest-readers strong")].map(e=>e.textContent)'),
+                         ['Jonas', 'Mira'])
+        c.click_in_place('#draft-guests')
         self.assertEqual(c.eval('box().value'), '')
         self.assertFalse(c.eval('JSON.stringify(localStorage).includes("morning observations to")'))
         self.assertEqual(c.eval('q(".draft-actions").textContent'), 'Use this')

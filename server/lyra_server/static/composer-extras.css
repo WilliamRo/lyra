@@ -1,3 +1,48 @@
+/* The guest count shares Send's row. A resized desktop pane can be as narrow as a phone. */
+.composer:has(#draft-guests:not([hidden])) { container: guest-composer / inline-size; grid-template-columns: minmax(0, 1fr); }
+.composer-row:has(#draft-guests:not([hidden])) .composer-left { flex-wrap: nowrap; }
+.composer-right:has(#draft-guests:not([hidden])) { flex: none; }
+#draft-guests { --ctl-r: var(--r-pill); --ctl-bg: var(--warn-wash); --ctl-bd: color-mix(in srgb, currentColor 14%, transparent);
+  font-size: 13px; font-weight: 600; padding: 0 9px 0 11px; -webkit-tap-highlight-color: transparent; }
+#draft-guests:is(:hover, [aria-expanded="true"]) { --ctl-bg: color-mix(in srgb, currentColor 15%, var(--card));
+  --ctl-bd: color-mix(in srgb, currentColor 38%, transparent); }
+#draft-guests svg:last-child { transform: rotate(-90deg); }
+#draft-guests[aria-expanded="true"] svg:last-child { transform: rotate(90deg); }
+@media (width >= 640px) {
+  #draft-guests { position: relative; isolation: isolate; min-height: 32px; border: 0; border-radius: 0; }
+  #draft-guests::before { content: ''; position: absolute; inset: 0; z-index: -1; border-radius: var(--ctl-r);
+    border: 1px solid var(--ctl-bd); background: var(--ctl-bg); }
+}
+@media (width >= 640px) and (pointer: coarse) {
+  #draft-guests::after { content: ''; position: absolute; inset: -6px 0; }
+}
+@container guest-composer (max-width: 480px) {
+  .draft-hint { display: none; }
+  .composer-row, .composer-left, .composer-right { gap: 6px; }
+  #draft-guests { padding-inline: 8px 6px; gap: 4px; }
+}
+@container guest-composer (max-width: 364px) {
+  #draft-guests svg:last-child { display: none; }
+}
+@container guest-composer (max-width: 335px) {
+  .composer-row, .composer-left, .composer-right { gap: 3px; }
+  #draft-guests { padding-inline: 5px; font-size: 12px; }
+  #draft-guests svg { display: none; }
+}
+#guest-readers { position: absolute; z-index: 12; width: 252px; max-width: calc(100% - 20px); display: flex;
+  flex-direction: column; background: var(--raised); border: 1px solid var(--line-strong); border-radius: var(--r-card);
+  box-shadow: 0 7px 22px light-dark(rgb(25 31 48 / 12%), rgb(0 0 0 / 37%)); line-height: 1.4; }
+#guest-readers::after { content: ''; position: absolute; left: var(--tip-x); bottom: -6px; width: 11px; height: 11px;
+  transform: translateX(-50%) rotate(45deg); background: var(--raised); border: 1px solid var(--line-strong); border-width: 0 1px 1px 0; }
+#guest-readers h3 { color: var(--text); font-size: 14px; font-weight: 650; margin: 0; padding: 12px 14px 10px; border-bottom: 1px solid var(--line); }
+#guest-readers ul { margin: 0; list-style: none; padding: 5px 13px; overflow: auto; overscroll-behavior: contain; max-height: 230px; }
+#guest-readers li { display: flex; flex-wrap: wrap; align-items: center; gap: 0 9px; min-height: 44px; padding-block: 5px;
+  font-size: 13.5px; overflow-wrap: anywhere; }
+#guest-readers li + li { border-top: 1px solid var(--line); }
+#guest-readers li strong { max-width: calc(100% - 35px); font-weight: 600; }
+#guest-readers .muted { margin-left: auto; font-size: 12.5px; }
+#guest-readers .avatar { width: 26px; height: 26px; font-size: 11px; }
+
 /* Task #509: lazy styles for Unread quick list (#unread-menu / #unread-note) and @mention / command popovers (.mention-pop). */
 .unread-menu { width: min(22rem, calc(100vw - 16px)); max-height: min(70vh, 30rem); overflow-y: auto; overscroll-behavior: contain; }
 .um-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem; padding: .25rem .65rem .3rem;

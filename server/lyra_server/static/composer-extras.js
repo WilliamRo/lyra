@@ -199,7 +199,94 @@
     return false;
   }
 
+  function bindGuestReaders(initial, openWhenReady) {
+    const warning = $('draft-guests'), box = $('compose-body');
+    const panel = $('guest-readers'), list = panel.querySelector('ul'), title = $('guest-readers-title');
+    const form = warning.form, pane = form.closest('.conv-view');
+    let readers = [], openRoster;
+
+    function placeReaders() {
+      if (panel.hidden) return;
+      const anchor = warning.getBoundingClientRect(), area = form.getBoundingClientRect();
+      const center = anchor.left + anchor.width / 2 - area.left;
+      const left = Math.max(10, Math.min(center - panel.offsetWidth / 2, area.width - panel.offsetWidth - 10));
+      // Clear the draft when possible. A short keyboard viewport may leave only the action row free.
+      const top = pane.getBoundingClientRect().top + 6;
+      const bottom = Math.min(anchor.top - 10, Math.max(area.top - 17, top + 150));
+      panel.style.left = left + 'px';
+      panel.style.bottom = (area.bottom - bottom) + 'px';
+      panel.style.setProperty('--tip-x', (center - left - 1) + 'px');
+      panel.style.maxHeight = (bottom - top) + 'px';
+    }
+
+    const resize = new ResizeObserver(placeReaders);
+    function closeReaders() {
+      if (panel.hidden) return;
+      resize.disconnect();
+      openRoster = null;
+      panel.hidden = true;
+      warning.setAttribute('aria-expanded', 'false');
+      list.replaceChildren();
+    }
+
+    // The browser's default pointer focus would end an active composition.
+    panel.addEventListener('pointerdown', ev => {
+      if (document.activeElement === box) ev.preventDefault();
+    });
+    warning.onclick = () => {
+      if (!panel.hidden) return closeReaders();
+      if (!readers.length) return;
+      openRoster = JSON.stringify(readers);
+      list.replaceChildren(...readers.map(g => h('li', {}, avatar(g, 'sm'),
+        h('strong', { text: g.display_name || g.handle, dir: 'auto' }),
+        g.handle && h('span', { class: 'muted', text: '@' + g.handle }))));
+      panel.hidden = false;
+      warning.setAttribute('aria-expanded', 'true');
+      placeReaders();
+      for (const node of [warning, form, pane]) resize.observe(node);
+    };
+    function outside(ev) {
+      if (!panel.hidden && !warning.contains(ev.target) && !panel.contains(ev.target)) closeReaders();
+    }
+    document.addEventListener('pointerdown', outside, true);
+    document.addEventListener('click', outside, true);
+    document.addEventListener('focusin', outside, true);
+    // Tab is reserved by the board. Let the author inspect readers without leaving the textarea.
+    box.addEventListener('keydown', ev => {
+      if (warning.hidden || TY.ime || ev.isComposing || ev.keyCode === 229 || ev.ctrlKey || ev.metaKey) return;
+      if (ev.altKey && ev.shiftKey && (ev.code === 'KeyG' || ev.key.toLowerCase() === 'g')) {
+        ev.preventDefault();
+        if (!ev.repeat) warning.click();
+      } else if (!panel.hidden && !ev.altKey && !ev.shiftKey && ['PageUp', 'PageDown'].includes(ev.key)) {
+        ev.preventDefault();
+        list.scrollTop += ev.key === 'PageUp' ? -list.clientHeight : list.clientHeight;
+      }
+    });
+    document.addEventListener('keydown', ev => {
+      if (panel.hidden || ev.key !== 'Escape' || ev.isComposing || ev.keyCode === 229 || TY.ime) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (panel.contains(document.activeElement)) warning.focus({ preventScroll: true });
+      closeReaders();
+    }, true);
+
+    function updateReaders(next) {
+      readers = next;
+      if (!panel.hidden && openRoster !== JSON.stringify(readers)) closeReaders();
+      const label = readers.length ? warning.textContent + ' can read this chat' : '';
+      if (title.textContent !== label) {
+        title.textContent = label;
+        warning.setAttribute('aria-label', label);
+      }
+    }
+    // Replay a tap during loading only after binding the latest roster.
+    updateReaders(initial);
+    if (openWhenReady) warning.click();
+    return updateReaders;
+  }
+
   root.LyraComposerExtras = {
+    bindGuestReaders: bindGuestReaders,
     openUnreadMenu: openUnreadMenu,
     closeUnreadMenu: closeUnreadMenu,
     showUnreadNote: showUnreadNote,

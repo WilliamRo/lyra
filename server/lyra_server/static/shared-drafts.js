@@ -67,17 +67,32 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
     slip.hidden = !slip.childElementCount;
   }
 
-  function guests() {
-    const chat = S.conv;
-    const names = S.role === 'owner' && chat && chat.kind !== 'human_dm' && !chat.read_only
+  let readers, updateReaders, pending;
+  warning.addEventListener('pointerdown', ev => {
+    if (document.activeElement === box) ev.preventDefault();
+  });
+  warning.onclick = () => {
+    pending = !pending;
+    const cancel = () => { pending = false; };
+    for (const type of ['pointerdown', 'keydown']) document.addEventListener(type, cancel, { once: true });
+    guests(S.conv);
+  };
+  function guests(chat) {
+    readers = S.role === 'owner' && chat && chat.kind !== 'human_dm' && !chat.read_only
       ? [...new Map([...(chat.guests || []), ...(chat.members || []).filter(m => m.kind === 'guest')]
-        .map(m => [m.id, m.display_name || m.handle])).values()] : [];
-    const line = names.length ? (names.length === 1 ? 'Guest ' : 'Guests ')
-      + new Intl.ListFormat('en').format(names) + ' can read this chat' : '';
-    if (warning.textContent === line && warning.hidden === !line) return;
-    layout(() => {
-      warning.replaceChildren(...(line ? [icon('eye', 15), h('span', { text: line })] : []));
-      warning.hidden = !line;
+        .filter(m => !m.status || m.status === 'admitted').map(m => [m.id, m])).values()] : [];
+    const count = readers.length ? readers.length + (readers.length === 1 ? ' guest' : ' guests') : '';
+    if (warning.textContent !== count) {
+      warning.hidden = !count;
+      warning.replaceChildren(...(count ? [icon('eye', 16), count, icon('chevron', 13)] : []));
+    }
+    if (updateReaders) return updateReaders(readers);
+    if (!count) pending = false;
+    else ensureComposerExtras().then(ui => {
+      updateReaders ||= ui.bindGuestReaders(readers, pending);
+    }, () => {
+      if (pending) toast('Could not load guest list');
+      pending = false;
     });
   }
 
@@ -184,8 +199,7 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
     clearTimeout(noticeTimer);
     layout(() => {
       renderSlip();
-      warning.hidden = true;
-      warning.replaceChildren();
+      guests(null);
     });
   }
 
@@ -201,7 +215,7 @@ window.LyraSharedDrafts = function ({ S, TY, $, h, api, icon, avatar, toast, sav
       draw();
       refresh();
     } else if (proposal && !same(proposal, accepted) && !!box.value !== occupied) draw();
-    guests();
+    guests(S.conv);
   }
 
   function retire(mark, stale) {
