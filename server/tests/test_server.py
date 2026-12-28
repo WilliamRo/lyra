@@ -2578,6 +2578,67 @@ class StageOneTests(ServerCase):
         urllib.request.urlopen(self.base + '/static/' + name)
       self.assertEqual(caught.exception.code, 404)
 
+  def test_web_app_icons_are_public_opaque_pngs(self):
+    import struct
+
+    for name, size in (('apple-touch-icon.png', 180), ('icon-192.png', 192), ('icon-512.png', 512)):
+      with self.subTest(name=name), urllib.request.urlopen(self.base + '/static/' + name) as response:
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers.get_content_type(), 'image/png')
+        data = response.read()
+        self.assertEqual(data[:16], b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR')
+        # 8-bit truecolor RGB, no alpha or interlacing.
+        self.assertEqual(struct.unpack('>IIBBBBB', data[16:29]), (size, size, 8, 2, 0, 0, 0))
+
+  def test_web_app_root_assets_revalidate(self):
+    for path, mime in (('/apple-touch-icon.png', 'image/png'), ('/manifest.webmanifest', 'application/manifest+json')):
+      with self.subTest(path=path):
+        with urllib.request.urlopen(self.base + '/static' + path) as asset:
+          expected = asset.read()
+        with urllib.request.urlopen(self.base + path) as response:
+          self.assertEqual(response.status, 200)
+          self.assertEqual(response.headers.get_content_type(), mime)
+          self.assertEqual(response.headers['Cache-Control'], 'no-cache')
+          etag = response.headers['ETag']
+          self.assertRegex(etag, r'^"[0-9a-f]{32}"$')
+          self.assertEqual(response.read(), expected)
+        request = urllib.request.Request(self.base + path, headers={'If-None-Match': etag})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+          urllib.request.urlopen(request)
+        self.assertEqual(caught.exception.code, 304)
+        self.assertEqual(caught.exception.headers['ETag'], etag)
+        self.assertEqual(caught.exception.read(), b'')
+
+  def test_web_app_install_links_and_manifest(self):
+    def stamped(name, mime):
+      path = '/static/' + name
+      with urllib.request.urlopen(self.base + path) as response:
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers.get_content_type(), mime)
+        data = response.read()
+      url = path + '?v=' + hashlib.sha256(data).hexdigest()[:8]
+      with urllib.request.urlopen(self.base + url) as response:
+        self.assertEqual(response.status, 200)
+        self.assertIn('immutable', response.headers['Cache-Control'])
+        self.assertEqual(response.read(), data)
+      return url, data
+
+    with urllib.request.urlopen(self.base + '/') as response:
+      html = response.read().decode('utf-8')
+    stamped('apple-touch-icon.png', 'image/png')
+    _, data = stamped('manifest.webmanifest', 'application/manifest+json')
+    self.assertIn('<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">', html)
+    self.assertIn('<link rel="manifest" href="/manifest.webmanifest">', html)
+    self.assertIn('<meta name="apple-mobile-web-app-capable" content="yes">', html)
+    self.assertIn('<meta name="apple-mobile-web-app-title" content="Lyra">', html)
+    app = json.loads(data)
+    for key, value in {'id': '/', 'name': 'Lyra', 'short_name': 'Lyra', 'start_url': '/', 'scope': '/',
+                       'display': 'standalone', 'background_color': '#121316', 'theme_color': '#18191c'}.items():
+      self.assertEqual(app[key], value, key)
+    for size in (192, 512):
+      src, _ = stamped(f'icon-{size}.png', 'image/png')
+      self.assertIn({'src': src, 'sizes': f'{size}x{size}', 'type': 'image/png', 'purpose': 'any'}, app['icons'])
+
   def test_pyproject_package_data_covers_all_static_files(self):
     text = (ROOT / 'pyproject.toml').read_text(encoding='utf-8')
     packages = ast.literal_eval(re.search(r'^packages = (\[.*\])$', text, re.M).group(1))

@@ -4,4 +4,6 @@ server/lyra_server/static/**/*.js text eol=lf
 server/lyra_server/static/**/*.css text eol=lf
 server/lyra_server/static/**/*.html text eol=lf
 server/lyra_server/static/**/*.svg text eol=lf
+server/lyra_server/static/**/*.webmanifest text eol=lf
+server/lyra_server/static/**/*.png binary
 server/lyra_server/static/**/*.wasm.gz binary

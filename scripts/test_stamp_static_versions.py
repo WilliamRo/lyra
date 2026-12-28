@@ -31,6 +31,34 @@ class StampStaticVersionsTests(unittest.TestCase):
       encoding='utf-8',
     )
 
+  def test_install_icons_stamp_through_manifest_without_hashing_avatars(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      static = Path(tmp)
+      self._make_tree(static)
+      index = static / 'index.html'
+      index.write_bytes(b'<link rel="manifest" href="/static/manifest.webmanifest">\n'
+                        b'<link rel="apple-touch-icon" href="/static/touch.png">\n')
+      manifest = static / 'manifest.webmanifest'
+      manifest.write_bytes(b'{"icons":[{"src":"/static/icon.png"}]}')
+      (static / 'touch.png').write_bytes(b'touch')
+      icon = static / 'icon.png'
+      icon.write_bytes(b'first')
+      (static / 'avatars').mkdir()
+      avatar = static / 'avatars' / 'other.png'
+      avatar.write_bytes(b'avatar')
+      stamper.stamp_static(static)
+      before = manifest.read_bytes(), index.read_bytes()
+      avatar.write_bytes(b'new avatar')
+      self.assertEqual(stamper.stamp_static(static, check=True), (True, []))
+      icon.write_bytes(b'second')
+      self.assertEqual(stamper.stamp_static(static, check=True), (False, [manifest.name, index.name]))
+      self.assertEqual((manifest.read_bytes(), index.read_bytes()), before)
+      stamper.stamp_static(static)
+      self.assertIn('/static/icon.png?v=' + stamper.sha256_8(b'second'), manifest.read_text())
+      self.assertIn('/static/manifest.webmanifest?v=' + stamper.sha256_8(manifest.read_bytes()), index.read_text())
+      self.assertIn('/static/touch.png?v=' + stamper.sha256_8(b'touch'), index.read_text())
+      self.assertEqual(stamper.stamp_static(static, check=True), (True, []))
+
   def test_stamp_is_deterministic_idempotent_and_detects_staleness(self):
     with tempfile.TemporaryDirectory() as tmp:
       static = Path(tmp)

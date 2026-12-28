@@ -33,6 +33,7 @@ TAG = re.compile(r'live-(\d{4})(\d{2})(\d{2})-\d+(?:-\d+)*')
 BAD = ('f74a52a', 'b184269')
 GIT_TRACE = ContextVar('release_git_trace', default=None)
 PACKAGE = 'server/lyra_server/'
+ROOT_STATIC_ALIASES = ('apple-touch-icon.png', 'manifest.webmanifest')
 TIER0_SAFE_PREFIXES = (
   'server/tests/',
   'docs/',
@@ -367,7 +368,7 @@ class Assets(HTMLParser):
     attrs = dict(attrs)
     media = tag in ('img', 'source', 'video', 'audio')
     resource_link = tag == 'link' and bool(
-      set((attrs.get('rel') or '').lower().split()) & {'stylesheet', 'icon', 'preload', 'manifest'}
+      set((attrs.get('rel') or '').lower().split()) & {'stylesheet', 'icon', 'preload', 'manifest', 'apple-touch-icon'}
     )
     for key, ref in attrs.items():
       if tag == 'base':
@@ -441,6 +442,8 @@ class PublicChecks(target.Endpoint):
     static_url = urljoin(index_url, 'static/')
     origin = urlsplit(index_url)
     static_path = urlsplit(static_url).path
+    # Only the install assets have aliases at the site root or the configured board root.
+    aliases = {prefix + name: name for prefix in ('/', origin.path) for name in ROOT_STATIC_ALIASES}
     document_base = urljoin(index_url, parser.base_href or '')
     requests = {(static_url + quote(name, safe='/'), digest) for name, digest in static.items()}
     for ref in parser.refs:
@@ -451,7 +454,7 @@ class PublicChecks(target.Endpoint):
       if (443 if asset.port is None else asset.port) != (443 if origin.port is None else origin.port):
         continue
       target.need(asset.username is None and asset.password is None, 'invalid static asset URL')
-      path = None
+      path = aliases.get(asset.path)
       if asset.path in (origin.path, ''):
         path = 'index.html'
       else:

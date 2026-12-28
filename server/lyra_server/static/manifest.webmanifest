@@ -1,0 +1,24 @@
+{
+  "id": "/",
+  "name": "Lyra",
+  "short_name": "Lyra",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#121316",
+  "theme_color": "#18191c",
+  "icons": [
+    {
+      "src": "/static/icon-192.png?v=0426c434",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/static/icon-512.png?v=9a5f2b14",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

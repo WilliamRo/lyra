@@ -72,7 +72,7 @@ GUEST_INDEX_CSP = CSP
 STATIC_TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
                 '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml',
                 '.json': 'application/json', '.woff2': 'font/woff2', '.woff': 'font/woff',
-                '.ttf': 'font/ttf', '.png': 'image/png'}
+                '.ttf': 'font/ttf', '.png': 'image/png', '.webmanifest': 'application/manifest+json'}
 ADMIN, AGENT, EITHER, PUBLIC = 'admin', 'agent', 'either', 'public'
 SHARED = 'shared'      # guest, agent or existing board principal, with resource-level checks
 FAVORITES = 'favorites'  # shared audience with explicit revoked-account reporting
@@ -3857,6 +3857,8 @@ class Handler(BaseHTTPRequestHandler):
       return self._static('index.html', head_only=(method == 'HEAD'))
     if method in ('GET', 'HEAD') and path in START_FILES and signin_link_host(self):
       return self._static(START_FILES[path], head_only=(method == 'HEAD'), root=start_root())
+    if method in ('GET', 'HEAD') and path in ('/apple-touch-icon.png', '/manifest.webmanifest'):
+      return self._static(path[1:], head_only=(method == 'HEAD'))
     if method in ('GET', 'HEAD') and path.startswith('/static/'):
       return self._static(path[len('/static/'):], head_only=(method == 'HEAD'))
     if path == '/mcp' and method != 'POST':

@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
-"""Stamp deterministic content hashes (?v=<8hex>) into static/lazy.js and static/index.html.
+"""Stamp deterministic content hashes (?v=<8hex>) into the board's static files.
 
-Order of stamping (zero circular dependency):
-  1. Hash every tracked static asset under server/lyra_server/static/ except index.html and lazy.js.
-  2. Write the sorted JSON version map into static/lazy.js between LYRA_ASSET_VERSIONS_START/END.
-  3. Hash static/lazy.js itself.
-  4. Stamp ?v=<8hex> onto every /static/<path> link/script reference in static/index.html.
-
-Run with --check to fail non-zero if either lazy.js or index.html has stale hashes.
+Hash JS/CSS/SVG for lazy.js, then stamp the web manifest's PNG icons. Use the
+rendered bytes of both files to stamp index.html in the same pass. Run with
+--check to report stale files without modifying them.
 """
 
 import argparse
@@ -89,24 +85,39 @@ def stamp_static(static_dir: Path = DEFAULT_STATIC, check: bool = False) -> tupl
   old_lazy = old_lazy_bytes.decode('utf-8').replace('\r\n', '\n')
   new_lazy = render_lazy_js(old_lazy, versions)
   new_lazy_bytes = new_lazy.encode('utf-8')
+  outputs = [(lazy_path, old_lazy_bytes, new_lazy_bytes)]
 
-  versions_with_lazy = dict(versions)
-  versions_with_lazy['lazy.js'] = sha256_8(new_lazy_bytes)
+  # Installation assets are referenced directly, never by the lazy loader.
+  # Only top-level PNGs are app icons. Exclude avatars and vendor assets.
+  versions['lazy.js'] = sha256_8(new_lazy_bytes)
+  for icon in static_dir.glob('*.png'):
+    versions[icon.name] = sha256_8(icon.read_bytes())
+
+  manifest_path = static_dir / 'manifest.webmanifest'
+  if manifest_path.is_file():
+    old_manifest = manifest_path.read_bytes()
+    manifest = json.loads(old_manifest)
+    for icon in manifest['icons']:
+      src = icon['src'].split('?')[0]
+      rel = src.removeprefix('/static/')
+      if not src.startswith('/static/') or rel not in versions:
+        raise ValueError(f'Unknown static manifest icon: {src}')
+      icon['src'] = f'{src}?v={versions[rel]}'
+    new_manifest = (json.dumps(manifest, indent=2) + '\n').encode('utf-8')
+    versions[manifest_path.name] = sha256_8(new_manifest)
+    outputs.append((manifest_path, old_manifest, new_manifest))
 
   old_index_bytes = index_path.read_bytes()
   old_index = old_index_bytes.decode('utf-8').replace('\r\n', '\n')
-  new_index = render_index_html(old_index, versions_with_lazy)
-  new_index_bytes = new_index.encode('utf-8')
+  new_index = render_index_html(old_index, versions)
+  outputs.append((index_path, old_index_bytes, new_index.encode('utf-8')))
 
   changed = []
-  if new_lazy_bytes != old_lazy_bytes:
-    changed.append('lazy.js')
-    if not check:
-      lazy_path.write_bytes(new_lazy_bytes)
-  if new_index_bytes != old_index_bytes:
-    changed.append('index.html')
-    if not check:
-      index_path.write_bytes(new_index_bytes)
+  for path, old, new in outputs:
+    if old != new:
+      changed.append(path.name)
+      if not check:
+        path.write_bytes(new)
   return (not changed), changed
 
 

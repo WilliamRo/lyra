@@ -32,6 +32,60 @@ finally:
   sys.path.remove(str(DEPLOY))
 
 
+class PublicInstallAssetTests(unittest.TestCase):
+  def verify(self, markup, assets, responses, base='https://example.invalid'):
+    files = {'index.html': markup.encode(), **assets}
+    hashes = {name: hashlib.sha256(body).hexdigest() for name, body in files.items()}
+    urls = {base + '/healthz': b'{"ok":true}', base + '/': files['index.html']}
+    urls.update({base + '/static/' + name: body for name, body in files.items()})
+    urls.update(responses)
+    with (
+      release.PublicChecks(base, 5, None) as checker,
+      patch.object(checker, 'get', side_effect=urls.__getitem__) as get,
+    ):
+      self.assertEqual(checker.verify(hashes), len(files))
+      self.assertEqual({call.args[0] for call in get.call_args_list}, set(urls))
+
+  def test_root_install_links_verify_both_aliases_independently_of_static_files(self):
+    markup = (
+      '<link rel="manifest" href="/manifest.webmanifest">'
+      '<link rel="apple-touch-icon" href="/apple-touch-icon.png">'
+    )
+    assets = {'manifest.webmanifest': b'{"name":"Lyra"}', 'apple-touch-icon.png': b'icon bytes'}
+    responses = {'https://example.invalid/' + name: body for name, body in assets.items()}
+    self.verify(markup, assets, responses)
+    for url in responses:
+      with self.subTest(url=url):
+        with self.assertRaises(target.Failure) as exc:
+          self.verify(markup, assets, {**responses, url: b'stale'})
+        self.assertEqual(str(exc.exception), 'HTTP static parity failed for ' + urlsplit(url).path)
+
+  def test_install_links_resolve_at_site_root_and_under_configured_prefix(self):
+    self.verify(
+      '<link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="/apple-touch-icon.png">'
+      '<link rel="apple-touch-icon" href="static/apple-touch-icon.png?v=42#icon">',
+      {'manifest.webmanifest': b'{}', 'apple-touch-icon.png': b'icon'},
+      {
+        'https://example.invalid/board/manifest.webmanifest': b'{}',
+        'https://example.invalid/apple-touch-icon.png': b'icon',
+        'https://example.invalid/board/static/apple-touch-icon.png?v=42': b'icon',
+      },
+      base='https://example.invalid/board',
+    )
+
+  def test_root_install_links_require_an_explicit_alias_and_a_tracked_file(self):
+    for rel, path, files in (
+      ('manifest', '/manifest.webmanifest', {}),
+      ('apple-touch-icon', '/apple-touch-icon.png', {}),
+      ('manifest', '/evil.json', {}),
+      ('manifest', '/evil.json', {'evil.json': b'{}'}),
+      ('apple-touch-icon', '/other/apple-touch-icon.png', {'apple-touch-icon.png': b'icon'}),
+    ):
+      with self.subTest(path=path, files=files):
+        with self.assertRaisesRegex(target.Failure, 'index references an untracked static asset'):
+          self.verify(f'<link rel="{rel}" href="{path}">', files, {})
+
+
 class ReleaseTests(unittest.TestCase):
   def setUp(self):
     scratch = tempfile.TemporaryDirectory()
