@@ -633,15 +633,29 @@ MCP_TOOLS = (
   },
   _tool_schema('screen', 'Ask the Owner to share one Lyra tab for 30 minutes. Only Senators and Consuls may '
                'guide it. Ask returns pending, allowed, declined, timed_out or busy. Look returns typed page '
-               'IDs only. Show takes kind chat (conversation_id), message or widget (message_id), project '
-               '(project_id), task (task_id) or calendar (day YYYY-MM-DD, optional entry_id). Never retry unknown.',
-               ('action',), action={'type': 'string', 'enum': ['ask', 'look', 'show']},
+               'IDs only. Show takes target kind chat (conversation_id), message or widget (message_id), '
+               'comment_thread (comment_thread_id or unique parent message_id), task (task_id, optional tab), '
+               'project (project_id, details or chat) or calendar (day YYYY-MM-DD, optional entry_id). '
+               'Point highlights a message, task or calendar entry for four seconds. Arrange sets panel and '
+               'state (3day/7day for calendar_span, otherwise open/closed). Find prefills surface with query '
+               'for the Owner to choose. Never retry unknown.',
+               ('action',), action={'type': 'string', 'enum': ['ask', 'look', 'show', 'arrange', 'point', 'find']},
+               panel={'type': 'string', 'enum': ['sidebar', 'work_drawer', 'comment_panel', 'calendar_sidebar',
+                                                 'calendar_span']},
+               state={'type': 'string', 'enum': ['open', 'closed', '3day', '7day']},
+               surface={'type': 'string', 'enum': ['quick_switcher', 'chat_search']},
+               query={'type': 'string', 'minLength': 1, 'maxLength': 160},
                target={'type': 'object', 'required': ['kind'], 'additionalProperties': False,
-                       'properties': {'kind': {'type': 'string', 'enum': ['chat', 'message', 'widget', 'task',
-                                                                        'project', 'calendar']},
-                                      'day': {'type': 'string'},
-                                      **{k: {'type': 'integer', 'minimum': 1} for k in (
-                                          'conversation_id', 'message_id', 'project_id', 'task_id', 'entry_id')}}}),
+                       'properties': {
+                         'kind': {'type': 'string', 'enum': ['chat', 'message', 'widget', 'task', 'project',
+                                                             'calendar', 'comment_thread']},
+                         'day': {'type': 'string'},
+                         'view': {'type': 'string', 'enum': ['day', '3day', '7day', 'month', 'coming_up',
+                                                             'timeline', 'chat', 'details']},
+                         'tab': {'type': 'string', 'enum': ['timeline', 'chat', 'details']},
+                         'state': {'type': 'string', 'enum': ['open', 'expand', 'close']},
+                         **{k: _pos_int_schema() for k in ('conversation_id', 'message_id', 'project_id',
+                                                          'task_id', 'entry_id', 'comment_thread_id')}}}),
   {
     'name': 'draft_message',
     'description': 'Propose plain text for the Owner to review. Never sends or reads the composer. Use in your '

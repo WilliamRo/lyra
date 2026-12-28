@@ -317,7 +317,9 @@ class StaticHygieneTests(unittest.TestCase):
       # Screen navigation loads each destination first. Joined threads are an optional privacy guard.
       ('screen-control.js', 'screen-start.js'): {'LyraScreenStart'},  # openPanel loads the picker first
       ('screen-control.js', 'calendar.js'): {'LyraCalendar'},
-      ('screen-control.js', 'projects-ui.js'): {'showTaskHistory'},
+      ('screen-control.js', 'projects-ui.js'): {'showTaskHistory', 'revealTask'},
+      ('screen-control.js', 'quick-switcher.js'): {'LyraQuickSwitcher'},  # find awaits the chosen bundle
+      ('screen-control.js', 'thread-search.js'): {'LyraThreadSearch'},
       ('screen-control.js', 'federation.js'): {'LyraFederation'},
       ('senate.js', 'hooks-admin.js'): {'LyraHooksAdmin'},  # accessed after await MOD.lazy.load('hooks-admin')
       ('agent-memory.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},

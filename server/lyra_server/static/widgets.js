@@ -10413,6 +10413,13 @@
         return { ok: false, reason: 'ended', key: k };
       }
       if (existing && existing.staged) {
+        if (o.windowed && !isNarrowPhone()) {
+          existing.restoreExpanded = false;
+          if (existing.expanded) {
+            existing.returnToStage = true;
+            collapseFull(existing, false);
+          }
+        }
         if (existing.minimized) {
           if (o.expand && !isNarrowPhone()) existing.restoreExpanded = true;
           restoreRuntime(k, { focus: o.focus !== false, skipAnim: o.skipAnim, keepAtriumOpen: isRemote });

@@ -324,11 +324,15 @@ window.LyraQuickSwitcher = (() => {
       : local.concat(found || quickMessageItems());
     const total = S.qs.items.length;
     const kept = S.qs.userMoved && S.qs.selKey ? S.qs.items.findIndex((it) => it.key === S.qs.selKey) : -1;
-    S.qs.sel = kept >= 0 ? kept : S.qs.userMoved ? S.qs.sel : 0;
-    S.qs.sel = total ? Math.max(0, Math.min(S.qs.sel, total - 1)) : 0;
+    // A prefilled switcher remains unselected across asynchronous result updates.
+    const unpicked = S.qs.sel === -1;
+    if (!unpicked) {
+      S.qs.sel = kept >= 0 ? kept : S.qs.userMoved ? S.qs.sel : 0;
+      S.qs.sel = total ? Math.max(0, Math.min(S.qs.sel, total - 1)) : 0;
+    }
     if (kept >= 0) S.qs.page = B.pageForIndex(S.qs.sel, B.LIST_PAGE_SIZE);
     const activeItem = total ? S.qs.items[S.qs.sel] : null;
-    const defaultHint = activeItem && activeItem.widget
+    const defaultHint = unpicked ? 'Choose a result or use the arrow keys' : activeItem && activeItem.widget
       ? (activeItem.floatable
         ? 'Enter to float, Shift+Enter to jump to chat, arrows to move, Esc to close'
         : 'Enter to jump to widget, arrows to move, Esc to close')
@@ -337,7 +341,7 @@ window.LyraQuickSwitcher = (() => {
     const paged = B.paginate(S.qs.items, S.qs.page || 1, B.LIST_PAGE_SIZE);
     S.qs.page = paged.page;
     const start = (paged.page - 1) * B.LIST_PAGE_SIZE;
-    if (paged.items.length && (S.qs.sel < start || S.qs.sel >= start + paged.items.length)) {
+    if (!unpicked && paged.items.length && (S.qs.sel < start || S.qs.sel >= start + paged.items.length)) {
       S.qs.sel = start;
     }
     const list = clear($('qs-list'));
@@ -389,8 +393,8 @@ window.LyraQuickSwitcher = (() => {
         renderQuick();
         if (!keep) $('qs-input').focus({ preventScroll: true });
       }, { compact: true, keepFocus: true });
-    S.qs.selKey = total ? S.qs.items[S.qs.sel].key || null : null;
-    $('qs-input').setAttribute('aria-activedescendant', total ? 'qs-opt-' + S.qs.sel : '');
+    S.qs.selKey = S.qs.items[S.qs.sel]?.key || null;
+    $('qs-input').setAttribute('aria-activedescendant', total && !unpicked ? 'qs-opt-' + S.qs.sel : '');
     const active = $('qs-opt-' + S.qs.sel);
     if (active) active.scrollIntoView({ block: 'nearest' });
   }
@@ -402,7 +406,7 @@ window.LyraQuickSwitcher = (() => {
     delete d.dataset.qsLoading;
     if (!(opts && opts.preserveInput)) $('qs-input').value = '';
     S.qs.all = quickItems();
-    S.qs.sel = 0;
+    S.qs.sel = opts?.selectFirst === false ? -1 : 0;
     S.qs.page = 1;
     S.qs.userMoved = false;
     ensureQuickRefs().catch(() => {});
@@ -470,7 +474,7 @@ window.LyraQuickSwitcher = (() => {
       quickMoveTo(S.qs.sel + step);
     } else if (ev.key === 'Enter') {
       ev.preventDefault();
-      runQuick(S.qs.sel, { secondary: ev.shiftKey });
+      if (S.qs.sel >= 0) runQuick(S.qs.sel, { secondary: ev.shiftKey });
     }
   });
 

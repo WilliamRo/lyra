@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Guided navigation (Task #553, MCP 1.2.11).** In a shared tab, the guide can open comment
+  threads, change Calendar views, show a task or project chat, arrange supported panels and
+  highlight an item. Search opens with no selection. The Owner chooses a result and the guide
+  receives none of the matches. The catalog still has 73 tools and the database stays at schema 76.
+
 - **Share one tab (Task #549, MCP 1.2.10).** The Owner can let a Senator or Consul guide one
   tab for 30 minutes with `screen`. Back restores the starting view. Stop works offline. The
   guide can suggest drafts and open permitted pages without seeing typed text or marking a chat

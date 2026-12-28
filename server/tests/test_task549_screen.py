@@ -9,6 +9,7 @@ TESTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(TESTS.parent), str(TESTS)]
 from test_task548_drafts import DraftCase, Client, PASSWORD
 from lyra_server import screen, guest_mcp
+from lyra_server.security import token_hash
 
 
 TAB = 'one-tab-with-a-long-id'
@@ -49,8 +50,10 @@ class ScreenTests(DraftCase):
     self.assertEqual(grant['scope'], 'look_and_show')
     self.assertEqual(grant['until'], self.app.now() + 1800)
 
-  def command(self, target=None):
-    future = self.pool.submit(self.tool, 'show', target=target) if target else self.pool.submit(self.tool, 'look')
+  def command(self, target=None, action=None, **fields):
+    if target is not None:
+      fields['target'] = target
+    future = self.pool.submit(self.tool, action or ('show' if target else 'look'), **fields)
     for _ in range(120):
       key = self.status().get('command_id')
       if key:
@@ -65,6 +68,95 @@ class ScreenTests(DraftCase):
     self.act('claim', command_id=key)
     self.act('ack', command_id=key, status='ok', page=page)
     return future.result(timeout=2)
+
+  def test_explicit_actions_only(self):
+    self.start()
+    mid = self.api(self.author, 'POST', self.chat + '/messages', dict(body='Notes'))['message']['id']
+    before = self.screen.seq
+    for op in ('send', 'steer', 'download', 'click', 'navigate', 'microphone', 'submit', 'edit', 'toggle'):
+      self.assertEqual(self.tool(op)['error'], 'invalid_params')
+    self.assertEqual(self.tool('find', surface='chat_search', query='notes', enter=True)['error'], 'invalid_params')
+    for surface in ('admin', 'settings', 'members', 'storage', 'credentials', 'question_card', 'composer', []):
+      self.assertEqual(self.tool('find', surface=surface, query='a')['status'], 'unavailable')
+      self.assertEqual(self.tool('arrange', panel=surface, state='open')['status'], 'unavailable')
+    for query in ('', '   ', '\u202e\x00', 'x' * 161, '/send', 'https://example.invalid', 'java\x00script:test', 1,
+                  '查看https://example.invalid', '点javascript:alert(1)', 'foo_https://example.invalid',
+                  '查WWW.example.invalid', '查data:text/html', '查_mailto:name', '查\u202eJavaScript:0'):
+      self.assertEqual(self.tool('find', surface='quick_switcher', query=query)['status'], 'unavailable')
+    for panel, state in [('sidebar', 'toggle'), ('work_drawer', True), ('calendar_span', 'open'),
+                         ('comment_panel', '3day'), ('calendar_sidebar', 'close')]:
+      self.assertEqual(self.tool('arrange', panel=panel, state=state)['status'], 'unavailable')
+    for target in [dict(kind='comment_thread', comment_thread_id=True),
+                   dict(kind='message', message_id=mid, selector='form'),
+                   dict(kind='calendar', day='2026-01-01', view='admin'),
+                   dict(kind='task', task_id=1, view='details', tab='chat'),
+                   dict(kind='project', project_id=self.project['id'], view='members'),
+                   dict(kind='widget', message_id=mid, state='click')]:
+      self.assertEqual(self.tool('show', target=target)['status'], 'unavailable')
+    for target in [dict(kind='calendar', day='2026-01-01'), dict(kind='task', task_id=True),
+                   dict(kind='message', message_id=mid, url='/'), dict(kind='chat', conversation_id=self.cid),
+                   dict(kind='project', project_id=self.project['id']), dict(kind='widget', message_id=mid)]:
+      self.assertEqual(self.tool('point', target=target)['status'], 'unavailable')
+    self.assertEqual(self.screen.seq, before)
+
+  def test_control_claim_projection_and_shared_limits(self):
+    self.start()
+    page = dict(at='chat', conversation_id=self.cid, message_ids=[], composer='empty')
+    future, key = self.command(action='find', surface='chat_search', query='  Fi\u202eeld\n notes\t')
+    claim = self.act('claim', command_id=key, conversation_id=self.cid)
+    self.assertEqual(claim['remaining_ms'], 5000)
+    self.assertEqual(claim['target'], dict(surface='chat_search', query='Field notes', conversation_id=self.cid))
+    self.act('ack', command_id=key, status='ok', page=dict(page, results=['secret']))
+    self.assertEqual(future.result(), {'status': 'ok', 'page': screen.PRIVATE})
+    self.assertEqual(self.tool('arrange', panel='sidebar', state='open')['error'], 'rate_limited')
+    self.clock.advance(1)
+    future, key = self.command(action='arrange', panel='sidebar', state='closed')
+    self.assertEqual(self.act('claim', command_id=key, conversation_id=self.cid)['action'], 'arrange')
+    self.act('ack', command_id=key, status='ok', page=dict(page, query='private', results=[12]))
+    self.assertEqual(future.result(), {'status': 'ok', 'page': dict(at='chat', conversation_id=self.cid, message_ids=[])})
+    self.assertEqual(self.tool('point', target=dict(kind='message', message_id=1))['error'], 'rate_limited')
+    self.clock.advance(2)
+    future, key = self.command(action='find', surface='quick_switcher', query='notes')
+    self.clock.advance(5)
+    self.act('claim', 409, command_id=key)
+    self.assertEqual(future.result(), {'status': 'unknown'})
+
+  def test_thread_parent_and_relative_visibility(self):
+    self.start()
+    mid = self.api(self.author, 'POST', self.chat + '/messages', dict(body='Field notes'))['message']['id']
+    tid = self.api(self.own, 'POST', f'messages/{mid}/comments',
+                   dict(quote_text='notes', body='Review'))['thread']['id']
+    target = dict(kind='comment_thread', comment_thread_id=tid)
+    page = dict(at='comment_thread', comment_thread_id=tid, message_id=mid)
+    self.assertEqual(self.tool('show', target=dict(target, message_id=mid+1))['status'], 'unavailable')
+    self.assertEqual(self.report(dict(page, quote_text='hidden', composer='empty'), target),
+                     {'status': 'ok', 'page': page})
+    self.clock.advance(1)
+    future, key = self.command(dict(kind='comment_thread', message_id=mid))
+    self.assertEqual(self.act('claim', command_id=key)['target'], dict(target, message_id=mid, conversation_id=self.cid))
+    with self.app.db.tx() as c:
+      c.execute('UPDATE comment_threads SET dismissed_at=1 WHERE id=?', (tid,))
+    self.act('ack', 409, command_id=key, page=page, status='ok')
+    self.assertEqual(future.result(), {'status': 'unavailable'})
+    self.assertEqual(self.report(page), screen.PRIVATE)
+    with self.app.db.tx() as c:
+      c.execute("UPDATE comment_threads SET dismissed_at=NULL,anchor_kind='question_card' WHERE id=?", (tid,))
+    self.clock.advance(1)
+    self.assertEqual(self.tool('show', target=target)['status'], 'unavailable')
+    with self.app.db.tx() as c:
+      c.execute("UPDATE comment_threads SET anchor_kind='body' WHERE id=?", (tid,))
+    self.api(self.own, 'POST', f'messages/{mid}/comments', dict(quote_text='Field', body='Another note'))
+    self.assertEqual(self.tool('show', target=dict(kind='comment_thread', message_id=mid))['status'], 'unavailable')
+    for kind in ('human_dm', 'agent_guest', 'unknown'):
+      with self.app.db.tx() as c:
+        c.execute("UPDATE conversations SET kind=? WHERE id=?", (kind, self.cid))
+      self.assertEqual(self.report(page), screen.PRIVATE)
+      self.assertEqual(self.tool('show', target=target)['status'], 'unavailable')
+      self.assertEqual(self.tool('point', target=dict(kind='message', message_id=mid))['status'], 'unavailable')
+      future, key = self.command(action='find', surface='chat_search', query='notes')
+      self.act('claim', 409, command_id=key, conversation_id=self.cid)
+      self.assertEqual(future.result(), {'status': 'unavailable'})
+      self.clock.advance(1)
 
   def test_auth_and_origin(self):
     plain = self.agent(self.own, f'kit{self.seq}')
@@ -203,6 +295,7 @@ class ScreenTests(DraftCase):
     for item in (parent, part, private_part, create(kind='birthday'), create(kind='errand')):
       seq = self.screen.seq
       self.assertEqual(self.tool('show', target=dict(target, entry_id=item['id'])), {'status': 'unavailable'})
+      self.assertEqual(self.tool('point', target=dict(target, entry_id=item['id'])), {'status': 'unavailable'})
       self.assertEqual(self.screen.seq, seq)
       self.assertEqual(self.report(dict(page, entry_id=item['id'])), {'at': 'private'})
 
@@ -233,11 +326,67 @@ class ScreenTests(DraftCase):
     self.start()
     seq = self.screen.seq
     self.assertEqual(self.tool('show', target=dict(kind='message', message_id=hidden)), {'status': 'unavailable'})
+    self.assertEqual(self.tool('point', target=dict(kind='message', message_id=hidden)), {'status': 'unavailable'})
     self.assertEqual(self.screen.seq, seq)
     self.assertEqual(self.report(dict(at='message', message_id=hidden)), screen.PRIVATE)
     page = dict(at='chat', conversation_id=cid, composer='empty')
     self.assertEqual(self.report(dict(page, message_ids=[hidden, mid, mid, [], hidden, True])),
                      dict(page, message_ids=[mid]))
+
+  def test_relative_claim_audit_and_revalidation(self):
+    other = self.agent(self.own, f'elm{self.seq}')
+    msg = self.api(self.own, 'POST', 'messages', dict(to=other.pid, body='Field notes'))['message']
+    cid, pid = msg['conversation_id'], self.author.pid
+    tid = self.api(self.own, 'POST', f"messages/{msg['id']}/comments",
+                   dict(quote_text='Field', body='Review'))['thread']['id']
+    with self.app.db.tx() as c:
+      c.execute("UPDATE presence SET connector='mcp' WHERE principal_id=?", (pid,))
+      c.execute("UPDATE principals SET mcp_read_all=1 WHERE id=?", (pid,))
+    self.start()
+    search = dict(action='find', surface='chat_search', query='notes')
+    work = dict(action='arrange', panel='work_drawer', state='open')
+    comments = dict(action='arrange', panel='comment_panel', state='closed')
+
+    def claim(args):
+      self.clock.advance(1)
+      future, key = self.command(**args)
+      target = self.act('claim', command_id=key, conversation_id=cid, comment_thread_id=tid)['target']
+      self.assertEqual(target['conversation_id'], cid)
+      self.assertEqual(target.get('comment_thread_id'), tid if args == comments else None)
+      return future, key
+
+    with patch.object(self.app, 'note_mcp_read_all', wraps=self.app.note_mcp_read_all) as audit:
+      for i, args in enumerate([search, work, comments], 1):
+        future, key = claim(args)
+        self.assertEqual(audit.call_count, i - 1)
+        page = dict(at='chat', conversation_id=cid) if args == comments else screen.PRIVATE
+        self.act('ack', command_id=key, status='ok', page=page, conversation_id=self.cid)
+        self.assertEqual(future.result(timeout=1)['status'], 'ok')
+        self.assertEqual(audit.call_count, i)
+        audit.assert_called_with(pid, {cid}, 'screen')
+
+      future, key = claim(comments)
+      with self.app.db.tx() as c:
+        c.execute('UPDATE comment_threads SET dismissed_at=1 WHERE id=?', (tid,))
+      self.act('ack', 409, command_id=key, status='ok', page=screen.PRIVATE)
+      self.assertEqual(future.result(timeout=1), {'status': 'unavailable'})
+
+      future, key = claim(search)
+      with self.app.db.tx() as c:
+        c.execute('UPDATE principals SET mcp_read_all=0 WHERE id=?', (pid,))
+      self.act('ack', 409, command_id=key, status='ok', page=screen.PRIVATE, conversation_id=self.cid)
+      self.assertEqual(future.result(timeout=1), {'status': 'unavailable'})
+
+      with self.app.db.tx() as c:
+        c.execute('UPDATE principals SET mcp_read_all=1 WHERE id=?', (pid,))
+      future, key = claim(work)
+      # Revoke after the ack but before the waiting MCP thread can disclose its result.
+      with self.app.db.tx() as c:
+        self.screen.browser(token_hash(next(iter(self.own.jar)).value), 'ack',
+                            dict(tab_id=TAB, session_id=self.session, command_id=key, status='ok', page=screen.PRIVATE))
+        c.execute('UPDATE principals SET mcp_read_all=0 WHERE id=?', (pid,))
+      self.assertEqual(future.result(timeout=1), {'status': 'unavailable'})
+      self.assertEqual(audit.call_count, 3)
 
   def test_read_all_once_per_disclosure(self):
     other = self.agent(self.own, f'ivy{self.seq}')

@@ -117,7 +117,7 @@ function setProjWidth(width, persist) {
 new ResizeObserver(() => { if (S.view) applyProjWidth(); }).observe(projectsGrid);
 
 // Projects, with the task in view: clears a status filter that would hide it, then a calm pulse.
-function revealTask(projectId, taskId) {
+function revealTask(projectId, taskId, { focus = true } = {}) {
   const p = (S.board && S.board.projects || []).find((x) => x.id === projectId);
   if (!p) { toast('This project is no longer on the board.', 'bad'); return; }
   const t = (p.tasks || []).find((x) => x.id === taskId);
@@ -128,6 +128,7 @@ function revealTask(projectId, taskId) {
     const index = projectTaskList(p, S.view.taskStatusFilter).indexOf(t);
     S.view.taskPage = { project: p.id, filter: S.view.taskStatusFilter, page: Math.floor(index / TASK_PAGE_SIZE) + 1 };
   }
+  if (!focus) return openProjectTab(p);
   const jump = { id: taskId, at: performance.now() };
   S.taskJump = jump;
   openProjectTab(p);

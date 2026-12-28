@@ -257,7 +257,7 @@ one has `stopped: true`), then one row per break-in read: `kind: "break_in"`, `t
 sent) and `since` (when the first turn began). The server adds these rows. Connectors keep sending only their own steps,
 and Guests never see the rows.
 
-#### Sharing one tab (Task #549, MCP 1.2.10)
+#### Sharing one tab (Tasks #549 and #553, MCP 1.2.11)
 
 The Owner can grant a Senator or Consul 30 minutes to guide one tab. Use the chat header or
 `/show` to start manually. The `screen` tool is restricted to the Owner, Senators and Consuls.
@@ -267,17 +267,40 @@ It is absent from Guest MCP. It accepts only these actions.
   `allowed`, `declined` or `timed_out`. One request can be pending for 60 seconds. Declining silences
   that agent for an hour and a timeout for ten minutes. The Owner may still start manually.
 - `{"action":"show","target":{"kind":"message","message_id":123}}` opens a typed target.
-  Other kinds are `chat` with `conversation_id`, `widget` with `message_id`, `task` with `task_id`,
-  `project` with `project_id`, and `calendar` with `day` (YYYY-MM-DD) and optional `entry_id`.
-  For birthdays use the occurrence date. For other entries use the stored date, including the
-  original date of a carried errand. The agent needs access to the target. Locked entries,
-  parts of locked events and private human conversations are unavailable.
-  One show per second and 20 per minute are allowed. A successful response includes `status: ok`
-  and the resulting page. Other outcomes include `inactive`, `busy`, `asleep`, `unavailable` and
-  `unknown`. Never automatically retry a command whose outcome is unknown.
+  Use only the fields listed for that target below.
+- `{"action":"point","target":{"kind":"message","message_id":123}}` highlights a message,
+  task or Calendar entry for about four seconds. Use its ID and, for Calendar, the day. Omit view options.
+- `{"action":"arrange","panel":"sidebar","state":"open"}` sets a panel to `open` or `closed`.
+  `sidebar` is the mobile chat list. `work_drawer` uses the current agent DM. `comment_panel`
+  uses the current or most recent loaded thread. `calendar_sidebar` shows the month and Coming up
+  on a narrow screen. `calendar_span` takes `3day` or `7day`. Fixed or inapplicable panels stay as they are.
+- `{"action":"find","surface":"chat_search","query":"field notes"}` prefills the current
+  chat search or `quick_switcher`. Only the Owner chooses a result. The query is limited to
+  160 characters. Control characters are removed. Blank queries, links and slash commands are rejected.
+  Both search surfaces report only `{"at":"private"}`.
 - `{"action":"look"}` returns the open page's type (`at`) and permitted IDs. A chat includes at most
   20 visible `message_ids` and `composer` (`empty`, `agent_draft` or `in_use`). A private page returns
   only `{"at":"private"}`. No text, browser history, selection or search terms are returned.
+
+| Show target `kind` | Required fields | Options |
+| --- | --- | --- |
+| `chat` | `conversation_id` | |
+| `message` | `message_id` | |
+| `comment_thread` | `comment_thread_id` or a parent `message_id` with one eligible thread | When supplied together, both IDs must match |
+| `task` | `task_id` | `tab` or `view` of `timeline` (default), `chat` or `details` |
+| `project` | `project_id` | `view` of `details` (default) or `chat` |
+| `calendar` | `day` (YYYY-MM-DD) | `view` of `day`, `3day`, `7day`, `month` or `coming_up`. Optional `entry_id` on the day grid |
+| `widget` | `message_id` | `state` of `open`, `expand` (default) or `close`. Narrow phones open full screen |
+
+For birthdays use the occurrence date. For other entries use the stored date, including the original
+date of a carried errand. The agent needs access to the target. Locked entries and their parts,
+private DMs, quiet actions hidden from the guide and dismissed or question-card threads are unavailable.
+
+`show`, `point`, `arrange` and `find` share a limit of one command per second and 20 per minute.
+Success returns `status` of `ok` and a sanitized `page`. Only `look` requests the composer state.
+Other outcomes include `inactive`, `busy`, `asleep`, `unavailable` and `unknown`. Never automatically
+retry a command whose outcome is unknown. These controls cannot send, edit text in the composer,
+interact with widget contents or operate other forms.
 
 The following routes under `/api/v1/screen` require the Owner's browser cookie. Writes require the
 same Origin. A random `tab_id` in session storage is reserved with a Web Lock and required on every call.
@@ -289,7 +312,7 @@ same Origin. A random `tab_id` in session storage is reserved with a Web Lock an
 | POST | `/allow`, `/decline` | `request_id` |
 | POST | `/extend` | `session_id` in the last two minutes |
 | DELETE | base path | `session_id` |
-| POST | `/claim` | `session_id`, `command_id` |
+| POST | `/claim` | `session_id`, `command_id` and, for current-chat controls, `conversation_id` and optional `comment_thread_id` |
 | POST | `/ack` | `session_id`, `command_id`, `status` and on success `page` |
 
 Unnumbered Owner SSE hints (`screen_ask`, `screen_session`, `screen_cmd`) have no replay. Only the
@@ -1527,7 +1550,7 @@ Atrium stores display preferences only. The header reads
 
 ### MCP and CLI
 
-In MCP 1.2.10 the agent catalog has 73 tools. The `calendar` tool takes `action` of `list`,
+In MCP 1.2.11 the agent catalog has 73 tools. The `calendar` tool takes `action` of `list`,
 `free_busy`, `conflicts`, `get`, `history`, `create`, `update`, `move`, `complete`,
 `reopen` or `cancel`. Use `from`, `to` and `tz` for windows, `entry_id` for an
 individual entry, and the REST fields for times, versions and reasons. The tool

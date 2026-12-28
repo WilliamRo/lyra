@@ -211,6 +211,7 @@
     listen(vv, 'resize', layout);
     listen(vv, 'scroll', layout);
     listen(root, 'lyra:kb', layout);
+    listen(shell, 'lyra:layout', layout);
     const observer = new MutationObserver(entries => {
       if (entries.some(e => e.target.classList?.contains('lw-card') ||
           Array.from(e.removedNodes).some(n => n.matches?.('.lw-card.is-expanded')))) layout();

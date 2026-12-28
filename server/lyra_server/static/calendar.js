@@ -693,10 +693,11 @@
         settle();
       }
     }
-    function setView(n) {
+    function setView(n, transient = false) {
       const keep = first;
       page.dataset.view = n;
-      if (opts.onView) opts.onView(n);
+      page.toggleAttribute('data-guided', transient);
+      if (!transient && opts.onView) opts.onView(n);
       marks();
       measure();
       each(paint);
@@ -2898,6 +2899,13 @@
         return true;
       },
       busy,
+      setView,
+      sidebar(open) {
+        if (hasRail()) return rail;
+        if (open && panel?.kind !== 'month') openPanel('month');
+        if (!open && panel?.kind === 'month') closePanel();
+        return panel?.n;
+      },
       async goto({ day, entry, current = () => true }) {
         let d = Date.parse(day) / 864e5;
         if (!Number.isInteger(d) || stopped || !current() || write || store.loading) return null;
@@ -2934,7 +2942,7 @@
       },
       page() {
         if (write || store.loading || slip?.full?.locked) return { at: 'private' };
-        if (!slip && !panel) return { at: 'calendar', day: iso(first) };
+        if (!slip && (!panel || panel.kind === 'month')) return { at: 'calendar', day: iso(first) };
         const item = slip ? sharedItem(slip.item.id, slip.item.d)
           : panel.shownErrand && sharedItem(panel.shownErrand, panel.d);
         if (!item) return { at: 'private' };
@@ -3431,6 +3439,8 @@
   window.LyraCalendar = {
     open,
     goto: target => view?.ui.goto(target),
+    span: n => view?.ui.setView(n, true),
+    sidebar: open => view?.ui.sidebar(open),
     page: () => view?.ui.page(),
     reset,
     invalidate() {

@@ -28,7 +28,8 @@
     try {
       const r = await api('GET', B.searchPath(q, { convId, limit: 30 }), undefined, {}, { signal: ac.signal });
       if (seq !== t.seq || !S.conv || S.conv.id !== convId) return;
-      t.q = q; t.results = r.results || []; t.sel = 0; t.page = 1; t.error = '';
+      t.q = q; t.results = r.results || []; t.page = 1; t.error = '';
+      if (t.sel !== -1) t.sel = 0;
     } catch (e) {
       if (seq !== t.seq || e.name === 'AbortError') return;
       t.q = q; t.results = []; t.sel = 0; t.page = 1; t.error = e.status ? `Search failed: ${e.message}` : 'Search failed: network error';
@@ -56,11 +57,11 @@
     if (t.error) { list.append(h('li', { class: 'ts-empty', role: 'presentation', text: t.error })); return; }
     if (!t.results.length) { list.append(h('li', { class: 'ts-empty', role: 'presentation', text: 'No messages match.' })); return; }
     const total = t.results.length;
-    t.sel = Math.max(0, Math.min(t.sel, total - 1));
+    if (t.sel !== -1) t.sel = Math.max(0, Math.min(t.sel, total - 1));
     const paged = B.paginate(t.results, t.page || 1, B.LIST_PAGE_SIZE);
     t.page = paged.page;
     const start = (paged.page - 1) * B.LIST_PAGE_SIZE;
-    if (paged.items.length && (t.sel < start || t.sel >= start + paged.items.length)) {
+    if (t.sel !== -1 && paged.items.length && (t.sel < start || t.sel >= start + paged.items.length)) {
       t.sel = start;
     }
     paged.items.forEach((r, offset) => {
@@ -83,6 +84,7 @@
         renderThreadSearch();
         if (!keep) input.focus({ preventScroll: true });
       }, { compact: true, keepFocus: true });
+    if (t.sel === -1) { input.removeAttribute('aria-activedescendant'); return; }
     input.setAttribute('aria-activedescendant', 'ts-opt-' + t.sel);
     const active = $('ts-opt-' + t.sel);
     if (active) active.scrollIntoView({ block: 'nearest' });
@@ -131,7 +133,8 @@
       ev.preventDefault();
       if (!t.shown) t.shown = true;
       else {
-        t.sel = (t.sel + (ev.key === 'ArrowDown' ? 1 : -1) + n) % n;
+        const at = t.sel === -1 && ev.key === 'ArrowUp' ? 0 : t.sel;
+        t.sel = (at + (ev.key === 'ArrowDown' ? 1 : -1) + n) % n;
         t.page = B.pageForIndex(t.sel, B.LIST_PAGE_SIZE);
       }
       renderThreadSearch();

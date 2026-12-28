@@ -23,6 +23,12 @@ dialog:has(> #screen-strip):not(.calendar) {
   max-height: calc(var(--app-h, 100dvh) - var(--screen-space) - 12px) !important;
   top: calc(var(--app-top, 0px) + var(--screen-space)) !important;
 }
+/* Float layout reads the computed inset in pixels, including the safe area. */
+@property --float-top { syntax: "<length>"; inherits: false; initial-value: 0px; }
+html:has(#screen-strip) .float-shell { --float-top: var(--screen-space); }
+dialog.float-shell[data-phone]:has(> #screen-strip) {
+  max-height: calc(var(--app-h, 100dvh) - var(--screen-space)) !important;
+}
 dialog.calendar:has(> #screen-strip) { padding-top: var(--screen-space); }
 html:has(#screen-strip) .lw-card.is-expanded::backdrop { background: transparent; }
 html:has(#screen-strip) .lw-card.is-expanded {
@@ -75,4 +81,17 @@ html:has(#main > #screen-strip) :is(.topbar,.conv-header) { padding-top: 3px; }
     grid-template-rows: auto 46px; row-gap: 0; }
   #screen-strip[data-state="ask"] .screen-actions { grid-column: 1 / -1; justify-content: end; }
   .screen-start button { min-height: 44px; }
+}
+
+/* A guided span is local to this Calendar, never the saved preference. */
+.cal-page[data-guided][data-view="1"] { --n: 1; }
+.cal-page[data-guided][data-view="3"] { --n: 3; }
+.screen-point {
+  outline: 3px solid light-dark(#105fca, #9bcaff) !important;
+  outline-offset: -3px;
+  box-shadow: inset 0 0 0 5px light-dark(#fff, #1c2734) !important;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .screen-point { animation: screen-pulse .8s ease-out 2; }
+  @keyframes screen-pulse { 50% { outline-offset: -6px; } }
 }

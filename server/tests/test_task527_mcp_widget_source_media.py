@@ -204,7 +204,7 @@ class McpWidgetSourceMediaTests(unittest.TestCase):
   # --- Schema & catalog -----------------------------------------------------
 
   def test_catalog_version_and_guest_exclusion(self):
-    self.assertEqual(lyra_server.__version__, '1.2.10')
+    self.assertEqual(lyra_server.__version__, '1.2.11')
     names = {t['name'] for t in MCP_TOOLS}
     self.assertIn('widget_source', names)
     self.assertIn('widget_media', names)

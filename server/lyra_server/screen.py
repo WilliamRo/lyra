@@ -6,6 +6,7 @@ from datetime import date
 import re
 import secrets
 import threading
+import unicodedata
 
 from . import read_scope
 from .db import loads
@@ -43,9 +44,33 @@ def _target(app, c, actor, raw):
   if not isinstance(raw, dict) or not isinstance(raw.get('kind'), str):
     return None
   kind = raw['kind']
+  if kind == 'comment_thread':
+    keys = set(raw) - {'kind'}
+    if not keys or keys - {'message_id', 'comment_thread_id'} or not all(_id(raw[k]) for k in keys):
+      return None
+    # A parent alone must identify one unambiguous, accessible thread.
+    sql = ("SELECT id, parent_message_id, conversation_id FROM comment_threads "
+           "WHERE dismissed_at IS NULL AND anchor_kind IN ('body','widget') AND ")
+    if 'comment_thread_id' in raw:
+      rows = c.execute(sql + 'id=?', (raw['comment_thread_id'],)).fetchall()
+    else:
+      rows = c.execute(sql + 'parent_message_id=? LIMIT 2', (raw['message_id'],)).fetchall()
+    if len(rows) != 1:
+      return None
+    tid, mid, cid = rows[0]
+    if raw.get('message_id', mid) != mid:
+      return None
+    parent = _target(app, c, actor, {'kind': 'message', 'message_id': mid})
+    if not parent or parent[0]['conversation_id'] != cid:
+      return None
+    return dict(raw, comment_thread_id=tid, message_id=mid, conversation_id=cid), parent[1]
   if kind == 'calendar':
+    if 'view' in raw and raw['view'] not in ('day', '3day', '7day', 'month', 'coming_up'):
+      return None
+    if 'entry_id' in raw and raw.get('view') in ('month', 'coming_up'):
+      return None
     day = raw.get('day')
-    if set(raw) - {'kind', 'day', 'entry_id'} or not isinstance(day, str):
+    if set(raw) - {'kind', 'day', 'entry_id', 'view'} or not isinstance(day, str):
       return None
     try:
       if date.fromisoformat(day).isoformat() != day:
@@ -71,7 +96,22 @@ def _target(app, c, actor, raw):
         return None
     return dict(raw), set()
   key = FIELDS.get(kind)
-  if not key or set(raw) != {'kind', key} or not _id(raw[key]):
+  allowed = {'kind', key}
+  if kind == 'widget':
+    allowed.add('state')
+    if raw.get('state', 'expand') not in ('open', 'expand', 'close'):
+      return None
+  if kind in ('task', 'project'):
+    allowed.add('view')
+    if kind == 'task' and 'tab' in raw:
+      if 'view' in raw:
+        return None
+      raw = dict(raw)
+      raw['view'] = raw.pop('tab')
+    views = ('timeline', 'chat', 'details') if kind == 'task' else ('chat', 'details')
+    if 'view' in raw and raw['view'] not in views:
+      return None
+  if not key or set(raw) - allowed or not _id(raw.get(key)):
     return None
   value = raw[key]
   owner = actor['kind'] == 'owner'
@@ -102,13 +142,70 @@ def _target(app, c, actor, raw):
         return None
       cid = row[0]
     chat = c.execute('SELECT kind FROM conversations WHERE id=?', (cid,)).fetchone()
-    if not chat or chat[0] in ('human_dm', 'agent_guest'):
+    if not chat or chat[0] not in ('owner_agent', 'agent_agent', 'project', 'task'):
       return None
     if not all_chats and not app._can_chat(c, cid, actor):
       return None
     raw = dict(raw, conversation_id=cid)
+  if kind in ('project', 'task') and raw.get('view') == 'chat':
+    return _target(app, c, actor, {'kind': 'chat', 'conversation_id': cid})
   unjoined = all_chats and not owner and not app._is_member(c, cid, actor['id'])
   return dict(raw), {cid} if unjoined else set()
+
+
+# MCP and browser commands share one closed vocabulary. A tab receives only
+# normalized values, never arbitrary arguments or a free-form navigation path.
+_ACTION_FIELDS = {
+  'ask': (), 'look': (), 'show': ('target',), 'point': ('target',),
+  'arrange': ('panel', 'state'), 'find': ('surface', 'query'),
+}
+
+
+def _command(app, c, actor, action, raw, binding=None):
+  if action == 'point':
+    if not isinstance(raw, dict) or raw.get('kind') not in ('message', 'task', 'calendar'):
+      return None
+    if 'view' in raw or 'tab' in raw or (raw['kind'] == 'calendar' and 'entry_id' not in raw):
+      return None
+  if action in ('point', 'show'):
+    return _target(app, c, actor, raw)
+  if action == 'arrange':
+    panel = raw['panel']
+    if panel not in ('sidebar', 'work_drawer', 'comment_panel', 'calendar_sidebar', 'calendar_span'):
+      return None
+    if raw['state'] not in (('3day', '7day') if panel == 'calendar_span' else ('open', 'closed')):
+      return None
+    return _relative(app, c, actor, raw, binding)
+  if action == 'find':
+    query = raw['query']
+    if raw['surface'] not in ('quick_switcher', 'chat_search') or not isinstance(query, str) or len(query) > 160:
+      return None
+    query = ''.join(ch for ch in query if unicodedata.category(ch)[0] != 'C' and ch not in '\u2028\u2029').strip()
+    if not query or query.startswith(('/', '\\')) or re.search(
+        r'(?ai)(?:[a-z][a-z0-9+.-]*://|(?<![a-z0-9])www\.|(?<![a-z])(?:javascript|data|mailto):)', query):
+      return None
+    return _relative(app, c, actor, dict(raw, query=query), binding)
+
+
+def _relative(app, c, actor, target, data):
+  """Bind current-chat controls at claim time. Never trust an ambient chat ID."""
+  panel = target.get('panel')
+  if data is None or (target.get('surface') != 'chat_search' and
+                      panel not in ('sidebar', 'comment_panel', 'work_drawer')):
+    return target, set()
+  cid = data.get('conversation_id')
+  if cid is None and panel:
+    return target, set()  # no applicable chat
+  chat = _target(app, c, actor, dict(kind='chat', conversation_id=cid))
+  if not chat:
+    return None
+  out = dict(target, conversation_id=cid)
+  if panel == 'comment_panel' and data.get('comment_thread_id') is not None:
+    thread = _target(app, c, actor, dict(kind='comment_thread', comment_thread_id=data['comment_thread_id']))
+    if not thread or thread[0]['conversation_id'] != cid:
+      return None
+    out.update(thread[0])
+  return out, chat[1]
 
 
 def _page(app, c, actor, page):
@@ -121,6 +218,8 @@ def _page(app, c, actor, page):
   key = FIELDS.get(at)
   if at == 'calendar':
     raw = {k: page[k] for k in ('day', 'entry_id') if k in page}
+  elif at == 'comment_thread':
+    raw = {k: page.get(k) for k in ('comment_thread_id', 'message_id')}
   elif key:
     raw = {key: page.get(key)}
   else:
@@ -138,8 +237,9 @@ def _page(app, c, actor, page):
     out['message_ids'] = [mid for mid in ids if mid not in hidden and c.execute(
       'SELECT 1 FROM messages WHERE conversation_id=? AND id=? AND comment_thread_id IS NULL',
       (raw['conversation_id'], mid)).fetchone()]
-    state = page.get('composer')
-    out['composer'] = state if state in ('empty', 'agent_draft') else 'in_use'
+    if 'composer' in page:
+      state = page['composer']
+      out['composer'] = state if state in ('empty', 'agent_draft') else 'in_use'
   return out, checked[1]
 
 
@@ -151,6 +251,7 @@ class Command:
   id: str = field(default_factory=_nonce)
   done: threading.Event = field(default_factory=threading.Event)
   claimed: bool = False
+  binding: dict = field(default_factory=dict)
   result: dict = field(default_factory=lambda: {'status': 'unknown'})
 
 
@@ -274,9 +375,9 @@ class Screen:
       if not actor:
         raise ApiError(403, 'forbidden', 'Screen access denied.')
       action = args.get('action')
-      if action not in ('ask', 'show', 'look') or set(args) != (
-          {'action', 'target'} if action == 'show' else {'action'}):
-        raise ApiError(422, 'invalid_params', 'Expected ask, look, or show with one typed target.')
+      if (not isinstance(action, str) or action not in _ACTION_FIELDS or
+          set(args) != {'action', *_ACTION_FIELDS[action]}):
+        raise ApiError(422, 'invalid_params', 'Expected a typed screen action and its exact fields.')
       if action == 'ask':
         return self._ask(actor['id'], now)
       s = self.active
@@ -284,15 +385,22 @@ class Screen:
         return {'status': 'inactive'}
       if s.command:
         return {'status': 'busy'}
-      if action == 'show':
+      raw = args['target'] if 'target' in args else {k: args[k] for k in _ACTION_FIELDS[action]}
+      if action != 'look':
         while s.shows and now - s.shows[0] >= 60:
           s.shows.popleft()
         if len(s.shows) >= 20 or s.shows and now - s.shows[-1] < 1:
           raise ApiError(429, 'rate_limited', 'Wait before showing another page.')
-        if not _target(self.app, c, actor, args['target']):
+        checked = _command(self.app, c, actor, action, raw)
+        if not checked:
           return {'status': 'unavailable'}
+        if action == 'find':
+          raw = checked[0]
+        elif action == 'show' and raw['kind'] == 'comment_thread':
+          # Pin both IDs so a replacement thread cannot take over a pending show.
+          raw = dict(raw, comment_thread_id=checked[0]['comment_thread_id'], message_id=checked[0]['message_id'])
         s.shows.append(now)
-      cmd = s.command = Command(action, args.get('target'), min(s.until, now + COMMAND_TTL))
+      cmd = s.command = Command(action, raw, min(s.until, now + COMMAND_TTL))
       self._poke('screen_cmd', s.auth, tab_id=s.tab, command_id=cmd.id)
     cmd.done.wait(max(0, min(COMMAND_TTL, cmd.deadline - self.app.now())))
     with self._locked() as (c, now):
@@ -305,9 +413,9 @@ class Screen:
         return cmd.result
       actor = _actor(self.app, c, s.agent)
       page, unjoined = _page(self.app, c, actor, cmd.result['page'])
-      # A show may land on a different page. Audit each chat once, at disclosure.
-      if action == 'show':
-        checked = _target(self.app, c, actor, cmd.target)
+      # A control may land on a different page. Audit each chat once, at disclosure.
+      if action != 'look':
+        checked = _command(self.app, c, actor, action, cmd.target, cmd.binding)
         if not checked:
           return {'status': 'unavailable'}
         unjoined.update(checked[1])
@@ -372,19 +480,29 @@ class Screen:
       if not cmd or cmd.id != data.get('command_id') or cmd.claimed != (op == 'ack'):
         raise ApiError(409, 'stale_command', 'Command unavailable.')
       actor = _actor(self.app, c, s.agent)
-      target = _target(self.app, c, actor, cmd.target) if cmd.action == 'show' else None
-      if cmd.action == 'show' and not target:
+      target = None
+      if cmd.action != 'look':
+        checked = _command(self.app, c, actor, cmd.action, cmd.target, data if op == 'claim' else cmd.binding)
+        if checked:
+          target = checked[0]
+          if op == 'claim' and cmd.action in ('arrange', 'find'):
+            # Pin only authorized IDs. An ack cannot change the scope of a relative control.
+            cmd.binding = {k: target[k] for k in ('conversation_id', 'comment_thread_id') if k in target}
+      if cmd.action != 'look' and not target:
         self._finish({'status': 'unavailable'})
         raise ApiError(409, 'stale_command', 'Command unavailable.')
       if op == 'claim':
         cmd.claimed = True
-        return {'action': cmd.action, 'target': target[0] if target else None,
+        return {'action': cmd.action, 'target': target,
                 'remaining_ms': int(1000 * (cmd.deadline - now))}
       status = data.get('status')
       if status not in ('ok', 'asleep', 'busy', 'unavailable', 'unknown'):
         raise ApiError(422, 'invalid_status', 'Invalid result.')
       result = {'status': status}
       if status == 'ok':
-        result['page'], _ = _page(self.app, c, actor, data.get('page'))
+        # Both search surfaces are private, even if a stale tab reports the underlying chat.
+        result['page'] = PRIVATE if cmd.action == 'find' else _page(self.app, c, actor, data.get('page'))[0]
+        if cmd.action in ('point', 'arrange') and result['page']['at'] == 'chat':
+          result['page'].pop('composer', None)
       self._finish(result)
       return {'acknowledged': True}
