@@ -104,6 +104,48 @@ dialog.atrium-calendar-options { width: min(360px, calc(100% - 24px)); }
 }
 .atrium-tile.is-ended { filter: saturate(.3); opacity: .8; }
 
+/* The live date belongs only to Calendar. Keep the tile's inset rim and top highlight
+   above both layers by painting the ribbon and sheet on the same surface. */
+.atrium-calendar-date {
+  --ribbon-h: 10.5px;
+  grid-template-rows: var(--ribbon-h) 1fr;
+  background:
+    linear-gradient(light-dark(#e54335, #d63a2e), light-dark(#cf2f22, #bc281d)) top / 100% var(--ribbon-h) no-repeat,
+    linear-gradient(light-dark(#fff, #f3f4f6), light-dark(#f5f6f8, #e8eaee), light-dark(#eaecf0, #dcdfe5));
+  font: 700 17.5px/1 var(--font-ui);
+}
+.atrium-calendar-date.is-lg { --ribbon-h: 16px; font-size: 27px; }
+.atrium-calendar-weekday { font-size: 6.5px; letter-spacing: .08em; }
+.atrium-calendar-date.is-lg .atrium-calendar-weekday { font-size: 9.5px; }
+.atrium-calendar-day { color: #181a1f; font-variant-numeric: tabular-nums; letter-spacing: -.04em; }
+
+.atrium-calendar-mini {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  border: 1px solid light-dark(rgba(0, 0, 0, .18), rgba(255, 255, 255, .22));
+  border-radius: 3.5px;
+  background: linear-gradient(#d63529 4px, light-dark(#fff, #eceef2) 4px) border-box;
+  padding-top: 4px;
+  color: #1a1c21;
+  font: 800 9.5px/1 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.05em;
+}
+.atrium-calendar-mini::after { content: attr(data-day); }
+
+@media (forced-colors: active) {
+  .atrium-calendar-date, .atrium-calendar-mini {
+    border: 1px solid CanvasText;
+    color: CanvasText;
+    background: Canvas;
+  }
+  .atrium-calendar-day { color: CanvasText; }
+  .atrium-calendar-mini { padding-top: 0; }
+}
+
 /* Task #401 Part 2: remote org artwork wrapper isolates dimming from opaque corner badges/focus rings. */
 .atrium-tile.is-remote:not(.is-custom) {
   background: transparent;

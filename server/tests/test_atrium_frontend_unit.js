@@ -100,6 +100,48 @@ check('fnv1a32 and resolveAutoIcon match atrium.py exactly', () => {
   assert.strictEqual(A.parseIconRef('glyph:note:teal', 99, 'Poker').ref, 'glyph:note:teal');
 });
 
+check('Calendar uses all seven English weekdays and unpadded days 1 through 31', () => {
+  // 1 January 2024 was Monday. Both ends of each local day must show the same face.
+  const weekdays = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
+  for (let d = 1; d <= 31; d++) {
+    const midnight = new Date(2024, 0, d + 1).getTime();
+    const face = { key: '2024-1-' + d, weekday: weekdays[(d - 1) % 7], day: String(d), midnight };
+    assert.deepStrictEqual(A.calendarDate(new Date(2024, 0, d).getTime()), face);
+    assert.deepStrictEqual(A.calendarDate(midnight - 1), face);
+  }
+});
+
+check('Calendar rolls over at local midnight on leap day and New Year', () => {
+  for (const [month, day, key, weekday, nextKey, nextWeekday] of [
+    [1, 29, '2024-2-29', 'THU', '2024-3-1', 'FRI'],
+    [11, 31, '2024-12-31', 'TUE', '2025-1-1', 'WED'],
+  ]) {
+    const midnight = new Date(2024, month, day + 1).getTime();
+    assert.deepStrictEqual(A.calendarDate(midnight - 1), { key, weekday, day: String(day), midnight });
+    assert.deepStrictEqual(A.calendarDate(midnight), {
+      key: nextKey, weekday: nextWeekday, day: '1', midnight: new Date(2024, month, day + 2).getTime(),
+    });
+  }
+});
+
+check('Calendar keeps English labels in a Chinese locale and follows 23- and 25-hour days', () => {
+  // Isolate the process locale and timezone. The last instant of each Sunday is already Monday in UTC.
+  const spring = Date.UTC(2026, 2, 9, 4), autumn = Date.UTC(2026, 10, 2, 5);
+  const week = Array.from({ length: 7 }, (_, i) => Date.UTC(2024, 0, i + 1, 17));
+  const instants = [Date.UTC(2026, 2, 8, 5), spring - 1, Date.UTC(2026, 10, 1, 4), autumn - 1, ...week];
+  const probe = 'require(process.argv[1]); const times = JSON.parse(process.argv[2]); ' +
+    'console.log(JSON.stringify(times.map(t => globalThis.LyraAtrium.calendarDate(t))));';
+  const output = execFileSync(process.execPath, ['-e', probe, SRC, JSON.stringify(instants)], {
+    env: { ...process.env, TZ: 'America/New_York', LANG: 'zh_CN.UTF-8', LC_ALL: 'zh_CN.UTF-8' },
+    encoding: 'utf8', timeout: 10000,
+  });
+  const march = { key: '2026-3-8', weekday: 'SUN', day: '8', midnight: spring };
+  const november = { key: '2026-11-1', weekday: 'SUN', day: '1', midnight: autumn };
+  const faces = JSON.parse(output);
+  assert.deepStrictEqual(faces.slice(0, 4), [march, march, november, november]);
+  assert.deepStrictEqual(faces.slice(4).map(f => f.weekday), ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN']);
+});
+
 check('computeStripLayout fits the measured room, keeps the phone launcher, divider, temp priority and collapse', () => {
   const mk = (prefix, n) => Array.from({ length: n }, (_, i) => ({ kind: prefix, id: i + 1 }));
   assert.deepStrictEqual(A.computeStripLayout([], [], 1440, 302).showOverflow, false);

@@ -1377,6 +1377,17 @@
     return [form(frame), short, thin];
   }
 
+  var CALENDAR_WEEKDAYS = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+  function calendarDate(now) {
+    var d = new Date(now), y = d.getFullYear(), m = d.getMonth(), day = d.getDate();
+    return {
+      key: y + '-' + (m + 1) + '-' + day,
+      weekday: CALENDAR_WEEKDAYS[d.getDay()],
+      day: String(day),
+      midnight: new Date(y, m, day + 1).getTime(),  // a local day need not last 24 hours
+    };
+  }
+
   function create(host) {
     var doc = host.document || root.document;
     var rev = -1;
@@ -1768,6 +1779,51 @@
       return isOwnerRole() && layout && (layout.native_items || []).find(function (item) {
         return item.kind === 'native' && item.id === 'calendar';
       });
+    }
+
+    // One clock for the native faces, independent of the event feed and widget glyphs.
+    var dateTimer = 0, dateKey = '', nextMidnight = 0;
+    function stopCalendarDate() {
+      if (dateTimer) root.clearTimeout(dateTimer);
+      dateTimer = 0;
+    }
+
+    function refreshCalendarDate() {
+      var pref = calendarSetting();
+      if (doc.hidden || !pref || !(pref.pinned || pref.header)) {
+        stopCalendarDate();
+        return;
+      }
+      var now = Date.now(), date = calendarDate(now);
+      if (date.key !== dateKey) {
+        dateKey = date.key;
+        doc.querySelectorAll('.atrium-calendar-date').forEach(function (tile) {
+          lineWrite(tile.querySelector('.atrium-calendar-weekday'), date.weekday);
+          lineWrite(tile.querySelector('.atrium-calendar-day'), date.day);
+        });
+        doc.querySelectorAll('.atrium-calendar-mini').forEach(function (mini) {
+          mini.setAttribute('data-day', date.day);
+        });
+      }
+      // A time zone change can move midnight even when the date stays the same.
+      if (dateTimer && date.midnight === nextMidnight) return;
+      stopCalendarDate();
+      nextMidnight = date.midnight;
+      dateTimer = root.setTimeout(function syncCalendarDate() {
+        dateTimer = 0;
+        refreshCalendarDate();
+      }, nextMidnight - now);
+    }
+
+    function buildNativeTile(entry, size) {
+      if (entry.id !== 'calendar') return buildAppTile(itemIcon(entry.item), size);
+      var date = calendarDate(Date.now());
+      return makeNode(doc, 'span', {
+        class: 'atrium-tile atrium-calendar-date' + (size === 54 ? ' is-lg' : ''), 'aria-hidden': 'true',
+      }, [
+        makeNode(doc, 'span', { class: 'atrium-calendar-weekday', text: date.weekday }),
+        makeNode(doc, 'span', { class: 'atrium-calendar-day', text: date.day }),
+      ]);
     }
 
     // Keep built-ins outside widget ordering, moving, grouping and runtime lookup.
@@ -2910,7 +2966,7 @@
         attrs['aria-haspopup'] = 'dialog';
         attrs['aria-expanded'] = popStack.some(function (p) { return p.kind === 'folder' && p.data.folderId === entry.id; }) ? 'true' : 'false';
       } else if (entry.kind === 'native') {
-        art = buildAppTile(itemIcon(entry.item), 34);
+        art = buildNativeTile(entry, 34);
         attrs['data-at-native'] = entry.id;
         attrs['aria-haspopup'] = 'dialog';
       } else if (entry.kind === 'temp') {
@@ -4611,8 +4667,8 @@
           : itemLabel(entry.item);
       var rVis = entry.kind === 'remote_item' ? remoteVisualState(entry.item) : null;
       var rKey = entry.kind === 'remote_item' ? runtimeKeyOfItem(entry.item) : null;
-      var art = entry.kind === 'folder'
-        ? buildFolderTile(entry.folder, 54, { needs: folderNeedsYou(entry.folder) })
+      var art = entry.kind === 'native' ? buildNativeTile(entry, 54)
+        : entry.kind === 'folder' ? buildFolderTile(entry.folder, 54, { needs: folderNeedsYou(entry.folder) })
         : entry.kind === 'temp'
           ? buildAppTile(resolveAutoIcon(entry.rt.remote ? remoteAutoIconSeed(entry.rt.orgId, entry.rt.mid) : entry.rt.mid, entry.rt.title), 54, {
               guest: !!entry.rt.isGuestAuthor,
@@ -7331,6 +7387,11 @@
         ring.lineProgress = view.frame.progress;
         lineFill(ring, now);
         leadNode = ring;
+      } else if (form.icon && view.it.message_id === 'calendar') {
+        // Keep the decorative date out of the line's text and accessible label.
+        leadNode = btn.querySelector('.atrium-line-ico') || makeNode(doc, 'span', {
+          class: 'atrium-line-ico', 'aria-hidden': 'true',
+        }, [makeNode(doc, 'span', { class: 'atrium-calendar-mini', 'data-day': calendarDate(now).day })]);
       } else if (form.icon) {
         leadNode = makeNode(doc, 'span', { class: 'atrium-line-ico' }, [makeSvg(doc, form.icon, 15, 1.8)]);
       }
@@ -7529,6 +7590,7 @@
     }
 
     function lineTick() {
+      refreshCalendarDate();   // focus and pageshow also reach here with only a pinned tile
       if (!lineBox || lineAway) return;
       var now = Date.now();
       syncCalendarLine();
@@ -8064,7 +8126,7 @@
 
     function lineWake() {
       if (runFig) runFig.pause(doc.hidden || run.state === 'hidden');
-      if (doc.hidden) { lineFlush(); root.clearTimeout(lineTimer); lineTimer = 0; }
+      if (doc.hidden) { stopCalendarDate(); lineFlush(); root.clearTimeout(lineTimer); lineTimer = 0; }
       else { refreshLineWidgets(); lineTick(); }
     }
 
@@ -8086,6 +8148,7 @@
       });
       layout = data;
       rev = data.rev;
+      refreshCalendarDate();
       if (calendarDialog) calendarDialog.paint();
       if (activeRemoteLaunch && !isRemoteLaunchValid(activeRemoteLaunch)) {
         cancelRemoteLaunch(false);
@@ -8367,6 +8430,8 @@
     }
 
     function reset() {
+      stopCalendarDate();
+      dateKey = '';
       clearCalendarLine();
       if (calendarDialog) { calendarDialog.el.close(); calendarDialog = null; }
       cancelRemoteLaunch(false);
@@ -8625,6 +8690,11 @@
           root.removeEventListener('resize', onWindowResize);
           root.removeEventListener('lyra:kb', onKeyboardChange);
           root.removeEventListener('lyra:fed-org-state', onFedOrgState);
+          root.removeEventListener('pagehide', lineFlush);
+          root.removeEventListener('pageshow', lineTick);
+          root.removeEventListener('focus', lineTick);
+          doc.removeEventListener('visibilitychange', lineWake);
+          if (lineMedia && lineMedia.removeEventListener) lineMedia.removeEventListener('change', scheduleRowCheck);
         }
       },
     };
@@ -8662,6 +8732,7 @@
     bindHotkeyInMap: bindHotkeyInMap,
     unbindHotkeyInMap: unbindHotkeyInMap,
     line: { check: checkLine, at: lineFrameAt, say: lineSay, forms: lineForms, meter: lineMeter },
+    calendarDate: calendarDate,
     create: create,
   };
 })(typeof window !== 'undefined' ? window : globalThis);
