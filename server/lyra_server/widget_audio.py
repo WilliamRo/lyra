@@ -972,6 +972,33 @@ class WidgetAudioMixin:
 
   # --- asset endpoints -----------------------------------------------------
 
+  def _audio_attachment(self, c, actor, w, assets):
+    """Resolve an explicit same-chat recording to a file the viewer can already download."""
+    if actor['kind'] != 'owner' or not assets:
+      return
+    public = json.loads(w['public_json'])
+    ref = public.get('recording') if isinstance(public, dict) else None
+    if not isinstance(ref, dict) or type(ref.get('assetId')) is not int:
+      return
+    message = ref.get('message')
+    asset = next((a for a in assets if a['id'] == ref['assetId']), None)
+    if not asset or type(message) is not int or not 0 < message < 2**63:
+      return
+    row = c.execute(
+      "SELECT a.id FROM messages m JOIN message_attachments ma ON ma.message_id=m.id "
+      "JOIN attachments a ON a.id=ma.attachment_id "
+      "WHERE m.id=? AND m.conversation_id=? AND m.state='delivered' AND m.cancelled_at IS NULL "
+      "AND m.sender_id=? AND a.uploader_id=m.sender_id AND a.removed_at IS NULL "
+      "AND a.sha256=? AND a.size_bytes=? AND a.mime_type=? ORDER BY ma.position LIMIT 1",
+      (message, w['conversation_id'], w['controller_principal_id'], asset['sha256'], asset['size'], asset['mime']),
+    ).fetchone()
+    if row:
+      try:
+        self._attachment_row(actor, row['id'], include_all=False)
+      except ApiError:
+        return
+      asset['attachment_id'] = row['id']
+
   def widget_audio_assets_list(self, actor, mid, *, include_all=False):
     now = self.now()
     with self.db.read() as c:
@@ -997,6 +1024,8 @@ class WidgetAudioMixin:
         if relay_ok:
           any_relay = True
         assets.append(_asset_view(r, source_online=online, relay_fallback_available=relay_ok))
+      if can_transfer:
+        self._audio_attachment(c, actor, w, assets)
       return {
         'assets': assets,
         'ice_servers': self._audio_ice_servers(),

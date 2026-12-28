@@ -135,7 +135,7 @@
     "widget-hdf5.js": "e1383114",
     "widget-history-modal.css": "7642e640",
     "widget-history-modal.js": "ef3f8eb3",
-    "widget-p2p.js": "d53a0c19",
+    "widget-p2p.js": "8c528c41",
     "widgets.css": "02e23c68",
     "widgets.js": "01af0728",
     "work-inspector.css": "4670a4c9",

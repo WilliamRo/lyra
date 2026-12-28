@@ -243,6 +243,53 @@ class WidgetAudioSignalingTests(_GuestFederationBase):
     )[0]
     self.api(self.o, 'DELETE', f'{self.base_path}/assets/{a2}', expected=200)
 
+  def test_opt_in_attachment_source_is_exact_same_chat_owner_only(self):
+    from test_task373_e2e import build_test_m4a
+    data, sha, duration = build_test_m4a(num_frames=48, pad_per_frame=256)
+    bot = self.bot_client(self.issue_bot()['token'])
+    a = self.register_asset(bot, sha=sha, size=len(data), duration_ms=duration)['asset']
+    self.allow_guest_audio()
+
+    def message(sender, cid):
+      uploader = dict(self.app.db.one('SELECT * FROM principals WHERE id=?', (sender.pid,)))
+      upload = self.app.start_upload(uploader, 'sample.m4a', len(data))['upload']
+      aid = self.app.upload_part(uploader, upload['id'], 0, data)['attachment']['id']
+      mid = self.api(sender, 'POST', f'conversations/{cid}/messages', {
+        'body': 'Audio', 'attachment_ids': [aid],
+      })['message']['id']
+      return mid, aid
+
+    def source(viewer):
+      return self.api(viewer, 'GET', f'{self.base_path}/assets')['assets'][0].get('attachment_id')
+
+    def select(mid, asset_id=a['id']):
+      public = {'recording': {'message': mid, 'assetId': asset_id}}
+      with self.app.db.tx() as c:
+        c.execute('UPDATE widget_states SET public_json=? WHERE message_id=?', (json.dumps(public), self.mid))
+
+    mid, aid = message(self.ctrl, self.cid)
+    self.assertIsNone(source(self.o))
+    for other in (message(self.ctrl, self.other_proj['conversation_id'])[0], message(self.peer, self.cid)[0],
+                  True, [], str(mid), 2**64):
+      select(other)
+      self.assertIsNone(source(self.o))
+    select(mid, True)
+    self.assertIsNone(source(self.o))
+    select(mid)
+    self.assertEqual(source(self.o), aid)
+    self.assertIsNone(source(self.g))
+    self.assertIsNone(source(bot))
+    for column, bad, correct in [('sha256', 'a' * 64, a['sha256']), ('size_bytes', 123, a['size']),
+                                 ('mime_type', 'video/mp4', a['mime']), ('removed_at', self.app.now(), None)]:
+      with self.app.db.tx() as c:
+        c.execute(f'UPDATE attachments SET {column}=? WHERE id=?', (bad, aid))
+      self.assertIsNone(source(self.o))
+      with self.app.db.tx() as c:
+        c.execute(f'UPDATE attachments SET {column}=? WHERE id=?', (correct, aid))
+    with self.app.db.tx() as c:
+      c.execute("UPDATE messages SET state='cancelled' WHERE id=?", (mid,))
+    self.assertIsNone(source(self.o))
+
   # 3. Least-privilege scope_audio_source isolation & Owner-only allow_guest_audio
   def test_scope_audio_source_isolation_and_owner_only_toggle(self):
     # Solo audio_source bot has zero general bot privileges.

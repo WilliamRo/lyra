@@ -3167,12 +3167,12 @@
       c.strip.setAttribute('data-audio-state', nextState);
       if (!skipRender) renderStrip(c);
       var msgMap = {};
-      msgMap[STATES.CONNECTING] = c.transport === 'relay' ? 'Connecting via relay' : 'Connecting directly to audio source';
+      msgMap[STATES.CONNECTING] = c.transport === 'attachment' ? 'Loading recording' : c.transport === 'relay' ? 'Connecting via relay' : 'Connecting directly to audio source';
       msgMap[STATES.VERIFYING] = 'Checking recording integrity';
       msgMap[STATES.READY] = 'Audio ready to play';
       msgMap[STATES.CACHED] = 'Audio cached on this device';
       msgMap[STATES.SENDER_UNAVAILABLE] = 'Sender offline';
-      msgMap[STATES.DIRECT_FAILED] = c.lastAttemptMode === 'relay_fallback' ? 'Could not connect to audio source' : 'Could not connect directly';
+      msgMap[STATES.DIRECT_FAILED] = c.transport === 'attachment' ? 'Could not load recording' : c.lastAttemptMode === 'relay_fallback' ? 'Could not connect to audio source' : 'Could not connect directly';
       msgMap[STATES.ACCESS_DENIED] = 'Audio unavailable';
       msgMap[STATES.STORAGE_UNAVAILABLE] = 'Play for this session, will not be saved';
       msgMap[STATES.UNSUPPORTED_FORMAT] = c.detail || 'This browser cannot play this recording';
@@ -3218,7 +3218,7 @@
       var pid = currentPid();
 
       if (st === STATES.UNCACHED) {
-        if (!noticeSeen(pid)) {
+        if (!hasAttachment(c.asset) && !noticeSeen(pid)) {
           kids.push(mkEl('p', {
             class: 'lw-audio-notice',
             text: 'Direct transfer shares your network address with the audio source.',
@@ -3233,7 +3233,7 @@
         kids.push(mkEl('div', { class: 'lw-audio-controls' }, primaryBtn));
       } else if (st === STATES.CONNECTING || st === STATES.VERIFYING) {
         var label = st === STATES.CONNECTING
-          ? (c.transport === 'relay' ? 'Connecting via relay\u2026' : 'Connecting directly\u2026')
+          ? (c.transport === 'attachment' ? 'Loading recording…' : c.transport === 'relay' ? 'Connecting via relay\u2026' : 'Connecting directly\u2026')
           : 'Checking recording\u2026';
         primaryBtn = mkEl('button', {
           type: 'button',
@@ -3321,7 +3321,7 @@
           onclick: function () { retry(c); },
         });
         kids.push(mkEl('div', { class: 'lw-audio-controls' },
-          mkEl('span', { class: 'lw-audio-meta is-bad', text: c.lastAttemptMode === 'relay_fallback' ? 'Couldn\u2019t connect' : 'Couldn\u2019t connect directly' }),
+          mkEl('span', { class: 'lw-audio-meta is-bad', text: c.transport === 'attachment' ? 'Could not load recording' : c.lastAttemptMode === 'relay_fallback' ? 'Couldn\u2019t connect' : 'Couldn\u2019t connect directly' }),
           primaryBtn
         ));
       } else if (st === STATES.ACCESS_DENIED) {
@@ -3443,7 +3443,7 @@
         var savedSeek = c.pendingSeek !== null ? c.pendingSeek : (c.currentTime > 0 ? c.currentTime : undefined);
         var savedWantPlay = !!(c.wantPlay && (!activeAudibleKey || activeAudibleKey === c.key));
         var savedNextState = c.state;
-        var offlineSender = !!(c.asset && c.asset.source_online === false);
+        var offlineSender = senderUnavailable(c.asset);
         if (typeof console !== 'undefined' && typeof console.warn === 'function') {
           console.warn('[lyra-audio] playback error code=' + errCode + ' stored=' + wasStored +
             ' fromCache=' + wasFromCache + ' retry=' + retryCount + (errMsg ? (' msg=' + errMsg) : ''));
@@ -3624,12 +3624,19 @@
       emitState(c);
     }
 
+    function hasAttachment(asset) {
+      return !!asset && Number.isSafeInteger(asset.attachment_id) && asset.attachment_id > 0;
+    }
+    function senderUnavailable(asset) {
+      return !!asset && asset.source_online === false && !hasAttachment(asset);
+    }
+
     function cancelTransfer(c) {
       if (controllers.get(c.key) !== c) return;
       c.opSeq++;
       clearPlayIntent(c);
       disposeTransfer(c, 'cancelled', true);
-      if (c.asset && c.asset.source_online === false) setState(c, STATES.SENDER_UNAVAILABLE);
+      if (senderUnavailable(c.asset)) setState(c, STATES.SENDER_UNAVAILABLE);
       else setState(c, STATES.UNCACHED);
     }
 
@@ -3822,7 +3829,7 @@
         setState(c, STATES.ACCESS_DENIED);
         return failRes('access_denied');
       }
-      if (found.source_online === false) {
+      if (senderUnavailable(found)) {
         clearPlayIntent(c);
         setState(c, STATES.SENDER_UNAVAILABLE);
         return failRes('sender_unavailable');
@@ -3957,12 +3964,64 @@
       await startTransfer(c, true);
     }
 
+    // Only the trusted host sees the attachment ID. Require the registered bytes
+    // and the same server-side binding again before publishing anything locally.
+    async function readRecording(c, asset, ctl, stale) {
+      var timer;
+      function arm() {
+        clearTimeout(timer);
+        timer = setTimeout(function () { ctl.abort(); }, STALL_TIMEOUT_MS);
+      }
+      arm();
+      try {
+        var res = await root.fetch('/api/v1/attachments/' + asset.attachment_id, {
+          credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store', signal: ctl.signal,
+        });
+        if (stale() || res.status !== 200 || (res.headers.get('Content-Type') || '').split(';')[0] !== asset.mime ||
+            !res.body || (res.headers.has('Content-Length') && Number(res.headers.get('Content-Length')) !== asset.size)) return null;
+        var buf = new Uint8Array(asset.size), hash = createSha256(), reader = res.body.getReader();
+        var offset = 0, last = 0;
+        setState(c, STATES.TRANSFERRING);
+        while (true) {
+          var part = await reader.read();
+          if (stale()) return null;
+          if (part.done) break;
+          var bytes = part.value;
+          if (!bytes.byteLength || offset + bytes.byteLength > buf.length) return null;
+          arm();
+          buf.set(bytes, offset);
+          hash.update(bytes);
+          offset += bytes.byteLength;
+          if (offset === buf.length || offset - last >= 256 * 1024) {
+            c.received = last = offset;
+            updateProgressDom(c);
+            emitState(c);
+          }
+        }
+        clearTimeout(timer);
+        setState(c, STATES.VERIFYING);
+        if (offset !== asset.size || hash.digestHex() !== asset.sha256) return null;
+        var mp4 = validateMp4Bytes(buf, { maxBytes: MAX_AUDIO_BYTES });
+        if (!mp4.ok) return null;
+        var fresh = await fetchAssetsMeta(c);
+        if (stale() || !fresh.can_transfer || !fresh.assets.some(function (a) {
+          return a.id === asset.id && a.attachment_id === asset.attachment_id && a.sha256 === asset.sha256 &&
+            a.size === asset.size && a.mime === asset.mime && a.codec === asset.codec;
+        })) return null;
+        return { bytes: buf.buffer, durationMs: mp4.durationMs };
+      } finally {
+        clearTimeout(timer);
+        ctl.abort();
+        if (c.abortCtl === ctl) c.abortCtl = null;
+      }
+    }
+
     async function startTransfer(c, autoPlay, seekSec) {
       if (controllers.get(c.key) !== c || c.suspended || !cardConnected(c)) return snapshot(c);
       var initialSeek = (typeof seekSec === 'number' && Number.isFinite(seekSec) && seekSec >= 0) ? seekSec : null;
       var pid = currentPid();
       var gen = currentGen();
-      markNoticeSeen(pid);
+      var fromAttachment = hasAttachment(c.asset);
 
       if (c.blobUrl) {
         if (autoPlay) attemptAutoPlay(c, initialSeek);
@@ -4001,6 +4060,27 @@
           attemptAutoPlay(c, seekAt, ap.intentSeq, ap.pageSeq);
         }
       }
+      async function saveRecording(bytes, durationMs, cancelled) {
+        if (!cs) return { stored: false };
+        return cs.commitVerified({
+          meta: {
+            org: currentOrg(),
+            principalId: pid,
+            convId: c.convId,
+            messageId: c.mid,
+            assetId: c.assetId,
+            sha256: found.sha256,
+            title: found.title || 'Audio recording',
+            mime: 'audio/mp4',
+            codec: 'mp4a.40.2',
+            durationMs: durationMs || Number(found.duration_ms) || 0,
+          },
+          bytes: bytes,
+          transferId: c.transferId,
+          activeKeys: activeCacheKeys(),
+          isStale: cancelled,
+        });
+      }
       function clearActiveTransferMeta() {
         if (c.transferOp === myOp) {
           c.transferOp = 0;
@@ -4011,8 +4091,8 @@
       }
 
       // Revalidate fresh authorization, asset commitment, and STUN-only ICE config before connecting.
-      c.transport = 'direct';
-      c.lastAttemptMode = 'direct';
+      c.transport = fromAttachment ? 'attachment' : 'direct';
+      c.lastAttemptMode = c.transport;
       setState(c, STATES.CONNECTING);
       c.received = 0;
       var cs = cacheFor(pid);
@@ -4120,6 +4200,32 @@
         setState(c, STATES.ACCESS_DENIED);
         return snapshot(c);
       }
+      if (hasAttachment(found) || fromAttachment) {
+        c.transport = c.lastAttemptMode = 'attachment';
+        var recording = null;
+        // A failed hosted download must never silently start a peer connection.
+        if (hasAttachment(found) && !guestViewer2) {
+          c.abortCtl = new AbortController();
+          try { recording = await readRecording(c, found, c.abortCtl, stale); }
+          catch (_e) { /* aborted, offline or no longer accessible */ }
+        }
+        if (stale()) return snapshot(c);
+        if (!recording) {
+          clearPlayIntent(c);
+          clearActiveTransferMeta();
+          setState(c, STATES.DIRECT_FAILED, 'Could not load recording');
+          return snapshot(c);
+        }
+        var saved = await saveRecording(recording.bytes, recording.durationMs, stale);
+        if (stale() || saved.cancelled) return snapshot(c);
+        var at = c.pendingTransferSeek !== null ? c.pendingTransferSeek : initialSeek;
+        clearActiveTransferMeta();
+        bindBlobPlayback(c, new Blob([recording.bytes], { type: found.mime }), saved.key || null, !!saved.stored,
+          saved.stored ? STATES.CACHED : STATES.STORAGE_UNAVAILABLE, found.id, found.sha256, at, false);
+        tryAutoPlayFromTransfer(at);
+        return snapshot(c);
+      }
+      markNoticeSeen(pid);
       if (found.source_online === false) {
         clearPlayIntent(c);
         clearActiveTransferMeta();
@@ -4537,23 +4643,8 @@
                   merged = null;
                   var storedRes = { stored: false, quotaFallback: true };
                   if (cs && !stagingFailed) {
-                    storedRes = await cs.commitVerified({
-                      meta: {
-                        org: currentOrg(),
-                        principalId: pid,
-                        convId: c.convId,
-                        messageId: c.mid,
-                        assetId: c.assetId,
-                        sha256: found.sha256,
-                        title: found.title || 'Audio recording',
-                        mime: 'audio/mp4',
-                        codec: 'mp4a.40.2',
-                        durationMs: mp4.durationMs || Number(found.duration_ms) || 0,
-                      },
-                      bytes: audioBuf,
-                      transferId: c.transferId,
-                      activeKeys: activeCacheKeys(),
-                      isStale: function () { return stale() || reportedFail || completed; },
+                    storedRes = await saveRecording(audioBuf, mp4.durationMs, function () {
+                      return stale() || reportedFail || completed;
                     });
                   } else if (cs) {
                     await cs.clearStage(c.transferId);
@@ -4910,7 +5001,7 @@
                   disposeTransfer(liveC, 'removed', true);
                   clearPlayIntent(liveC);
                   releaseMedia(liveC);
-                  if (liveC.asset && liveC.asset.source_online === false) setState(liveC, STATES.SENDER_UNAVAILABLE);
+                  if (senderUnavailable(liveC.asset)) setState(liveC, STATES.SENDER_UNAVAILABLE);
                   else setState(liveC, STATES.UNCACHED);
                 }
                 await paintList();
@@ -4938,7 +5029,7 @@
           disposeTransfer(liveC, 'removed', true);
           clearPlayIntent(liveC);
           releaseMedia(liveC);
-          if (liveC.asset && liveC.asset.source_online === false) setState(liveC, STATES.SENDER_UNAVAILABLE);
+          if (senderUnavailable(liveC.asset)) setState(liveC, STATES.SENDER_UNAVAILABLE);
           else setState(liveC, STATES.UNCACHED);
         }
         await paintList();
@@ -5087,7 +5178,7 @@
           } else {
             c.suspended = true;
             if (c.state === STATES.CONNECTING || c.state === STATES.TRANSFERRING || c.state === STATES.VERIFYING) {
-              if (c.asset && c.asset.source_online === false) setState(c, STATES.SENDER_UNAVAILABLE);
+              if (senderUnavailable(c.asset)) setState(c, STATES.SENDER_UNAVAILABLE);
               else setState(c, STATES.UNCACHED);
             } else {
               updatePlayBtn(c);

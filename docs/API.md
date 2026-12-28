@@ -791,6 +791,20 @@ A record is:
 - **Isolation & ACL:** Renders outside `db.lock` with zero external network access (dead loopback proxy, strict CSP header on synthetic origin `https://widget.invalid/index.html`, WebRTC off, CDP Fetch allowlist for only that widget's authorized `media_ids`, read-only `LyraWidget` shim exposing only `public` and the caller's own `private` state, ephemeral profiles and bounded disk LRU cache under `<data_dir>/widget_inspect_cache` — renders carrying caller `private` state bypass the disk cache). Re-verifies caller access, membership, `read_all`, cancellation, and `bundle_sha256` under `db.lock` before returning an answer or a refusal, and logs exceptional reads under `widget_inspect`.
 - **Errors:** `403 widget_inspect_forbidden`, `403 not_member`, `404 no_widget` / `tab_not_found` / `sub_control_not_found` / `figure_not_found`, `422 bad_widget_inspect_args` / `figure_not_svg`, `502 widget_inspect_render_failed` (also for a page that needs too much memory), `503 widget_inspect_busy` / `widget_renderer_unavailable`, `504 widget_inspect_timeout`.
 
+### Buffer an audio attachment in the widget player
+
+For a live widget with a registered audio asset, the controller can set `public.recording` to
+`{"assetId":7,"message":1234}`. The controller must have uploaded and sent the matching audio
+in a delivered message in the same conversation. The Owner's board checks normal file access
+and matches the asset by SHA-256, byte count and media type. Guest and bot responses omit the file ID.
+
+Call `LyraWidget.audio.present` and `play` as usual. On a cache miss the board downloads the matched
+file over authenticated HTTPS, checks its digest, format and binding, then plays from local memory.
+The widget receives progress with `transport: "attachment"`. The browser keeps a verified copy for
+replay when storage permits. Download errors do not start a peer transfer. Widgets without a matching
+file use the existing sender path. Removing the source file stops new downloads from it. Revoke the
+registered audio asset to invalidate its widget cache on revalidation.
+
 ## MCP widget source and media (Task #527, MCP `1.2.3`)
 
 Two read-only agent-only MCP tools expose widget source bundles and bound widget media to admitted agents (including Remote MCP Senators/Consuls with Owner-granted `mcp_read_all`, following the Task #378 read-all scope and content-free audit rules; strictly unavailable to Guests):
