@@ -718,6 +718,7 @@ class McpMixin:
               'refresh_token': refresh_token,
               'scope': row['scope'],
             }
+    self.screen.tick()
     if replay_detected or not issued:
       self._mcp_token_rl.fail([ip_key])
       raise OAuthError(400, 'invalid_grant', 'authorization code is invalid, expired, or reused')
@@ -808,6 +809,7 @@ class McpMixin:
               'refresh_token': new_rt,
               'scope': row['scope'],
             }
+    self.screen.tick()
     if err_out:
       self._mcp_token_rl.fail([ip_key])
       raise OAuthError(400, err_out[0], err_out[1])

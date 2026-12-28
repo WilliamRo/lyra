@@ -638,8 +638,14 @@ MCP_TOOLS = (
                'project (project_id, details or chat) or calendar (day YYYY-MM-DD, optional entry_id). '
                'Point highlights a message, task or calendar entry for four seconds. Arrange sets panel and '
                'state (3day/7day for calendar_span, otherwise open/closed). Find prefills surface with query '
-               'for the Owner to choose. Never retry unknown.',
-               ('action',), action={'type': 'string', 'enum': ['ask', 'look', 'show', 'arrange', 'point', 'find']},
+               'for the Owner to choose. Ask is Limited only. In Owner-started Full Access, an eligible Senator '
+               'may composer_read the explicitly shared idle chat and composer_edit one unique old_text with '
+               'new_text using its conversation_id and rev. Never send, change destinations or retry unknown.',
+               ('action',), action={'type': 'string', 'enum': ['ask', 'look', 'show', 'arrange', 'point', 'find',
+                                                               'composer_read', 'composer_edit']},
+               conversation_id={'type': 'integer', 'minimum': 1}, rev={'type': 'integer', 'minimum': 0},
+               old_text={'type': 'string', 'minLength': 1, 'maxLength': 64000},
+               new_text={'type': 'string', 'maxLength': 64000},
                panel={'type': 'string', 'enum': ['sidebar', 'work_drawer', 'comment_panel', 'calendar_sidebar',
                                                  'calendar_span']},
                state={'type': 'string', 'enum': ['open', 'closed', '3day', '7day']},

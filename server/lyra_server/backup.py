@@ -53,6 +53,7 @@ TABLES = ('users', 'principals', 'credentials', 'invites', 'pools', 'presence', 
           'agent_wakeups', 'agent_wakeup_audit', 'agent_wakeup_schedules', 'agent_wakeup_schedule_audit',
           'calendar_entries', 'calendar_entry_history', 'calendar_entry_attachments',
           'screen_drafts', 'screen_draft_audit',
+          'screen_access_eligibility', 'screen_access_audit',
           'widget_code_groups', 'widget_code_links', 'widget_code_audit', 'widget_code_revisions',
           'widget_records', 'widget_reactions', 'widget_record_reads', 'widget_record_log', 'widget_record_heads',
           'idle_policy', 'idle_visits')

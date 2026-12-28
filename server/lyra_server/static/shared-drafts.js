@@ -204,6 +204,7 @@ window.LyraSharedDrafts = function ({ S, TY, $, api, icon, toast, saveDraft, sen
       refresh();
     } else if (proposal && !same(proposal, accepted) && !!box.value !== occupied) draw();
     guests(S.conv);
+    apiDraft.live?.sync();
   }
 
   function retire(mark, stale) {
@@ -224,5 +225,9 @@ window.LyraSharedDrafts = function ({ S, TY, $, api, icon, toast, saveDraft, sen
     editor?.track(undo); // Programmatic edits may save without firing input.
     return { ...accepted, before: undo };
   }
-  return { place, composer, reset, sync, refresh, input, resting, sent: retire, stale: mark => retire(mark, true), mark, local };
+  const apiDraft = { place, composer, reset, sync, refresh, input, local,
+    resting: () => resting() || apiDraft.live?.blocked(),
+    mark: () => apiDraft.live?.credit() || mark(),
+    sent: retire, stale: m => m.live_edit_id ? apiDraft.live.stale(m) : retire(m, true) };
+  return apiDraft;
 };

@@ -2837,10 +2837,19 @@ def h_atrium_audit(ctx):
 @route('GET', r'/api/v1/screen', ADMIN)
 def h_screen_status(ctx):
   _require_owner(ctx)
-  return ctx.app.screen.browser(token_hash(ctx.cookie()), 'status', ctx.query())
+  query = ctx.query()
+  query['session_id'] = ctx.h.headers.get('X-Lyra-Screen-Session')
+  return ctx.app.screen.browser(token_hash(ctx.cookie()), 'status', query)
 
 
-@route('POST', r'/api/v1/screen/(start|allow|decline|extend|claim|ack)', ADMIN)
+@route('GET', r'/api/v1/screen/(access|history)', ADMIN)
+@route('POST', r'/api/v1/screen/(eligibility|revoke|undo)', ADMIN)
+def h_screen_access(ctx, op):
+  _require_owner(ctx)
+  return ctx.app.screen.manage(token_hash(ctx.cookie()), op, ctx.query() if op in ('access','history') else ctx.body())
+
+
+@route('POST', r'/api/v1/screen/(start|allow|decline|extend|claim|ack|pause|resume|share|unshare|activity|stop)', ADMIN)
 def h_screen(ctx, op):
   _require_owner(ctx)
   return ctx.app.screen.browser(token_hash(ctx.cookie()), op, ctx.body())
@@ -2865,6 +2874,11 @@ def h_draft_dismiss(ctx, cid):
 
 def _draft_args(ctx, body):
   keys = {'based_on_draft_id', 'based_on_draft_version', 'draft_appended'}
+  if 'live_edit_id' in body:
+    _require_owner(ctx)
+    if not ctx.is_admin or keys.intersection(body) or not isinstance(body['live_edit_id'], str):
+      raise ApiError(422, 'invalid_draft', 'Expected a single live edit.')
+    return {'live_edit': (token_hash(ctx.cookie()), body['live_edit_id'])}
   if not keys.intersection(body):
     return {}
   _require_owner(ctx)
@@ -4017,7 +4031,7 @@ class Handler(BaseHTTPRequestHandler):
                         h_record_remove, h_record_moderate, h_record_react, h_record_read,
                         h_idle_policy, h_idle_policy_put,
                         h_schedule_set, h_schedule_list, h_schedule_runs, h_schedule_control,
-                        h_screen_status, h_screen, h_screen_stop,
+                        h_screen_status, h_screen, h_screen_stop, h_screen_access,
                         h_draft, h_draft_dismiss, h_wakeup_set, h_wakeup_list, h_wakeup_cancel):
             self._json(ctx.response_status, out, ctx.cookie_out, cache='private, no-store')
           else:

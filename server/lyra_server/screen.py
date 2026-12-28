@@ -8,7 +8,7 @@ import secrets
 import threading
 import unicodedata
 
-from . import read_scope
+from . import drafts, read_scope, screen_access as access
 from .db import loads
 from .events import ApiError
 from .registry import is_senator
@@ -156,6 +156,7 @@ def _target(app, c, actor, raw):
 # MCP and browser commands share one closed vocabulary. A tab receives only
 # normalized values, never arbitrary arguments or a free-form navigation path.
 _ACTION_FIELDS = {
+  'composer_read': ('conversation_id',), 'composer_edit': ('conversation_id', 'rev', 'old_text', 'new_text'),
   'ask': (), 'look': (), 'show': ('target',), 'point': ('target',),
   'arrange': ('panel', 'state'), 'find': ('surface', 'query'),
 }
@@ -252,6 +253,7 @@ class Command:
   done: threading.Event = field(default_factory=threading.Event)
   claimed: bool = False
   binding: dict = field(default_factory=dict)
+  revision: int = None
   result: dict = field(default_factory=lambda: {'status': 'unknown'})
 
 
@@ -264,9 +266,10 @@ class ScreenSession:
   id: str = field(default_factory=_nonce)
   shows: deque = field(default_factory=deque)
   command: object = None
+  full: access.Grant = None
 
 
-class Screen:
+class Screen(access.FullAccess):
   def __init__(self, app):
     self.app = app
     self.active = self.pending = None
@@ -274,6 +277,14 @@ class Screen:
     self.seq = 0
     self.pokes = deque(maxlen=64)
     self.boot = _nonce()
+    self.contributions = {}
+    # A crash can leave a start without a stop. Never restore a grant on startup.
+    with app.db.tx() as c:
+      for r in c.execute("SELECT principal_id,session_ref FROM screen_access_audit "
+                         "WHERE created_at>? AND event_kind IN ('start','stop') "
+                         "GROUP BY principal_id,session_ref HAVING sum(event_kind='stop')=0",
+                         (app.now() - access.RETENTION,)).fetchall():
+        access.audit(c, app.now(), r[0], 'stop', r[1], reason='restart')
 
   @contextmanager
   def _locked(self):
@@ -305,11 +316,18 @@ class Screen:
       self.active.command = None
       if result is not None:
         cmd.result = result
+      s = self.active
+      if s.full:
+        access.audit(self.app.db.conn, self.app.now(), s.agent, cmd.action, s.full.ref,
+                     s.full.cid if cmd.action in access.COMPOSER else None, cmd.revision, cmd.result['status'])
       cmd.done.set()
 
-  def _end(self):
+  def _end(self, reason='owner'):
+    s = self.active
     self._finish()
     self.active = None
+    if s.full:
+      access.audit(self.app.db.conn, self.app.now(), s.agent, 'stop', s.full.ref, reason=reason)
     self._poke()
 
   @staticmethod
@@ -328,15 +346,25 @@ class Screen:
         self._poke()
     s = self.active
     if s:
-      if now >= s.until or not self._valid(c, s.auth, now) or not _actor(self.app, c, s.agent):
-        self._end()
-      elif s.command and s.command.deadline <= now:
+      if now >= s.until:
+        return self._end('expired')
+      if not self._valid(c, s.auth, now) or not _actor(self.app, c, s.agent):
+        return self._end('revoked')
+      if s.full:
+        if now >= s.full.idle_until:
+          return self._end('idle')
+        if access.credential(c, s.agent, now) != s.full.credential:
+          return self._end('revoked')
+        if s.full.cid and not drafts.live_writable(self.app, c, s.agent, s.full.cid):
+          self._disarm(s, 'membership')
+      if s.command and s.command.deadline <= now:
         self._finish()
 
   def logout(self, auth):
     with self._locked():
       if self.active and self.active.auth == auth:
-        self._end()
+        self._end('logout')
+      self.contributions = {k: v for k, v in self.contributions.items() if v.auth != auth}
 
   def invalidate(self, pid=None):
     """After an agent loses access, or the Owner resets credentials, wake waiters immediately."""
@@ -344,14 +372,16 @@ class Screen:
       if self.pending and (pid is None or self.pending[0] == pid):
         self.pending = None
         self._poke()
-      if self.active and self.active.agent == pid:
-        self._end()
+      if self.active and (pid is None or self.active.agent == pid):
+        self._end('revoked')
+      if pid is None:
+        self.contributions.clear()
 
   def proposal(self, pid, cid, draft_id, version):
     if self.active:
       with self._locked():
         s = self.active
-        if s and s.agent == pid:
+        if s and s.agent == pid and not s.full:
           self._poke('screen_session', s.auth, tab_id=s.tab, session_id=s.id, conversation_id=cid,
                      draft_id=draft_id, version=version)
 
@@ -376,17 +406,26 @@ class Screen:
         raise ApiError(403, 'forbidden', 'Screen access denied.')
       action = args.get('action')
       if (not isinstance(action, str) or action not in _ACTION_FIELDS or
-          set(args) != {'action', *_ACTION_FIELDS[action]}):
+          set(args) != {'action', *_ACTION_FIELDS[action]} and
+          not (action == 'composer_read' and set(args) == {'action'})):
         raise ApiError(422, 'invalid_params', 'Expected a typed screen action and its exact fields.')
       if action == 'ask':
         return self._ask(actor['id'], now)
       s = self.active
       if not s or s.agent != actor['id']:
         return {'status': 'inactive'}
+      if s.full and s.full.paused:
+        return {'status': 'paused'}
       if s.command:
         return {'status': 'busy'}
-      raw = args['target'] if 'target' in args else {k: args[k] for k in _ACTION_FIELDS[action]}
-      if action != 'look':
+      raw = args['target'] if 'target' in args else {k: args[k] for k in _ACTION_FIELDS[action] if k in args}
+      if action in access.COMPOSER:
+        denied = self._prepare(c, s, action, raw)
+        if denied:
+          if s.full:
+            access.audit(c, now, s.agent, action, s.full.ref, s.full.cid, outcome=denied)
+          return {'status': denied}
+      elif action != 'look':
         while s.shows and now - s.shows[0] >= 60:
           s.shows.popleft()
         if len(s.shows) >= 20 or s.shows and now - s.shows[-1] < 1:
@@ -399,7 +438,10 @@ class Screen:
         elif action == 'show' and raw['kind'] == 'comment_thread':
           # Pin both IDs so a replacement thread cannot take over a pending show.
           raw = dict(raw, comment_thread_id=checked[0]['comment_thread_id'], message_id=checked[0]['message_id'])
+        if s.full and action in ('show', 'find'):
+          self._disarm(s, 'navigation')
         s.shows.append(now)
+      epoch = s.full.epoch if s.full else None
       cmd = s.command = Command(action, raw, min(s.until, now + COMMAND_TTL))
       self._poke('screen_cmd', s.auth, tab_id=s.tab, command_id=cmd.id)
     cmd.done.wait(max(0, min(COMMAND_TTL, cmd.deadline - self.app.now())))
@@ -409,6 +451,9 @@ class Screen:
       if self.active is not s:
         return {'status': 'unknown'}
       read_scope.check_mcp_credential(self.app, principal)
+      if action in access.COMPOSER and cmd.result['status'] == 'ok' and (
+          s.full.paused or s.full.epoch != epoch or s.full.cid != raw['conversation_id']):
+        return {'status': 'changed'}
       if not cmd.result.get('page'):
         return cmd.result
       actor = _actor(self.app, c, s.agent)
@@ -432,8 +477,12 @@ class Screen:
     if s and (auth, tab) == (s.auth, s.tab):
       out['session'] = {'id': s.id, 'agent': _person(_actor(self.app, c, s.agent)), 'until': s.until,
                         'scope': 'look_and_show'}
+      if s.full:
+        out['session'].update(s.full.public())
       if s.command and not s.command.claimed:
         out['command_id'] = s.command.id
+        if s.full:
+          out['command_action'] = s.command.action
     return out
 
   def browser(self, auth, op, data):
@@ -443,10 +492,17 @@ class Screen:
     with self._locked() as (c, now):
       if not self._valid(c, auth, now):
         raise ApiError(401, 'login_required', 'Please sign in.')
-      if op == 'status':
-        return self._status(c, now, auth, tab)
       s = self.active
+      if op == 'status':
+        # A reloaded document may inherit sessionStorage and its tab id. It must
+        # never recover the in-memory capability from the discovery endpoint.
+        if s and s.full and (s.auth, s.tab) == (auth, tab) and data.get('session_id') != s.id:
+          self._end('reload')
+        return self._status(c, now, auth, tab)
       if op in ('start', 'allow', 'decline'):
+        full = op == 'start' and data.get('mode') == 'full'
+        if not full and data.get('mode', 'limited') != 'limited':
+          raise ApiError(422, 'invalid_mode', 'Only the Owner can start Full Access directly.')
         if op == 'start':
           pid = data.get('agent_id')
           if not (_actor(self.app, c, pid) and is_senator(self.app._principal(c, pid))):
@@ -455,22 +511,36 @@ class Screen:
           if not self.pending or data.get('request_id') != self.pending[1]:
             raise ApiError(409, 'stale_request', 'The request has ended.')
           pid = self.pending[0]
+        if full:
+          key = access.credential(c, pid, now)
+          if not key:
+            raise ApiError(403, 'forbidden', 'Choose an eligible Senator with an active credential.')
         self.pending = None
         if op == 'decline':
           self.cooldown[pid] = ('declined', now + 3600)
         else:
           if s:
-            self._end()
+            self._end('replaced')
           self.cooldown.pop(pid, None)
-          self.active = ScreenSession(auth, tab, pid, now + GRANT_TTL)
+          if full:
+            grant = access.Grant(key, now + access.IDLE)
+            access.audit(c, now, pid, 'start', grant.ref)
+            self.active = ScreenSession(auth, tab, pid, now + access.LIFETIME, full=grant)
+          else:
+            self.active = ScreenSession(auth, tab, pid, now + GRANT_TTL)
         self._poke()
         return self._status(c, now, auth, tab)
       if not s or (auth, tab, data.get('session_id')) != (s.auth, s.tab, s.id):
         raise ApiError(409, 'stale_session', 'Session ended.')
+      if op in ('activity', 'pause', 'resume', 'share', 'unshare'):
+        return self._control(c, now, s, op, data)
       if op == 'stop':
-        self._end()
+        reason = data.get('reason')
+        self._end(reason if reason in ('closed','reload','ownership_lost') else 'owner')
         return {'stopped': True}
       if op == 'extend':
+        if s.full:
+          raise ApiError(409, 'fixed_lease', 'Start a new session after this one ends.')
         if s.until - now > 120:
           raise ApiError(409, 'too_early', 'Extend in the last two minutes.')
         s.until = now + GRANT_TTL
@@ -479,6 +549,8 @@ class Screen:
       cmd = s.command
       if not cmd or cmd.id != data.get('command_id') or cmd.claimed != (op == 'ack'):
         raise ApiError(409, 'stale_command', 'Command unavailable.')
+      if cmd.action in access.COMPOSER:
+        return self._composer(c, now, s, cmd, op, data)
       actor = _actor(self.app, c, s.agent)
       target = None
       if cmd.action != 'look':
@@ -505,4 +577,10 @@ class Screen:
         if cmd.action in ('point', 'arrange') and result['page']['at'] == 'chat':
           result['page'].pop('composer', None)
       self._finish(result)
+      if s.full:
+        page = result.get('page', {})
+        if status == 'asleep' or page.get('at') == 'private':
+          self._control(c, now, s, 'pause', {'reason': 'hidden' if status == 'asleep' else 'private'})
+        elif page and (page.get('at') != 'chat' or page.get('conversation_id') != s.full.cid):
+          self._disarm(s, 'navigation')
       return {'acknowledged': True}

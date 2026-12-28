@@ -5,9 +5,25 @@ import sqlite3
 
 SCHEMA_V75 = 75
 SCHEMA_V76 = 76
+SCHEMA_V77 = 77
+
+
+def as_v76(path):
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != str(SCHEMA_V77):
+      raise AssertionError(f'fixture must be schema {SCHEMA_V77}')
+    c.execute('BEGIN')
+    if c.execute('SELECT 1 FROM screen_access_eligibility UNION ALL SELECT 1 FROM screen_access_audit LIMIT 1').fetchone():
+      raise AssertionError('unexpected v77 access data')
+    c.execute('DROP TRIGGER screen_access_role')
+    c.execute('DROP TABLE screen_access_audit')
+    c.execute('DROP TABLE screen_access_eligibility')
+    c.execute("UPDATE meta SET value='76' WHERE key='schema_version'")
+    c.execute('PRAGMA user_version=76')
 
 
 def as_v75(path):
+  as_v76(path)
   from pathlib import Path
   import importlib.util
   spec = importlib.util.spec_from_file_location('downgrade_v75', Path(__file__).resolve().parents[2] / 'scripts' / 'downgrade_v75.py')

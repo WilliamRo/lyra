@@ -9166,7 +9166,7 @@ function showDetails(m) { return openPanel('message-details', () => LyraMessageD
 
 function restoreDraft() {
   const key = draftKey();
-  const d = key && store ? store.drafts.load(key) : null;
+  const d = key && store ? sharedDrafts.live?.load(key) || store.drafts.load(key) : null;
   $('compose-body').value = d ? d.text : '';
   sharedDrafts.sync(d?.proposal || null);
   S.replyTo = null;
@@ -9203,8 +9203,10 @@ function saveDraft() {
   if (!key || !store) return;
   const attachments = S.staged.filter((i) => i.image).map((i) => attachmentMeta(i.image, i.name));
   const persistedMode = composeMode() === 'steer' ? 'queue' : composeMode();
-  store.drafts.save(key, { text: $('compose-body').value, replyToId: S.replyTo ? S.replyTo.id : null,
-    mode: persistedMode, attachments, proposal: sharedDrafts.local() });
+  const draft = { text: $('compose-body').value, replyToId: S.replyTo ? S.replyTo.id : null,
+    mode: persistedMode, attachments, proposal: sharedDrafts.local() };
+  if (sharedDrafts.live?.save(key, draft)) return;
+  store.drafts.save(key, draft);
   const hint = $('compose-body').value || attachments.length ? 'Draft saved' : '';
   if ($('draft-hint').textContent !== hint) $('draft-hint').textContent = hint;
 }
@@ -9214,6 +9216,7 @@ function flushDraft() { if (TY.draft) saveDraft(); }
 // Every way out of a chat: the draft is written while S.conv still names it, and nothing is left waiting.
 function resetTyping() {
   flushDraft();
+  sharedDrafts.live?.leave();
   sharedDrafts.reset();
   cancelAnimationFrame(TY.frame);
   clearTimeout(TY.late);
@@ -9921,6 +9924,7 @@ function finishSentEntry(entry, convId, fromLoad) {
   if (!removed) return sameConv;
   // Retrying a failed bubble must not clear newer edits in the composer.
   const unchanged = sameConv && sameDraft(entry);
+  sharedDrafts.live?.sent(entry, unchanged);
   if (sameConv && entry.proposal) {
     sharedDrafts.sent(entry.proposal);
     if (!unchanged) saveDraft();
@@ -9952,7 +9956,8 @@ async function sendEntry(entry) {
   renderImages();
   const payload = { body: entry.body, mode: entry.mode, attachment_ids: entry.attachment_ids,
     client_msg_id: entry.client_msg_id, client_sent_at: entry.client_sent_at };
-  if (entry.proposal) {
+  if (entry.proposal?.live_edit_id) payload.live_edit_id = entry.proposal.live_edit_id;
+  else if (entry.proposal) {
     payload.based_on_draft_id = entry.proposal.id;
     payload.based_on_draft_version = entry.proposal.version;
     payload.draft_appended = entry.proposal.appended;
@@ -9988,7 +9993,7 @@ async function sendEntry(entry) {
     if (sameConv) await refreshAfterSend(thread, readLimit);
   } catch (e) {
     const code = e.data && e.data.error;
-    if (code === 'stale_draft' && entry.proposal) {
+    if ((code === 'stale_draft' || code === 'stale_edit') && entry.proposal) {
       // Keep edits, discard only this version's credit.
       const idx = S.optimistic.indexOf(entry);
       if (idx < 0 || session !== S.session) return;
@@ -9999,6 +10004,8 @@ async function sendEntry(entry) {
         sharedDrafts.stale(mark);
         setComposeError('Not sent. ' + e.message, { kind: 'send' });
         renderMessages({ toBottom: true });
+      } else if (mark.live_edit_id) {
+        sharedDrafts.live.stale(mark, entry.conversation_id);
       } else if (store && entry.draftKey) {
         const saved = store.drafts.load(entry.draftKey);
         if (saved?.proposal?.id === mark.id && saved.proposal.version === mark.version) {
@@ -10040,7 +10047,8 @@ async function sendEntry(entry) {
 
 function sameDraft(entry) {
   const mark = sharedDrafts.mark();
-  return entry.proposal?.id === mark?.id && entry.proposal?.version === mark?.version
+  return entry.proposal?.live_edit_id === mark?.live_edit_id
+    && entry.proposal?.id === mark?.id && entry.proposal?.version === mark?.version
     && entry.proposal?.appended === mark?.appended
     && entry.body === $('compose-body').value && entry.reply_to_id === (S.replyTo?.id ?? null) && sameUploads(entry);
 }
@@ -10057,6 +10065,7 @@ function sameUploads(entry) {
 
 function retrySend(entry) {
   if (S.sending || sharedDrafts.resting() || TY.ime) return;
+  if (entry.proposal?.live_edit_id && !sameDraft(entry)) return toast('Review the current draft and send again.');
   setComposeError('');
   sendEntry(entry);
 }

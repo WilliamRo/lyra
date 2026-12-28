@@ -261,7 +261,7 @@ and Guests never see the rows.
 
 The Owner can grant a Senator or Consul 30 minutes to guide one tab. Use the chat header or
 `/show` to start manually. The `screen` tool is restricted to the Owner, Senators and Consuls.
-It is absent from Guest MCP. It accepts only these actions.
+It is absent from Guest MCP. Limited Mode accepts these actions.
 
 - `{"action":"ask"}` requests permission or checks the existing request. Expect `pending`, `busy`,
   `allowed`, `declined` or `timed_out`. One request can be pending for 60 seconds. Declining silences
@@ -321,6 +321,74 @@ A fresh check on reconnect can recover an unclaimed command. Sign-out, Stop, exp
 the grant. The tab also stops after 20 seconds without confirmation. Ctrl+Shift+. stops from the board.
 The guide's new proposals can enter the current chat's empty composer or update its own unchanged prior
 draft while idle. Undo and the 700 ms Send rest apply. All other proposals stay above the composer.
+
+#### Optional Full Access (Task #554, schema 77, MCP 1.2.12)
+
+Full Access adds two actions to `screen`. It never grants send permission. The Owner must both
+enable an admitted Senator and start a session in one tab. Consuls and read-all grants do not
+qualify. `ask` and `allow` still request and grant Limited Mode only.
+
+All paths below start with `/api/v1/screen`. Only an Owner cookie can use them. Writes require
+the same Origin. Cross-device management uses no tab or session capability.
+
+| Request | Body or query | Result |
+| --- | --- | --- |
+| GET `/access` | | `senators` with `id,handle,display_name,full_access_allowed` (0/1) and `active` or null |
+| POST `/eligibility` | `agent_id,full_access_allowed` (boolean) | Updated access list. False also stops this Senator's session |
+| POST `/revoke` | `session_ref` from `active` | Stops only that session, preserving eligibility |
+| GET `/history` | Optional `before` (exclusive id), `limit` (1–200) | `events` newest first, `next_before` or null |
+| POST `/undo` | `conversation_id,live_edit_id` | Retires that contribution even after Stop |
+
+Start with `POST /start` and `{tab_id,agent_id,mode:"full"}`. The writer session adds
+`scope:"full",session_ref,idle_until,paused,armed_conversation_id` to the normal grant.
+`active` carries these fields, `agent_id` and `until`. Times are Unix seconds. Keep `session.id`
+**only in document memory**. Send it as the `X-Lyra-Screen-Session` header on status GETs for
+this tab while Full Access is active. Serialize start and status requests. A matching tab without
+the capability ends the grant on reload. A different tab never receives the capability.
+
+Writer POSTs require `tab_id,session_id`. Use `/activity` only for real Owner interaction.
+Agent calls, polling and visibility alone do not renew the five-minute idle window. The two-hour
+deadline is absolute. There is no extension. Use `/pause` on background or protected views
+(optional `reason` of `hidden` or `private`), and `/resume` on explicit Owner return. Pause disarms.
+Use DELETE or `POST /stop` on Stop, pagehide or writer loss (optional `reason` of `closed`,
+`reload` or `ownership_lost`). Fail closed locally on connection loss. Stop, logout, password
+reset, credential rotation or revocation, role loss, eligibility removal and restart end access.
+
+Use `/share` with `conversation_id` only on explicit Share draft. Use `/unshare` when changing
+chats or turning it off. Each share starts fresh. Only the Senator's own Owner DM or a project
+or task chat with real membership is eligible, including chats with Guests. Never share comments,
+forms, private views, question cards, Calendar or external content. Navigation cannot arm a chat.
+Full Access disables automatic placement of separate draft proposals.
+
+1. A Senator calls `screen(action="composer_read")` with an optional `conversation_id` guard.
+   Bound status returns `command_id` and `command_action`. Use the ordinary five-second claim
+   and ack flow. On **both** requests for composer commands include `at:"chat",conversation_id,
+   idle_ms,composing,pointer_down`. A private surface pauses the session. With less than 2500 ms
+   of rest, composition, or a held pointer, omit the snapshot and expect `typing` without text.
+   A refusal has `acknowledged:false` and a status. Never apply a refused or expired command.
+2. Only a successful read **ack** (`status:"ok"`) carries `composer` with its own source
+   `conversation_id`, integer browser `rev`, `text` (up to 64000 characters), `selection:[start,end]`
+   in UTF-16 units, `reply_target_id` or null, `attachment_names` and `wake_handles` (string arrays).
+   The tool receives those fields after masking, with a server-issued `rev`. Masked text cannot
+   be patched. The server retains a digest for comparison.
+3. `screen(action="composer_edit",conversation_id=…,rev=…,old_text=…,new_text=…)` needs
+   that read and exactly one nonempty match. For edits include the current `composer` on
+   **claim**, recheck local rest, scope, source, browser revision and unique match immediately
+   before applying `target.{conversation_id,rev,old_text,new_text}`. Change text only. Keep reply,
+   files, mode and route intact. Increment the browser revision by one. Ack with the new
+   `composer` and `status:"ok"`, or report `changed` or `typing` without text on drift. On a
+   rejected acknowledgement restore only the unchanged tentative edit. Never retry blindly.
+4. A successful edit ack gives the browser a memory-only `live_edit_id`. Retain it with its Undo
+   record. Send the latest surviving ID on an Owner message or reply in that chat instead of
+   proposal fields. This adds `drafted_with` on commit. Undo removes the corresponding ID and
+   calls `/undo`. Reads and fully undone edits earn no credit. Receipts expire after 24 hours or
+   sign-out or restart. A stale receipt fails with 409 and leaves the message unsent.
+
+The audit holds only a public session reference, principal, action, conversation, revision,
+outcome, reason and timestamp. The Owner can read 30 days of metadata. Maintenance prunes
+older records. Composer contents and patches never enter audit, SSE, stored proposals or backups.
+Offline rollback with `scripts/downgrade_v76.py` requires `--yes --force --export NEW_FILE`
+when eligibility or audit rows exist. Keep that export private.
 
 #### Shared draft proposals (Task #548, MCP 1.2.8, schema 75)
 
@@ -1550,7 +1618,7 @@ Atrium stores display preferences only. The header reads
 
 ### MCP and CLI
 
-In MCP 1.2.11 the agent catalog has 73 tools. The `calendar` tool takes `action` of `list`,
+In MCP 1.2.12 the agent catalog has 73 tools. The `calendar` tool takes `action` of `list`,
 `free_busy`, `conflicts`, `get`, `history`, `create`, `update`, `move`, `complete`,
 `reopen` or `cancel`. Use `from`, `to` and `tz` for windows, `entry_id` for an
 individual entry, and the REST fields for times, versions and reasons. The tool

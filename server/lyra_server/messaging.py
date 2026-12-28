@@ -729,7 +729,7 @@ class MessagingMixin:
            attachment_ids=None, client_sent_at=None, conversation_id=None, *, steer_target_id=None,
            awaiting_owner=False, hook_fallback=False, legatus_transport=False, compact=None,
            question_card_index=None, mcp_steer=False, based_on_draft_id=None,
-           based_on_draft_version=None, draft_appended=False):
+           based_on_draft_version=None, draft_appended=False, live_edit=None):
     """Sender always comes from the credential, never from the request body."""
     with self.db.tx() as c:
       if mcp_steer:
@@ -745,8 +745,11 @@ class MessagingMixin:
         legatus_transport=legatus_transport, compact=compact, question_card_index=question_card_index,
         mcp_steer=mcp_steer,
       )
-      if based_on_draft_id is not None and not res['duplicate']:
-        drafts.credit(self, c, sender, res['message'], based_on_draft_id, based_on_draft_version, draft_appended)
+      if not res['duplicate'] and (based_on_draft_id is not None or live_edit is not None):
+        if live_edit is not None:
+          self.screen.credit_live(c, sender, res['message'], *live_edit)
+        else:
+          drafts.credit(self, c, sender, res['message'], based_on_draft_id, based_on_draft_version, draft_appended)
         res['message'] = self.message_view(res['message']['id'], c=c, viewer=sender)
       if mcp_steer:
         summary = self._mcp_steer_summary(c, res)
@@ -1404,10 +1407,10 @@ class MessagingMixin:
   def reply(self, sender, message_id, body, mode=None, client_msg_id=None, attachment_ids=None,
             client_sent_at=None, *, awaiting_owner=False, hook_fallback=False, legatus_transport=True, compact=None,
             question_card_index=None, steer_target_id=None, mcp_steer=False, based_on_draft_id=None,
-            based_on_draft_version=None, draft_appended=False):
+            based_on_draft_version=None, draft_appended=False, live_edit=None):
     return self.send(sender, None, body, mode=mode, client_msg_id=client_msg_id,
                      based_on_draft_id=based_on_draft_id, based_on_draft_version=based_on_draft_version,
-                     draft_appended=draft_appended,
+                     draft_appended=draft_appended, live_edit=live_edit,
                      steer_target_id=steer_target_id, mcp_steer=mcp_steer,
                      reply_to_id=int(message_id), attachment_ids=attachment_ids,
                      client_sent_at=client_sent_at, awaiting_owner=awaiting_owner, hook_fallback=hook_fallback,

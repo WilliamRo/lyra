@@ -12,6 +12,15 @@
   const presses = new Set(), modals = [];
   const top = () => modals.filter(d => d.isConnected && d.open).at(-1);
   const fresh = () => active && now() < due && now() - lastConfirmed < 20000 && owner();
+  const full = () => active?.scope === 'full';
+  let idleDue, lastActivity, ticker, refreshAgain, stopRetry, lastInteraction = 0;
+  // Only the granting document holds this capability. An inherited tab id alone is insufficient.
+  const live = sharedDrafts.live = window.LyraLiveComposer({
+    session: () => full() && fresh() && now() < idleDue ? active : null,
+    control, protect, note, resting: () => ({
+      idle_ms: Math.max(0, now() - Math.max(lastInteraction, TY.at)), composing: !!TY.ime, pointer_down: !!presses.size,
+    }),
+  });
   const agentName = a => a.display_name || 'Agent';
   const face = a => avatar({ ...a, kind: 'agent' }, 'xs', { status: null });
   const btn = (text, action, cls) => h('button', { type: 'button', class: cls || '', 'data-screen': action },
@@ -40,6 +49,17 @@
     return lock;
   }
 
+  // The board's top bar can resize independently above Full Access. Float
+  // bounds add the visual viewport offset themselves, so reserve only the inset.
+  function layoutFloats() {
+    const style = document.documentElement.style;
+    if (strip.matches('#main > .full-strip')) {
+      const bottom = strip.getBoundingClientRect().bottom - (window.visualViewport?.offsetTop || 0);
+      style.setProperty('--screen-bottom', Math.ceil(bottom) + 'px');
+    } else style.removeProperty('--screen-bottom');
+    for (const shell of document.querySelectorAll('.float-shell')) shell.dispatchEvent(new Event('lyra:layout'));
+  }
+  const floatBounds = new ResizeObserver(layoutFloats);
   function moveStrip() {
     if (!painted) return;
     const root = top() || $('main');
@@ -49,6 +69,10 @@
     else strip.removeAttribute('popover');
     root.prepend(strip);
     if (strip.hasAttribute('popover')) strip.showPopover();
+    // Observe anew even when moving between same-sized board and dialog strips.
+    floatBounds.disconnect();
+    floatBounds.observe(strip, { box: 'border-box' });
+    if (full() && root === $('main')) floatBounds.observe(root.querySelector('.topbar'), { box: 'border-box' });
   }
 
   // Dialogs enter the browser top layer in opening order, not DOM order.
@@ -59,6 +83,7 @@
     if (i !== -1) modals.splice(i, 1);
     if (dialog.open && dialog.isConnected) modals.push(dialog);
     moveStrip();
+    if (full()) protect();
   }
   document.querySelectorAll('dialog:modal').forEach(remember);
   HTMLDialogElement.prototype.showModal = function () {
@@ -68,12 +93,9 @@
   document.addEventListener('close', e => {
     if (e.target instanceof HTMLDialogElement) { remember(e.target); checkNavigation(); }
   }, true);
-  // An existing top-layer popover needs fresh bounds on mount, resize and Stop.
-  new ResizeObserver(() => {
-    for (const shell of document.querySelectorAll('.float-shell')) shell.dispatchEvent(new Event('lyra:layout'));
-  }).observe(strip);
   const layers = new MutationObserver(() => {
     if (painted && (!strip.isConnected || strip.parentNode !== (top() || $('main')))) moveStrip();
+    if (full()) protect();
     checkNavigation();
     // Project details and passive refreshes can replace a pointed row. Keep the original deadline.
     if (ring && !ring.isConnected && ring.matches('.task')) {
@@ -85,8 +107,73 @@
     }
   });
 
+  function isProtected() {
+    return !!(document.hidden || !['chats', 'projects', 'agents'].includes(currentTab()) ||
+        top() || document.querySelector('dialog[open], #lightbox:not([hidden]), .lw-card.is-expanded') ||
+        document.activeElement?.closest('iframe, .md-q, #messages input, #messages textarea, .comment-panel') ||
+        [...document.querySelectorAll('input[type=password]')].some(el => el.getClientRects().length) ||
+        window.LyraFederation?.hasActiveThread?.() ||
+        (threadVisible() && (['human_dm', 'agent_guest'].includes(S.conv.kind) || !$('thread-search').hidden)));
+  }
+
+  function protect() {
+    if (!full() || active.paused) return false;
+    if (isProtected()) {
+      control('pause', { reason: document.hidden ? 'hidden' : 'private' });
+      return false;
+    }
+    live.sync();
+    return true;
+  }
+
+  function note(label) {
+    ticker = { label, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) };
+    paint();
+  }
+
+  function paintFull(person) {
+    const minutes = Math.max(1, Math.ceil((due - now()) / 60000));
+    const state = active.paused ? 'paused' : 'full';
+    const stamp = [state, person.id, minutes, ticker?.label, ticker?.time].join('/');
+    if (painted === stamp) return;
+    const name = agentName(person), short = name.replace(/^Senator\s+/i, '') || name;
+    const pair = (wide, narrow) => [h('span', { class: 'fa-wide', text: wide }), h('span', { class: 'fa-narrow', text: narrow })];
+    const time = (minutes >= 60 ? Math.floor(minutes / 60) + 'h ' : '') + (minutes % 60) + 'm';
+    const button = (op, label, ...kids) => h('button', { type: 'button', 'data-screen': op,
+      class: 'fa-' + op, title: label, 'aria-label': label }, ...kids);
+    const paused = active.paused, action = paused ? 'Resume' : 'Pause';
+    const status = ticker?.label || 'Started';
+    const focus = strip.contains(document.activeElement) && document.activeElement.dataset.screen;
+    painted = stamp;
+    strip.dataset.state = state;
+    strip.className = 'full-strip';
+    strip.replaceChildren(
+      button('return', 'Back to conversations', icon('back', 18)),
+      h('div', { class: 'fa-identity' },
+        h('span', { class: 'fa-pencil' }, icon('edit', 15)),
+        h('b', { text: paused ? 'Paused' : 'Full access' }),
+        h('strong', { title: name }, pair('Senator ' + short, short))),
+      h('div', { class: 'fa-bounds' }, h('b', {}, time, h('span', { class: 'fa-wide', text: ' left' })),
+        ' · 5m idle', h('span', { class: 'fa-wide', text: ' limit' })),
+      button('history', 'Access history · ' + status, icon('rotateCcw', 15),
+        pair(status, status.replace(' your ', ' ')), h('time', { text: ticker?.time }), icon('chevron', 12)),
+      button(paused ? 'resume' : 'pause', action, h('span', { class: 'fa-face' },
+        h('i', { 'aria-hidden': 'true' }), h('span', { text: action }))),
+      button('stop', 'Stop (Ctrl+Shift+.)', h('span', { class: 'fa-face' },
+        h('i', { 'aria-hidden': 'true' }), 'Stop', h('kbd', { text: 'Ctrl+Shift+.' }))));
+    moveStrip();
+    if (focus) strip.querySelector('[data-screen="' + focus + '"]')?.focus({ preventScroll: true });
+  }
+
   function paint() {
     clearTimeout(change);
+    if (full()) {
+      if (!painted) layers.observe(document.body, { childList: true, subtree: true, attributes: true,
+        attributeFilter: ['hidden', 'open', 'data-chat-thread', 'data-tab'] });
+      paintFull(active.agent);
+      return;
+    }
+    strip.className = '';
     const state = lost ? 'lost' : active ? due - now() <= 120000 ? 'extend' : previous ? 'after' : 'on' :
       ask ? 'ask' : '';
     const person = (active || lost || ask)?.agent;
@@ -100,6 +187,8 @@
       painted = '';
       layers.disconnect();
       strip.remove();
+      floatBounds.disconnect();
+      layoutFloats();
       return;
     }
     if (!painted) layers.observe(document.body, { childList: true, subtree: true });
@@ -135,7 +224,8 @@
     const status = op === 'status', stop = op === 'stop';
     return api(status ? 'GET' : stop ? 'DELETE' : 'POST',
       path + (status ? '?passive=1&tab_id=' + encodeURIComponent(tab) : stop ? '' : '/' + op),
-      status ? undefined : { tab_id: tab, ...data }, {}, { timeoutMs: 4500, signal });
+      status ? undefined : { tab_id: tab, ...data },
+      status && full() ? { 'X-Lyra-Screen-Session': active.id } : {}, { timeoutMs: 4500, signal });
   }
 
   let ring, pointTimer;
@@ -155,6 +245,8 @@
     command?.abort();
     command = null;
     active = ask = lost = pending = null;
+    ticker = null;
+    live.stop();
     forget();
     const calendar = document.querySelector('dialog.calendar[open] .cal-page[data-guided]');
     if (calendar && !calendar.querySelector('.cal-seg')?.offsetWidth) setSpan(calendar, 7);
@@ -174,11 +266,25 @@
   function end(reason) {
     const session = active;
     clearSession();
-    if (reason && session) lost = { agent: session.agent, reason };
+    if (reason && session && session.scope !== 'full') lost = { agent: session.agent, reason };
     paint();
-    if (session) stopRemote(session.id);
+    if (session?.scope === 'full') {
+      if (reason) toast(reason);
+      stopFull(session.id, tab);
+    } else if (session) stopRemote(session.id);
+  }
+  function stopFull(session_id, tab_id, reason) {
+    const body = { session_id, tab_id, reason };
+    stopRetry = body;
+    fetch(path + '/stop', { method: 'POST', credentials: 'same-origin', keepalive: true,
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(r => {
+      if (stopRetry === body && (r.ok || r.status === 409)) stopRetry = null;
+    }).catch(() => {});
   }
   function reset() {
+    stopRetry = null;
+    live.reset();
+    $('access-drawer')?.close();
     if (!tab) return;
     clearSession();
     pauseRead = null;
@@ -196,7 +302,11 @@
       active = data.session;
       lost = null;
       lastConfirmed = now();
-      sessionStorage.setItem(saved, JSON.stringify({ boot: data.boot, agent: active.agent }));
+      if (full()) {
+        sessionStorage.removeItem(saved);
+        idleDue = now() + (active.idle_until - data.now) * 1000;
+        if (old?.id !== active.id) lastActivity = now();
+      } else sessionStorage.setItem(saved, JSON.stringify({ boot: data.boot, agent: active.agent }));
     } else if (!old && !lost) {
       const prior = sessionStorage.getItem(saved);
       if (prior) {
@@ -207,7 +317,8 @@
         } catch (_) {}
       }
     }
-    if (old && !active && old.boot !== data.boot && old.boot) lost = { agent: old.agent, reason: 'Ended, Lyra restarted' };
+    if (old && old.scope !== 'full' && !active && old.boot !== data.boot && old.boot)
+      lost = { agent: old.agent, reason: 'Ended, Lyra restarted' };
     if (active) active.boot = data.boot;
     ask = data.ask;
     if (ask) lost = null;
@@ -218,42 +329,105 @@
       clearInterval(timer);
       timer = setInterval(tick, 500);
     }
+    if (full()) {
+      if (!ticker) note('Started');
+      live.sync();
+      protect();
+    }
     paint();
-    if (active && data.command_id) execute(data.command_id);
+    if (active && !active.paused && data.command_id) execute(data.command_id, data.command_action);
   }
   function tick() {
+    if (full() && (now() >= due || now() >= idleDue)) {
+      clearSession();
+      paint();
+      check();
+      return;
+    }
     if (now() >= due) return end();
+    if (full()) protect();
     if (active && now() - lastConfirmed >= 20000) return end('Ended, connection lost');
     if (active && now() - lastConfirmed >= 7500 && !checking && navigator.onLine) check();
     paint();
   }
-  let checking;
+  // Serialize writer controls. Closing a gate takes effect locally even while an
+  // older request is in flight. Only the newest response can open one.
+  let checking, controlling = 0, controls = Promise.resolve(), generation = 0;
+  function control(op, fields = {}) {
+    if (!full()) return;
+    const session_id = active.id, ticket = ++generation;
+    if (op === 'pause' || op === 'unshare') {
+      active.armed_conversation_id = null;
+      if (op === 'pause') active.paused = true;
+      command?.abort();
+      live.stop();
+      paint();
+    }
+    controlling++;
+    controls = controls.then(async () => {
+      if (session_id !== active?.id) return;
+      if (op === 'resume' && isProtected()) return; // View changed while waiting for a prior control.
+      const data = await call(op, { session_id, ...fields });
+      if (ticket === generation && session_id === active?.id) apply(data);
+    }).catch(e => {
+      if (session_id !== active?.id) return;
+      if (op === 'share' && e.status === 403) {
+        toast(e.message, 'bad');
+        refreshAgain = true;
+      } else end(e.status ? 'Session ended' : 'Ended, connection lost');
+    }).finally(() => {
+      controlling--;
+      refresh();
+    });
+    return controls;
+  }
   function check() {
-    if (!owner() || !tab || starting) return;
-    const seq = ++readSeq, stamp = epoch;
+    if (!owner() || !tab) return;
+    if (starting || checking || controlling) { refreshAgain = true; return checking; }
+    const seq = ++readSeq, stamp = epoch, ticket = generation;
     checking = call('status').then(data => {
-      if (owner() && seq === readSeq && stamp === epoch) apply(data);
-    }).catch(() => {}).finally(() => { if (seq === readSeq) checking = null; });
+      if (owner() && seq === readSeq && stamp === epoch && ticket === generation) apply(data);
+    }).catch(() => {
+      if (full() && stamp === epoch) end('Ended, connection lost');
+    }).finally(() => {
+      if (seq === readSeq) checking = null;
+      refresh();
+    });
     return checking;
+  }
+  function refresh() {
+    if (refreshAgain && !starting && !checking && !controlling) {
+      refreshAgain = false;
+      check();
+    }
   }
   async function act(op, data) {
     if (starting) return;
     starting = true;
-    const stamp = ++epoch;
+    const stamp = epoch, writerTab = tab;
     try {
+      if (checking) await checking;
+      if (stamp !== epoch || !owner() || !tab || full()) return;
+      ++epoch;
       const result = await call(op, data);
-      if (stamp === epoch && owner()) apply(result);
+      if (stamp + 1 === epoch && owner() && tab) apply(result);
+      else if (result.session?.scope === 'full') stopFull(result.session.id, writerTab, 'ownership_lost');
       else if (result.session) stopRemote(result.session.id);
     } catch (e) {
-      if (stamp === epoch) toast(e.message, 'bad');
+      if (stamp + 1 === epoch) toast(e.message, 'bad');
     } finally {
       starting = false;
-      if (owner() && stamp === epoch) check();
+      if (owner()) check();
     }
   }
   function manual(preferred) {
     return openPanel('screen-start', () => window.LyraScreenStart(
-      (S.board?.agents || []).filter(eligible), preferred, agent_id => act('start', { agent_id })));
+      (S.board?.agents || []).filter(eligible), preferred, agent_id => act('start', { agent_id }),
+      id => accessPanel('access', id)));
+  }
+  function accessPanel(view, preferred = active?.agent.id || recipientAgent()?.id) {
+    return openPanel('screen-start', current => window.LyraScreenStart.access(view, preferred, current,
+      tab && (agent_id => act('start', { agent_id, mode: 'full' })), check, () => controls));
   }
 
   function trigger(a) {
@@ -639,8 +813,8 @@
     pointed.style.top = Math.min(innerHeight - 40, Math.max(strip.getBoundingClientRect().bottom + 5, y)) + 'px';
   }
 
-  async function execute(id) {
-    if (!fresh() || !id) return;
+  async function execute(id, kind) {
+    if (!fresh() || !id || (full() && !protect())) return;
     // The next hint can beat the previous acknowledgement's HTTP response.
     if (command) {
       if (command.id !== id) command.checkAfter = true;
@@ -652,6 +826,22 @@
     const start = now();
     let until = start + 5000, timeout;
     const current = () => !signal.aborted && stamp === epoch && fresh() && now() < until && !document.hidden;
+    async function post(op, fields) {
+      const result = await call(op, { ...data, ...fields }, signal);
+      if (op === 'claim' && result.remaining_ms != null) {
+        until = Math.min(until, start + result.remaining_ms);
+        timeout = setTimeout(() => job.abort(), Math.max(0, until - now()));
+      }
+      return result;
+    }
+    function failed(error) {
+      // Never retry a claim or ack. On transport loss fail closed immediately.
+      if (full() && stamp === epoch && !signal.aborted && !error.status) end('Ended, connection lost');
+    }
+    if (full() && ['composer_read', 'composer_edit'].includes(kind)) {
+      job.composer = true;
+      return live.exchange(kind, current, post).catch(failed).finally(finish);
+    }
     try {
       const cmd = await call('claim', { ...data, ...context() }, signal);
       until = Math.min(until, start + cmd.remaining_ms);
@@ -670,13 +860,18 @@
           } catch (_) { status = 'unavailable'; }
         }
       }
+      if (full() && !protect()) return;
       if (!signal.aborted && epoch === stamp && fresh() && now() < until) {
         if (document.hidden) status = 'asleep';
         await call('ack', { ...data, status, page: status === 'ok' ? page(cmd.action === 'look') : undefined }, signal);
       }
-    } catch (_) {
-      // A missed claim or acknowledgement is never retried.
+      if (full() && current() && status === 'ok') note(cmd.action === 'look' ? 'Viewed page' : 'Guided tab');
+    } catch (e) {
+      failed(e);
     } finally {
+      finish();
+    }
+    function finish() {
       clearTimeout(timeout);
       if (command === job) {
         command = null;
@@ -694,7 +889,7 @@
     sharedDrafts.place((p, accepted, composer) => {
       if (p.id !== hint.draft_id || p.version !== hint.version) return false;
       pending = null;
-      return fresh() && active.id === hint.session_id && active.agent.id === p.author_id &&
+      return fresh() && !full() && active.id === hint.session_id && active.agent.id === p.author_id &&
         S.conv?.id === hint.conversation_id && now() < hint.deadline && threadVisible() && !top() &&
         !document.hidden && !window.LyraFederation?.hasActiveThread?.() &&
         (composer === 'empty' || (composer === 'agent_draft' && accepted.id === p.id &&
@@ -706,15 +901,19 @@
     if (!owner()) return;
     const generation = S.session;
     if (!await identify()) {
+      if (type === 'history' && generation === S.session && owner()) return accessPanel('history');
       if (type === 'manual') toast('This browser cannot reserve a single tab.');
       return;
     }
     if (generation !== S.session || !owner()) return;
     const data = raw ? JSON.parse(raw) : {};
+    if (type === 'screen_session') $('access-drawer')?.dispatchEvent(new Event('accesschange'));
     if (data.tab_id && data.tab_id !== tab) return;
-    if (type === 'manual') return manual(recipientAgent());
+    if (type === 'access' || type === 'history') return accessPanel(type);
+    if (type === 'manual') return full() ? accessPanel('access') : manual(recipientAgent());
     if (type === 'screen_cmd') {
-      if (!fresh()) return check();
+      // The SSE hint contains no action. Discover it only on the bound writer.
+      if (!fresh() || full() || starting) return check();
       return execute(data.command_id);
     }
     if (type === 'connect') {
@@ -722,7 +921,7 @@
       if (S.conv?.kind === 'owner_agent') renderThreadHeader();
     }
     if (data.draft_id) {
-      if (fresh() && painted && active.id === data.session_id && threadVisible() && !document.hidden && !top() &&
+      if (fresh() && !full() && painted && active.id === data.session_id && threadVisible() && !document.hidden && !top() &&
           S.conv?.id === data.conversation_id && !presses.size && !TY.ime) {
         pending = { ...data, deadline: now() + 5000 };
         offer();
@@ -738,19 +937,38 @@
       end();
       return;
     }
+    if (full() && !active.paused && e.target.closest?.('.md-q, .comment-panel')) control('pause', { reason: 'private' });
+    if (full() && e.isTrusted && !document.hidden && !active.paused && !controlling && now() - lastActivity >= 1000) {
+      lastActivity = now();
+      control('activity');
+    }
     if (e.target.closest?.('#screen-strip')) return;
-    idle = now();
+    lastInteraction = idle = now();
     pending = null;
     unpoint();
     if (e.target.closest?.('#messages, #composer, .conv-main')) pauseRead = null;
     if (previous) requestAnimationFrame(checkNavigation);
-    if (command) command.abort();
+    if (command && !command.composer) command.abort();
   }
   strip.addEventListener('click', e => {
     e.stopPropagation();
     const op = e.target.closest('button')?.dataset.screen;
-    if (!op || now() < prevent) return;
+    if (!op || (!full() && now() < prevent)) return;
     if (op === 'stop') return end();
+    if (full()) {
+      if (op === 'history') return accessPanel('history');
+      if (op === 'return') return goBackToList();
+      if (op === 'resume' && isProtected()) {
+        // The board's toast region is inert behind a modal.
+        const dialog = top();
+        let box = dialog?.querySelector(':scope > .toasts');
+        if (dialog && !box) dialog.append(box = h('div', { class: 'toasts' }));
+        return toast(dialog ? 'Close this dialog to resume Full Access.' :
+          'Leave the private view to resume Full Access.', 'bad', null, box);
+      }
+      if (op === 'resume' || op === 'pause') return control(op);
+      return;
+    }
     if (op === 'close') return end();
     if (op === 'back') return back();
     if (op === 'again') return lost && act('start', { agent_id: lost.agent.id });
@@ -769,8 +987,20 @@
       if (!ring) unpoint();
     }
   }, true);
-  window.addEventListener('online', () => { if (retryStop && owner()) stopRemote(retryStop); });
+  document.addEventListener('visibilitychange', protect);
+  document.addEventListener('focusin', protect);
+  window.addEventListener('blur', () => presses.clear());
+  window.addEventListener('offline', () => { if (full()) end('Ended, connection lost'); });
+  window.addEventListener('online', () => {
+    if (retryStop && owner()) stopRemote(retryStop);
+    if (stopRetry && owner()) stopFull(stopRetry.session_id, stopRetry.tab_id, 'ownership_lost');
+  });
   window.addEventListener('pagehide', () => {
+    if (full()) {
+      stopFull(active.id, tab, 'closed');
+      clearSession();
+      paint();
+    }
     epoch++;
     command?.abort();
     clearInterval(timer);

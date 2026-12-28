@@ -2363,3 +2363,35 @@ BEGIN SELECT RAISE(ABORT, 'draft audit is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS screen_draft_audit_delete BEFORE DELETE ON screen_draft_audit
 BEGIN SELECT RAISE(ABORT, 'draft audit is append-only'); END;
 -- Shared drafts v75 end
+
+-- Screen access v77 begin
+-- The absence of an eligibility row means denied. A role round trip needs fresh consent.
+CREATE TABLE IF NOT EXISTS screen_access_eligibility (
+  principal_id INTEGER PRIMARY KEY REFERENCES principals(id) ON DELETE CASCADE,
+  full_access_allowed INTEGER NOT NULL DEFAULT 0 CHECK(full_access_allowed IN (0,1))
+);
+CREATE TRIGGER IF NOT EXISTS screen_access_role AFTER UPDATE OF role,status,kind ON principals
+WHEN NEW.role IS NOT 'senator' OR NEW.kind!='agent' OR NEW.status!='admitted'
+BEGIN DELETE FROM screen_access_eligibility WHERE principal_id=NEW.id; END;
+
+-- A public correlation id, never the session handle or a browser/credential token.
+CREATE TABLE IF NOT EXISTS screen_access_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_ref TEXT,
+  principal_id INTEGER NOT NULL REFERENCES principals(id),
+  event_kind TEXT NOT NULL CHECK(event_kind IN ('allow','revoke','start','stop','pause','resume',
+    'share','unshare','look','show','point','arrange','find','composer_read','composer_edit','undo','send')),
+  conversation_id INTEGER REFERENCES conversations(id),
+  revision INTEGER,
+  outcome TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_screen_access_age ON screen_access_audit(created_at);
+CREATE INDEX IF NOT EXISTS ix_screen_access_ref ON screen_access_audit(session_ref,event_kind,conversation_id);
+CREATE TRIGGER IF NOT EXISTS screen_access_immutable BEFORE UPDATE ON screen_access_audit
+BEGIN SELECT RAISE(ABORT, 'screen access audit is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS screen_access_prune BEFORE DELETE ON screen_access_audit
+WHEN NOT EXISTS(SELECT 1 FROM meta WHERE key='screen_access_prune_before' AND OLD.created_at<=CAST(value AS REAL))
+BEGIN SELECT RAISE(ABORT, 'screen access audit is append-only'); END;
+-- Screen access v77 end

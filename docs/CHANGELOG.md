@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Optional Full Access (Task #554, MCP 1.2.12, schema 77).** The Owner can authorize one
+  eligible Senator to read and suggest exact edits in a shared, idle composer. A grant lasts up
+  to two hours and ends after five minutes of Owner inactivity. Only the Owner sends. Audit
+  metadata expires after 30 days. Limited requests cannot start Full Access.
+
 - **Guided navigation (Task #553, MCP 1.2.11).** In a shared tab, the guide can open comment
   threads, change Calendar views, show a task or project chat, arrange supported panels and
   highlight an item. Search opens with no selection. The Owner chooses a result and the guide

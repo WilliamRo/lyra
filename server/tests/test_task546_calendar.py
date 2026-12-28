@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_task536_calendar as api  # noqa: E402
 import test_task536_calendar_storage as storage  # noqa: E402
 import downgrade_v75  # noqa: E402
-from schema_fixtures import as_v75  # noqa: E402
+from schema_fixtures import as_v75, as_v76  # noqa: E402
 from lyra_server import backup, db  # noqa: E402
 
 
@@ -311,7 +311,7 @@ class UpgradeStorage(unittest.TestCase):
       self.assertNotIn('important', {r[1] for r in c.execute('PRAGMA table_info(calendar_entries)')})
       c.execute('UPDATE calendar_entries SET updated_by=1 WHERE id=1')
     with closing(db.Database(self.path)) as store:
-      self.assertEqual(store._version(), 76)
+      self.assertEqual(store._version(), 77)
       self.assertEqual(store.conn.execute('PRAGMA foreign_keys').fetchone()[0], 1)
       self.assertEqual(store.one('SELECT count(*) FROM calendar_entry_history')[0], 2)
       self.assertEqual([r[0] for r in store.all('PRAGMA foreign_key_check')], ['task_history'])
@@ -332,7 +332,8 @@ class UpgradeStorage(unittest.TestCase):
                 "VALUES(1,1,'Draft fixture','open',1,1,86401)")
       c.execute("INSERT INTO screen_draft_audit(actor_id,outcome,created_at) VALUES(1,'created',1)")
     with closing(db.Database(self.path)) as store:
-      self.assertEqual(store._version(), 76)
+      self.assertEqual(store._version(), 77)
+    as_v76(self.path)
     self.downgrade(0, '--dry-run')
     self.downgrade(0, '--yes', '--force', '--export', str(self.out))
     export = json.loads(self.out.read_text('utf8'))
@@ -350,6 +351,7 @@ class UpgradeStorage(unittest.TestCase):
 
   def test_downgrade_rejects_broken_calendar_references_before_export(self):
     self.populate()
+    as_v76(self.path)
     for sql in ("UPDATE calendar_entries SET updated_by=77 WHERE id=1",
                 "INSERT INTO calendar_entry_history(entry_id,actor_id,action,after_json,created_at) "
                 "VALUES(77,1,'create','{}',1)",
@@ -370,6 +372,9 @@ class UpgradeStorage(unittest.TestCase):
 
   def test_downgrade_rolls_back_on_broken_rebuilt_reference(self):
     self.populate()
+    as_v76(self.path)
+    with closing(sqlite3.connect(self.path)) as c:
+      before = self.shape(c)
     revert = downgrade_v75.revert
 
     def broken(c):
@@ -380,7 +385,7 @@ class UpgradeStorage(unittest.TestCase):
       self.downgrade(2, '--yes', '--force', '--export', str(self.out))
     with closing(sqlite3.connect(self.path)) as c:
       self.assert_version(c, 76)
-      self.assertEqual(self.shape(c), self.current)
+      self.assertEqual(self.shape(c), before)
       self.assertEqual(c.execute('SELECT updated_by FROM calendar_entries WHERE id=1').fetchone()[0], 1)
 
   def test_roundtrip_private_export_and_atomic_failure(self):
@@ -397,6 +402,7 @@ class UpgradeStorage(unittest.TestCase):
     self.assertEqual(backup.backup(self.path, snap)['rows']['calendar_entry_attachments'], 1)
     restored = self.folder/'restore'/'copy'
     self.assertEqual(backup.restore(snap, restored)['rows']['calendar_entry_attachments'], 1)
+    as_v76(self.path)
     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
       args = [str(self.path), '--yes']
       self.assertEqual(downgrade_v75.main(args), 2)
@@ -412,7 +418,7 @@ class UpgradeStorage(unittest.TestCase):
       self.assert_version(c, 75)
       self.assertEqual(c.execute('SELECT length(notes) FROM calendar_entries').fetchall(), [(2000,)])
     with closing(db.Database(self.path)) as store:
-      self.assert_version(store.conn, 76)
+      self.assert_version(store.conn, 77)
       self.assertEqual(self.shape(store.conn), self.current)
       self.assertEqual(store.one("SELECT seq FROM sqlite_sequence WHERE name='calendar_entries'")[0], 2)
       self.assertEqual(store.one('SELECT count(*) FROM calendar_entry_history')[0], 2)

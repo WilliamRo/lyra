@@ -1318,6 +1318,7 @@ class RegistryMixin(CompactionMixin):
         since = self.now() if latest is None else max(self.now(), latest + 0.001)
         c.execute("UPDATE principals SET role='consul', consul_since=? WHERE id=?", (since, principal_id))
         self.events.append(c, 'principal', id=principal_id, action='consul_appointed')
+    self.screen.tick()
     self.events.notify()
     return self._consuls_payload()
 
@@ -1339,6 +1340,7 @@ class RegistryMixin(CompactionMixin):
         c.execute("UPDATE principals SET role='senator', consul_since=NULL WHERE id=?", (pid,))
         self._cancel_departing_consul_requests(c, pid, self.now())
         self.events.append(c, 'principal', id=pid, action='consul_dismissed')
+    self.screen.tick()
     self.events.notify()
     return self._consuls_payload()
 
@@ -1449,6 +1451,8 @@ class RegistryMixin(CompactionMixin):
       "VALUES (?, ?, ?, 'active', ?, ?, ?)",
       (pid, security.token_hash(token), invite_id, now, audience, expires_at),
     )
+    if self.screen.active and self.screen.active.full and self.screen.active.agent == pid:
+      self.screen._end('revoked')
     return token, cur.lastrowid
 
   def _issue_credential(self, c, pid, invite_id, now, *, audience=None, expires_at=None):

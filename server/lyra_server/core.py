@@ -11,6 +11,7 @@ import time
 from . import __version__, drafts
 from .accounts import AccountsMixin
 from .screen import Screen
+from . import screen_access
 from .atrium import AtriumMixin
 from .atrium_bar import AtriumBarMixin
 from .attachments import AttachmentMixin
@@ -121,6 +122,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       expired_drafts = drafts.expire(self, c, now)
       flushed_guest = self.stage_guest_activity_flush(c, force=False)
     self.ack_guest_activity_flush(flushed_guest)
+    self.screen.tick()
     if went_offline or expired or expired_drafts or reaped_progress or derived_changed:
       self.events.notify()
     try:
@@ -186,6 +188,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       self.sweep_oauth(c, now)
       self.sweep_mcp_events(c, now)
       self.prune_wakeups(c, now)
+      screen_access.prune(c, now)
     if not self._stop.is_set():
       self.sweep_uploads(now)
     out['more'] = out['events_pruned'] >= batch_limit or out['progress_cleared'] >= batch_limit

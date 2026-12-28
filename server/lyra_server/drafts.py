@@ -39,6 +39,19 @@ def _writable(c, cid):
             WHERE m.conversation_id=cv.id AND a.kind='agent' AND a.status='admitted')))""", (cid,)).fetchone()
 
 
+def live_writable(app, c, pid, cid):
+  # No read-all fallback. _writable also requires a real Owner membership.
+  if not _writable(c, cid) or not app._is_member(c, cid, pid):
+    return False
+  row = c.execute('SELECT kind,project_id FROM conversations WHERE id=?', (cid,)).fetchone()
+  if row['kind'] == 'project':
+    return bool(c.execute('SELECT 1 FROM project_members WHERE project_id=? AND principal_id=?',
+                          (row['project_id'], pid)).fetchone())
+  if row['kind'] == 'owner_agent':
+    return c.execute('SELECT count(*) FROM conversation_members WHERE conversation_id=?', (cid,)).fetchone()[0] == 2
+  return row['kind'] == 'task'
+
+
 def expire(app, c, now):
   rows = c.execute("SELECT conversation_id FROM screen_drafts WHERE status='open' AND expires_at<=?",
                    (now,)).fetchall()
