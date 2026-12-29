@@ -83,6 +83,12 @@
     max-height: 90dvh;
     border-radius: 1.15rem 1.15rem 0 0;
   }
+  html[data-kb="1"] dialog.lw-dlg.wh-dialog[open] {
+    inset: auto 0 var(--kb-h, 0px);
+    margin: auto 0 0;
+    max-height: calc(var(--app-h, 100dvh) - 8px);
+  }
+  html[data-kb="1"] .wh-dialog .lw-dlg-foot { padding-bottom: .5rem; }
   .wh-dialog .lw-dlg-head { padding: .85rem .9rem .6rem 1rem; }
   .wh-dialog .lw-dlg-body { padding-inline: 1rem; }
   .wh-dialog .lw-dlg-foot { padding: .75rem 1rem calc(.75rem + env(safe-area-inset-bottom)); }

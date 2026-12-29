@@ -1533,7 +1533,7 @@ dialog.sheet::backdrop { background: var(--scrim); backdrop-filter: blur(2px); }
   .qs-close { width: 44px; height: 44px; min-height: 44px; }
 }
 html[data-kb="1"] dialog[open]:not(.lyra-imgpop-dialog,.ext-lightbox,.drawer-sheet,.cfg-drawer,.spend-sheet,.hooks-dialog) {
-  box-sizing: border-box; inset-inline: 0; margin: calc(var(--app-top,0px) + 8px) auto auto; max-height: calc(var(--app-h,100dvh) - 16px); }
+  box-sizing: border-box; inset: 0; margin: calc(var(--app-top,0px) + 8px) auto auto; max-height: calc(var(--app-h,100dvh) - 16px); }
 html[data-kb="1"] dialog[open]:is(.drawer-sheet,.cfg-drawer,.spend-sheet,.hooks-dialog) {
   top: var(--app-top,0px); bottom: auto; height: var(--app-h,100dvh); max-height: var(--app-h,100dvh); margin: 0 0 0 auto; }
 /* Task #497: shared mobile bottom-sheet IME clamp for overlays portaled outside #app. */

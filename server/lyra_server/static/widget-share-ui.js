@@ -63,15 +63,26 @@
       control.autocomplete = 'off';
       control.spellcheck = false;
       control.autocapitalize = 'none';
+      control.setAttribute('autocorrect', 'off');
+      control.enterKeyHint = 'go';
       control.placeholder = generateIfBlank ? 'Blank generates a code' : '4–32 characters';
       control.required = !generateIfBlank;
       field(form, 'Access code', control, 'code');
       form.append(group);
-      group.append(control, button('Generate', 'generate', () => {
-        control.value = generate();
+      const generateButton = button('Generate', 'generate', () => {
+        const value = generate();
         control.focus();
         control.select();
-      }));
+        // Keep replacement in the field's native undo history where supported.
+        if (document.activeElement !== control || !document.execCommand?.('insertText', false, value)) control.value = value;
+        control.select();
+      });
+      generateButton.onpointerdown = e => {
+        if (document.activeElement === control) e.preventDefault();
+      };
+      control.addEventListener('compositionstart', () => { generateButton.disabled = true; });
+      control.addEventListener('compositionend', () => { generateButton.disabled = false; });
+      group.append(control, generateButton);
       return control;
     }
     function expiryField(form) {

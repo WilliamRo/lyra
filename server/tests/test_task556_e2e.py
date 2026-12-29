@@ -337,6 +337,75 @@ class PublicShareE2E(t485._Links):
     owner.wait_for(f"!!document.querySelector({J(row + '[data-status=active]')})", timeout=6)
     self.clean(owner)
 
+  def test_phone_share_sheet_above_soft_keyboard(self):
+    mid = self.make(self.conv, 'Sample panel')
+    c = self.page(390, 844)
+    self.open_conv(c)
+    self.click(c, self.card(mid) + ' .lw-showall')
+    self.ready(c, mid)
+    self.click(c, self.card(mid) + ' [aria-haspopup=menu]')
+    self.click(c, '[data-lw-act="share-web"]')
+    c.wait_for("!!document.querySelector('#wsu-code')", timeout=6)
+    c.eval("""window.codeField = document.querySelector('#wsu-code');
+      window.shareSheet = codeField.closest('dialog');
+      window.submitLink = shareSheet.querySelector('[data-share=confirm-create]');
+      window.scrollBody = shareSheet.querySelector('.lw-dlg-body'); true""")
+    self.assertEqual(c.eval("""[innerWidth,innerHeight,shareSheet.getBoundingClientRect().bottom,
+      document.activeElement===codeField,codeField.getAttribute('autocorrect'),codeField.enterKeyHint,
+      codeField.autocapitalize,codeField.spellcheck]"""), [390, 844, 844, False, 'off', 'go', 'none', False])
+    self.assertGreaterEqual(c.eval("parseFloat(getComputedStyle(codeField).fontSize)"), 16)
+
+    def tap(expr, edge=False):
+      x, y = c.eval(f"""(() => {{const r={expr}.getBoundingClientRect();
+        return [r.left+{'4' if edge else 'r.width/2'},r.top+r.height/2]}})()""")
+      c.tap(x, y)
+
+    tap('codeField')
+    c.wait_for("document.activeElement===codeField", timeout=4)
+    c.send('Input.insertText', {'text': 'Sample code'})
+    # iOS keeps the 844px layout viewport. Only the visual viewport moves and shrinks.
+    for height, top in [(440, 55), (380, 0)]:
+      c.eval("""Object.defineProperties(visualViewport, {
+        height:{configurable:true,value:%s}, offsetTop:{configurable:true,value:%s}});
+        visualViewport.dispatchEvent(new Event('resize'));true""" % (height, top))
+      c.wait_for(f"""document.documentElement.dataset.kb==='1' &&
+        document.documentElement.style.getPropertyValue('--app-h')==='{height}px' &&
+        document.documentElement.style.getPropertyValue('--app-top')==='{top}px' &&
+        document.documentElement.style.getPropertyValue('--kb-h')==='{844-top-height}px'""", timeout=5)
+      self.assertEqual(c.eval("""[innerHeight, document.activeElement===codeField,codeField.value,
+        getComputedStyle(scrollBody).minHeight,getComputedStyle(scrollBody).overflowY]"""),
+                       [844, True, 'Sample code', '0px', 'auto'])
+      sheet, body, field = c.eval("""[shareSheet,scrollBody,codeField].map(e=>{
+        const r=e.getBoundingClientRect();return [r.top,r.bottom]})""")
+      self.assertGreaterEqual(sheet[0], top)
+      self.assertEqual(sheet[1], top + height)
+      self.assertGreaterEqual(field[0], max(top, body[0]))
+      self.assertLessEqual(field[1], min(top + height, body[1]))
+
+    # A tap on Generate must not blur the field and dismiss the keyboard mid-gesture.
+    c.eval("""window.generateCode=shareSheet.querySelector('[data-share=generate]');
+      window.lostFocus=false;codeField.addEventListener('blur',()=>window.lostFocus=true);
+      codeField.dispatchEvent(new CompositionEvent('compositionstart'));true""")
+    self.assertTrue(c.eval("generateCode.disabled"))
+    c.eval("codeField.dispatchEvent(new CompositionEvent('compositionend'));true")
+    tap('generateCode', edge=True)
+    c.wait_for("codeField.value.length===8", timeout=4)
+    self.assertFalse(c.eval("lostFocus"))
+    self.assertEqual(c.eval("document.execCommand('undo'),codeField.value"), 'Sample code')
+    c.eval("submitLink.scrollIntoView({block:'nearest'});true")
+    c.wait_for("""[codeField,submitLink].every(el=>{
+      const r=el.getBoundingClientRect(), b=scrollBody.getBoundingClientRect();
+      return r.top>=b.top && r.bottom<=b.bottom+1 && r.bottom<=visualViewport.height;
+    })""", timeout=5)
+    c.eval("""codeField.blur();delete visualViewport.height;delete visualViewport.offsetTop;
+      visualViewport.dispatchEvent(new Event('resize'));true""")
+    c.wait_for("""!document.documentElement.dataset.kb && shareSheet.getBoundingClientRect().bottom===844 &&
+      ['--kb-h','--app-h','--app-top'].every(k=>!document.documentElement.style.getPropertyValue(k))""", timeout=5)
+    self.assertEqual(c.eval("codeField.value"), 'Sample code')
+    tap('submitLink')
+    c.wait_for("document.querySelector('.wsu-receipt strong')?.textContent==='Sample code'", timeout=6)
+    self.clean(c)
+
   def test_expiry_and_rate_limit(self):
     picture = self.dario.call('POST', f'/api/v1/attachments?conversation_id={self.conv}', raw=_make_png(9),
                               headers={'Content-Type': 'image/png', 'X-Filename': 'Swatch.png'})['attachment']
