@@ -798,7 +798,8 @@
       ring.classList.add('screen-point');
       pointTimer = setTimeout(unpoint, 4000);
     }
-    pointed = h('span', { class: 'screen-pointer', 'aria-hidden': 'true' }, face(active.agent));
+    const agent = { ...active.agent, ...agentById(active.agent.id) };
+    pointed = h('span', { class: 'screen-pointer', 'aria-hidden': 'true' }, face(agent));
     (shown.dialog || document.body).append(pointed);
     positionPointer(anchor, point);
     return true;

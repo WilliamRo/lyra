@@ -53,8 +53,10 @@ window.LyraScreenStart.access = async function (view, preferred, current, start,
     if (busy) refresh = true;
     else load();
   });
-  function person(id) {
-    return senators.find(a => a.id === id) || agentById(id) || { id, display_name: 'Former senator' };
+  function person(id, access = senators.find(a => a.id === id)) {
+    // The roster supplies the portrait, role and retirement status. Access owns identity and permissions.
+    const profile = agentById(id);
+    return access ? { ...profile, ...access } : profile || { id, display_name: 'Former senator' };
   }
   const face = a => avatar({ ...a, kind: 'agent' }, 'sm', { status: null });
   const who = (a, detail) => h('div', { class: 'fa-person' },
@@ -119,7 +121,8 @@ window.LyraScreenStart.access = async function (view, preferred, current, start,
     const allowed = senators.filter(a => a.full_access_allowed);
     const chosen = allowed.find(a => a.id === preferred) || allowed[0];
     const list = h('div', { class: 'fa-senators' });
-    for (const a of senators) {
+    for (const entry of senators) {
+      const a = person(entry.id, entry);
       const enabled = !!a.full_access_allowed;
       const toggle = button('fa-switch', 'Allow ' + a.display_name, () => permit(a, !enabled),
         enabled ? 'Allowed' : 'Off', h('span', { class: 'fa-track' }, h('i')));

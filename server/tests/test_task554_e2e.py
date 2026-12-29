@@ -5,6 +5,7 @@ import time
 import unittest
 
 import test_task549_e2e as limited
+from qa_board import png_bytes
 from test_task548_drafts import DraftCase
 
 
@@ -58,6 +59,84 @@ class FullAccessBrowser(DraftCase):
 
   def edit(self, rev, old='Friday', new='Thursday'):
     return self.tool('composer_edit', conversation_id=self.cid, rev=rev, old_text=old, new_text=new)
+
+  def test_access_roster_avatars(self):
+    other = self.agent(self.own, f'comet{self.seq}')
+    self.api(self.own, 'POST', 'senate/senators', {'principal_id': other.pid})
+    url = self.api(self.own, 'POST', f'admin/principals/{self.author.pid}/avatar', png_bytes(64, 48))['url']
+    self.api(self.own, 'PATCH', f'admin/principals/{other.pid}', {'avatar': {'icon': 'star', 'color': '#aa00ff'}})
+    for pid, allow in [(other.pid, True), (other.pid, False), (self.author.pid, True)]:
+      self.api(self.own, 'POST', 'screen/eligibility', {'agent_id': pid, 'full_access_allowed': allow})
+    for mobile in (False, True):
+      for theme in ('light', 'dark'):
+        c = self.page(mobile, theme)
+        self.wait(c, '!!window.LyraScreen')
+        c.eval("""window.profile = id => q('#access-drawer .fa-person-row [data-agent-avatar-id="'+id+'"]');
+          window.fitsRow = el => {
+            const row = el.closest('.fa-person-row'), r = row.getBoundingClientRect();
+            const mark = el.querySelector('.avatar-role.is-senator')?.getBoundingClientRect();
+            return mark?.width > 0 && mark.top >= r.top && mark.bottom <= r.bottom &&
+              mark.left >= el.closest('.fa-scroll').getBoundingClientRect().left && mark.right <= r.right &&
+              el.offsetWidth === el.offsetHeight && row.scrollWidth <= row.clientWidth;
+          };
+          screenEvent('access'); true""")
+        self.wait(c, '!!q("#access-drawer[open] .fa-senators .fa-person-row")')
+        for view in ('settings', 'history'):
+          if view == 'history':
+            c.eval('q("#access-drawer .access-link").click()')
+            self.wait(c, 'q("#access-title").textContent === "Access history" && !q(".fa-senators")')
+          else:
+            for pid, state in [(self.author.pid, 'true'), (other.pid, 'false')]:
+              self.assertEqual(c.eval(f'profile({pid}).parentNode.querySelector("[role=switch]").ariaChecked'), state)
+          self.wait(c, f"profile({self.author.pid})?.querySelector('img.avatar-img')?.naturalWidth > 0")
+          self.assertTrue(c.eval(f"""(() => {{
+            const photo = profile({self.author.pid}), icon = profile({other.pid}), img = photo.querySelector('img');
+            return img.getAttribute('src') === {url!r} && getComputedStyle(img).objectFit === 'cover' &&
+              icon.querySelector('.avatar-text').textContent === '★' && icon.style.backgroundColor === 'rgb(170, 0, 255)' &&
+              fitsRow(photo) && fitsRow(icon);
+          }})()"""))
+          self.shot(c, f'{view}-{"phone" if mobile else "desktop"}-{theme}')
+          if mobile:
+            for width in (320, 390):
+              c.send('Emulation.setDeviceMetricsOverride', dict(width=width, height=844, mobile=True, deviceScaleFactor=1))
+              self.wait(c, f'innerWidth === {width}')
+              self.assertTrue(c.eval(f'fitsRow(profile({self.author.pid})) && fitsRow(profile({other.pid}))'))
+        c.close()
+
+  def test_access_former_senator(self):
+    former = self.agent(self.own, f'river{self.seq}')
+    self.api(self.own, 'POST', 'senate/senators', {'principal_id': former.pid})
+    self.api(self.own, 'PATCH', f'admin/principals/{former.pid}', {'avatar': 'moon'})
+    self.api(self.own, 'POST', 'screen/eligibility', {'agent_id': former.pid, 'full_access_allowed': True})
+    self.api(self.own, 'POST', f'admin/principals/{former.pid}/revoke', {})
+    c = self.page()
+    self.wait(c, '!!window.LyraScreen')
+    c.eval("screenEvent('access'); true")
+    self.wait(c, '!!q("#access-drawer .access-link")')
+    face = f"""q('#access-drawer [data-agent-avatar-id="{former.pid}"]')"""
+    self.assertFalse(c.eval(f'!!{face}'))
+    c.eval('q("#access-drawer .access-link").click()')
+    self.wait(c, f"{face}?.classList.contains('is-retired')")
+    self.assertEqual(c.eval(f"{face}.querySelector('.avatar-text').textContent"), '☾')
+    # A history entry can outlive even the roster record.
+    c.eval(f'S.board.agents = S.board.agents.filter(a => a.id !== {former.pid}); true')
+    c.eval('q("#access-drawer").dispatchEvent(new Event("accesschange"))')
+    self.wait(c, f"{face}?.parentNode.querySelector('.fa-person b').textContent === 'Former senator'")
+    self.assertEqual(c.eval('errs'), [])
+
+  def test_access_pointer_uses_roster(self):
+    c = self.page()
+    self.start(c)
+    mid = self.tool('look')['message_ids'][-1]
+    # A profile change after activation must win over the session snapshot.
+    self.api(self.own, 'PATCH', f'admin/principals/{self.author.pid}', {'avatar': 'star'})
+    self.wait(c, f"agentById({self.author.pid}).avatar === 'star'")
+    time.sleep(2.65)
+    self.assertEqual(self.tool('point', target={'kind': 'message', 'message_id': mid})['status'], 'ok')
+    self.wait(c, '!!q(".screen-pointer .avatar-role.is-senator")')
+    self.assertEqual(c.eval('q(".screen-pointer .avatar-text").textContent'), '★')
+    c.eval('tap(".fa-stop")')
+    self.wait(c, '!q("#screen-strip")')
 
   def test_desktop_float_clears_full_strip(self):
     c = self.page()
