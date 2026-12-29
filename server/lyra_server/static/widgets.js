@@ -833,7 +833,7 @@
     let mediaBytes = 0, mediaGlobalGen = 0, lastLightboxFocus = null;
     const preMediaQueue = [];
     let bridgeClosed = false;
-    let port = null, ctx = null, seq = 0, cseq = 0, lastH = -1, trapTab = false, lastInnerFocus = null, kbdFocusEl = null, zoomArmed = false, altArmed = false, lastArmAt = 0, zoomable = false, zoomed = false, zoomScale = 1, spaceHeld = false, spacePan = false;
+    let port = null, ctx = null, seq = 0, cseq = 0, lastH = -1, manualH = 0, trapTab = false, lastInnerFocus = null, kbdFocusEl = null, zoomArmed = false, altArmed = false, lastArmAt = 0, zoomable = false, zoomed = false, zoomScale = 1, spaceHeld = false, spacePan = false;
     const capturedDigits = new Set();
     let captureKeysPending = false;
     const readCapturedList = () => {
@@ -1106,11 +1106,14 @@
       for (const k of Object.keys(map || {})) { const v = map[k]; faces[k] = out[k] = typeof v === 'string' ? v : null; }
       return out;
     };
+    function reportHeight(h) {
+      if (port && h !== lastH) { lastH = h; send({ type: 'lw:resize', height: h }); }
+    }
     function measure() {
       if (ctx && ctx.viewport && ctx.viewport.mode === 'minimized') return;
       if (isPreview) reconcilePreviewLocks();
-      const h = Math.ceil(document.documentElement.getBoundingClientRect().height);
-      if (h !== lastH) { lastH = h; send({ type: 'lw:resize', height: h }); }
+      if (manualH > 0) return;
+      reportHeight(Math.ceil(document.documentElement.getBoundingClientRect().height));
     }
     listen(document, 'focusin', (ev) => {
       const t = apply(evTarget, ev, []);
@@ -1722,7 +1725,14 @@
         send({ type: 'lw:act', id, name: String(name), payload: payload === undefined ? {} : payload });
         return new Promise((resolve, reject) => pending.set(id, { resolve, reject, el }));
       },
-      resize(height) { if (height) send({ type: 'lw:resize', height: Math.ceil(height) }); else measure(); },
+      resize(height) {
+        if (!height) { manualH = 0; measure(); return; }
+        const next = Math.ceil(Number(height));
+        if (Number.isFinite(next) && next > 0) {
+          manualH = next;
+          reportHeight(next);
+        }
+      },
       expand() { if (active()) send({ type: 'lw:expand' }); },
       saveLocal(obj) { send({ type: 'lw:local', data: obj }); },
       announce(text) { send({ type: 'lw:announce', text: String(text).slice(0, 200) }); },
@@ -2278,6 +2288,7 @@
       else if (m.type === 'lw:theme') { ctx.theme = m.theme; applyTheme(m.theme); emit('theme', m.theme); }
       else if (m.type === 'lw:viewport') {
         const prevMode = ctx.viewport && ctx.viewport.mode;
+        if (m.viewport && prevMode !== m.viewport.mode) lastH = -1;
         ctx.viewport = m.viewport;
         if (typeof m.trapTab === 'boolean') trapTab = m.trapTab;
         if (m.viewport && prevMode && prevMode !== m.viewport.mode && panActive) stopPan(true, true);
@@ -2439,6 +2450,7 @@
         emit('theme', ctx.theme); emit('viewport', ctx.viewport); emit('state', ctx.state);
         if (ctx.local) emit('restore', ctx.local);
         if (isPreview) syncPreviewScrollLocks(true);
+        if (manualH) reportHeight(manualH);  // the author may have sized the frame before the port opened
         new RO(measure).observe(document.documentElement);
         send({ type: 'lw:ready' });
         listen(document, 'selectionchange', cmtQueueSel);
@@ -5822,6 +5834,7 @@
       W.zoomed = zd;
       W.zoomScale = zs;
       const vp = viewport(W);
+      if (vp.mode !== 'inline') resetInlineSize(W);
       W.inPreview = !!vp.preview;
       if (W.port) W.port.postMessage({ type: 'lw:viewport', viewport: vp, zoomable: z, zoomed: zd, zoomScale: zs, trapTab: tt });
     }
@@ -5956,6 +5969,7 @@
       W.zoomed = zd;
       W.zoomScale = zs;
       const vp = viewport(W);
+      if (vp.mode !== 'inline') resetInlineSize(W);
       W.inPreview = !!vp.preview;
       W.frame.contentWindow.postMessage({ type: 'lw:init', version: 1, nonce: W.nonce,
         viewer: { id: v.id, name: v.display_name || v.handle, kind: v.kind, isController: !!v.is_controller },
@@ -7517,16 +7531,67 @@
       syncStripPlacement(W);
     }
 
+    function resetInlineSize(W) {
+      const r = W.inlineSize;
+      if (!r) return;
+      clearTimeout(r.timer);
+      if (r.ro) r.ro.disconnect();
+      W.inlineSize = null;
+    }
+
+    // Track requests, not the interpolated frame rect. A width or cap change starts a new layout.
+    function inlineSize(W, h, width, limit) {
+      let r = W.inlineSize;
+      let shown = Math.max(96, Math.min(h, limit)), capped = h > limit;
+      if (!r || Math.abs(width - r.width) > 1 || limit !== r.limit) {
+        resetInlineSize(W);
+        r = W.inlineSize = { width, limit, capped, shown, turns: [] };
+      }
+      const now = performance.now();
+      if (capped !== r.capped) {
+        if (!capped && !r.pin) r.echo = h;
+        // Only a return to the cap is feedback. A quick expand then collapse must shrink.
+        if (capped && now - r.flip <= 1000) r.pin = true;
+        r.flip = now;
+        r.capped = capped;
+      }
+      const dir = Math.sign(shown - r.shown);
+      if (dir && r.dir && dir !== r.dir && !r.hold) {
+        r.turns = r.turns.filter(t => now - t <= 800);
+        r.turns.push(now);
+        if (r.turns.length >= 3) r.hold = Math.max(shown, r.shown);
+      }
+      if (dir) r.dir = dir;
+      r.shown = shown;
+      if (r.pin || r.hold) {
+        // A deduplicated widget may never send another height when its column changes.
+        if (!r.ro && typeof ResizeObserver === 'function') {
+          r.ro = new ResizeObserver(() => {
+            if (W.inlineSize === r && Math.abs(W.card.getBoundingClientRect().width - r.width) > 1) size(W, W.contentH);
+          });
+          r.ro.observe(W.card);
+        }
+        clearTimeout(r.timer);
+        r.timer = setTimeout(() => {
+          if (W.inlineSize !== r) return;
+          resetInlineSize(W);
+          // Deliver a final shrink, but never replay the cap-dependent reading that started the loop.
+          if (h !== r.echo || !r.pin) size(W, h);
+        }, r.pin ? 1500 : 600);
+        if (r.pin) return { shown: limit, capped: true };
+        shown = r.hold = Math.max(shown, r.hold);
+      }
+      return { shown, capped };
+    }
+
     function size(W, h) {
       if (host.standalone) return;
-      if (!W.frame || h <= 0) return;
+      if (!W.frame || !Number.isFinite(h) || h <= 0) return;
       // R5 (#3216): a stage height (full view, float) never becomes the inline content height snapInline() returns to.
       if (W.expanded || W.floating) { fit(W); return; }
       W.contentH = h;
       const before = W.card.getBoundingClientRect();
-      const limit = heightCap();
-      const shown = Math.max(96, Math.min(h, limit));
-      const capped = h > limit;
+      const { shown, capped } = inlineSize(W, h, before.width, heightCap());
       W.frame.style.height = shown + 'px';
       W.body.style.height = shown + 'px';
       if (capped !== !!W.capped) {
@@ -7561,6 +7626,7 @@
       spaceArmVZ(false, { frame: W.frame });
     }
     function teardownFrame(W, keepChat) {
+      resetInlineSize(W);
       dropSpaceArm(W);
       clearTimeout(W.readyTimer); clearTimeout(W.slowTimer);
       dismissSelUI(W);
@@ -8934,6 +9000,7 @@
     // R4 (#3203): back inline at once, without the 160 ms height transition. Shrinking from the stage over 160 ms moved the
     // peers below out of view and back, and a peer that loaded again then took this card's frame (and a draft in it).
     function snapInline(W) {
+      resetInlineSize(W);
       W.body.style.transition = 'none';
       if (W.frame) W.frame.style.transition = 'none';
       W.capped = null;

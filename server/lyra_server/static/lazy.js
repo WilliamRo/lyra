@@ -146,7 +146,7 @@
     "widget-share.css": "f81d86c1",
     "widget-share.js": "5cfa5b09",
     "widgets.css": "02e23c68",
-    "widgets.js": "2b54fd0c",
+    "widgets.js": "b119ab69",
     "work-inspector.css": "4670a4c9",
     "work-inspector.js": "492d1d37",
     "work-pop.css": "87a1bf4d",
