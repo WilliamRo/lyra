@@ -1,9 +1,17 @@
 /* Lyra signin-prompt.css: sign-in card and self-hosting prompt panel. Lazy since Task #500. */
-.login { min-height: 100dvh; display: grid; place-items: center; align-content: center; gap: 1rem; padding: 1rem;
-  background: radial-gradient(1200px 600px at 50% -10%, color-mix(in srgb, var(--brand-gold) 10%, transparent), transparent 60%), var(--bg); }
-.login-card { display: grid; gap: .85rem; background: var(--card); border: 1px solid var(--line);
-  border-radius: 16px; padding: 1.6rem 1.5rem 1.3rem; box-shadow: var(--shadow-float); }
-.login-brand { display: flex; align-items: center; gap: .75rem; }
+/* The halo ends inside the page, below the standalone status bar. */
+.login { min-height: 100dvh; display: grid; place-items: center; align-content: safe center;
+  padding: 36px 22px; --halo-x: 50%; --halo-y: 32dvh;
+  background: radial-gradient(ellipse min(530px, 86vw) min(var(--halo-y) - 2dvh, 240px) at var(--halo-x) var(--halo-y),
+    color-mix(in srgb, var(--brand-gold) 14%, transparent), transparent), var(--bg); }
+.login-card { display: grid; gap: 14px; align-content: start; grid-template-columns: minmax(0, 1fr);
+  min-width: 0; background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+  padding: 30px 29px 18px; box-shadow: var(--shadow-float); }
+.login-brand { display: flex; align-items: center; justify-content: center; gap: 13px; }
+.login-brand svg { display: block; width: 52px; height: 52px; border-radius: 24%; }
+.login-brand .wordmark { color: var(--text); font-size: 37px; line-height: 1.12; letter-spacing: -.032em; }
+.login-card #login-sub { grid-row: 2; margin: -1px 0 5px; text-align: center; font-size: 15px;
+  font-weight: 400; line-height: 22px; }
 /* Sign-in page: the sign-in card and the open-source panel. Desktop puts the panel on the left at the
    card's height (the prompt scrolls inside it); narrow screens stack the card first, both one width. */
 .login-layout { width: min(380px, 100%); display: grid; gap: 1rem; }
@@ -11,6 +19,7 @@
 .selfhost { display: flex; flex-direction: column; gap: .7rem; min-width: 0; padding: 1.35rem 1.3rem 1.2rem;
   background: color-mix(in srgb, var(--card) 82%, transparent); border: 1px solid var(--line); border-radius: 16px; }
 .selfhost-title { margin: 0; font-size: 1.05rem; font-weight: 650; color: var(--text); letter-spacing: -.005em; }
+.selfhost-title .wordmark { color: var(--text); }
 .selfhost-sub { margin: -.4rem 0 0; font-size: .86rem; font-weight: 500; color: var(--text); }
 .selfhost-text { margin: 0; font-size: .82rem; line-height: 1.5; color: var(--muted); }
 .selfhost-prompt { margin: 0; max-height: 16rem; overflow: auto; padding: .7rem .8rem; border: 1px solid var(--line);
@@ -26,21 +35,52 @@
   .selfhost { order: -1; }                       /* on the left; the sign-in card stays first for keyboards and readers */
   .selfhost-prompt { flex: 1 1 0; min-height: 9rem; max-height: none; }
 }
-.login-brand .wordmark { font-size: 2.1rem; }
+@media (min-width: 900px) {
+  #login { --halo-x: calc(50% + 240px); }
+}
 .login-providers { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .4rem .7rem;
   border-top: 1px solid var(--line); padding-top: .8rem; font-size: .78rem; }
 /* The unified sign-in form uses the board's palette and button scale. */
 .login-card :is(p, small) { margin: 0; }
-.login-as .seg-btn, #login-submit { min-height: 36px; }
+.login-as .seg-btn { min-height: 36px; font-size: 14px; }
+.login-card :is(label:not(.check), .login-password) { min-width: 0; display: grid; gap: 4px;
+  color: var(--text); font-size: 14px; line-height: 20px; font-weight: 550; }
+.login-card input:not([type=checkbox]) { min-width: 0; height: 44px; padding-inline: 12px;
+  background-color: var(--raised); font-size: 15px; font-weight: 400; line-height: 1.3; }
 #login-code { font-family: var(--font-mono); }
-#login-pass-hint { display: block; margin-top: .25rem; }
-#login-links { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .25rem .75rem; }
-#login-links .link-btn { min-height: 32px; color: var(--accent); padding: .15rem 0; border: 0; background: transparent; }
-#login-error { color: var(--bad); background: var(--bad-wash); padding: .55rem .7rem; border-radius: var(--r-ctl); }
+#login-pass-hint { font-weight: 400; }
+.login-secret { position: relative; }
+.login-card #login-pass { padding-right: 67px; }
+#login-reveal { position: absolute; right: 1px; top: 0; min-width: 62px; height: 44px; padding: 0 13px;
+  color: var(--muted); font-size: 14px; font-weight: 570; border: 0; background: transparent; }
+#login-reveal:hover, .login-card a:hover { text-decoration: underline; }
+.login-card .check { min-height: 44px; gap: 10px; margin: -5px 0; cursor: pointer; font-size: 14px; }
+.login-card .check input { flex: none; width: 20px; height: 20px; appearance: none; cursor: pointer;
+  border: 1.35px solid var(--muted); border-radius: 5px; background: var(--raised); margin: 0; padding: 0;
+  display: grid; place-content: center; }
+.login-card .check input:checked { border-color: var(--text); background: var(--text); }
+.login-card .check input:checked::after { content: ""; display: block; border: solid var(--card);
+  border-width: 0 2px 2px 0; transform: translateY(-1px) rotate(45deg); width: 5px; height: 10px; }
+@media (forced-colors: active) {
+  .login-card .check input { appearance: auto; }
+  .login-card .check input:checked::after { content: none; }
+}
+/* Authentication uses the entire 44px hit area for the primary face. */
+.login-card .primary.ctl-face { width: 100%; min-height: 44px; --ctl-inset-y: 0px; font-size: 15px; }
+.login-card .primary[aria-busy=true] { opacity: 1; cursor: progress; }
+#login-links { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px; }
+#login-links .link-btn { min-height: 32px; color: var(--text); padding: .15rem 0; border: 0; background: transparent; }
+#login-error { color: var(--bad); background: var(--bad-wash); padding: 10px 12px; border-radius: 10px;
+  font-size: 14px; font-weight: 500; line-height: 20px; overflow-wrap: anywhere; }
 #login-notice { color: var(--text); background: var(--info-wash); padding: .55rem .7rem; border-radius: var(--r-ctl); }
-@media (640px <= width <= 959px), (width >= 640px) and (pointer: coarse) {
-  .login-as .seg-btn, #login-links .link-btn, #login-submit { min-height: 44px; }
+@media (width <= 959px), (pointer: coarse) {
+  .login-as .seg-btn, #login-links .link-btn { min-height: 44px; }
 }
 @media (width < 640px) {
-  .login-as .seg-btn { min-height: var(--ctl-hit); }
+  .login { align-content: start; padding: max(24px, 13dvh) 16px 44px; --halo-y: 20dvh; }
+  .login-card { padding: 27px 21px 12px; }
+  .login-brand { gap: 10px; }
+  .login-brand .wordmark { font-size: 32px; }
+  .login-brand svg { width: 40px; height: 40px; }
+  .login-card input:not([type=checkbox]), .login-card .primary.ctl-face { font-size: 16px; }
 }

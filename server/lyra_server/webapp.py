@@ -166,24 +166,60 @@ def _page(title, kind, content, links=''):
   files = ['brand.js', 'app.css']
   if kind in ('calendar', 'widgets'):
     files.extend(['lazy.js', kind + '.css', kind + '.js'])
+  if kind in ('login', 'error'):
+    files.append('signin-prompt.css')
+  if kind == 'login':
+    files.append('signin-controls.js')
   files.extend(['webapp.css', 'webapp.js'])
   return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{escape(title)}</title>'
           '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, '
           'interactive-widget=resizes-content"><meta name="color-scheme" content="light dark">'
-          '<meta name="theme-color" content="#eef0f3" media="(prefers-color-scheme: light)">'
-          '<meta name="theme-color" content="#18191c" media="(prefers-color-scheme: dark)">'
+          '<meta name="theme-color" content="#eeeff1" media="(prefers-color-scheme: light)">'
+          '<meta name="theme-color" content="#121316" media="(prefers-color-scheme: dark)">'
           + links + ''.join(map(asset, files)) + '</head><body class="webapp">' + content + '</body></html>')
 
 
-_LOGIN = """<main class="wa-panel"><h1>Sign in · Lyra</h1>
-<form id="wa-login" method="post">
-<fieldset><legend>Account</legend>
-<label><input type="radio" name="role" value="owner" checked> Owner</label>
-<label><input type="radio" name="role" value="guest"> Guest</label></fieldset>
-<label>Username<input name="username" autocomplete="username" required></label>
-<label>Password<input name="password" type="password" autocomplete="current-password" required></label>
-<label><input name="remember" type="checkbox" checked> Remember me for 30 days</label>
-<button type="submit">Sign in</button><div role="alert"></div></form></main>"""
+def _login(calendar):
+  from .web import signin_brand
+
+  title, target = ('Lyra Calendar', 'Calendar') if calendar else ('Lyra widget', 'this widget')
+  roles = '' if calendar else """
+<div class="seg login-as ctl-seg" role="radiogroup" aria-label="Sign in as">
+  <button type="button" class="seg-btn" role="radio" data-login-role="owner" aria-checked="true">Owner</button>
+  <button type="button" class="seg-btn" role="radio" data-login-role="guest" aria-checked="false" tabindex="-1">Guest</button>
+</div>"""
+  recovery = '' if calendar else """
+<div id="login-links" hidden><a href="/guest#invite" target="_blank" rel="noopener">Use an invite code</a>
+<a href="/guest#reset" target="_blank" rel="noopener">Forgot password?</a></div>"""
+  return _page(title, 'login', f"""<main class="login">
+<form class="login-card" id="wa-login" method="post">
+{signin_brand()}
+<h1 id="login-sub" class="muted">Sign in to open {target}.</h1>{roles}
+<label id="login-user-field"><span>Username</span>
+<input id="login-user" name="username" autocomplete="username" enterkeyhint="next"
+ autocapitalize="none" autocorrect="off" spellcheck="false" required></label>
+<label><span id="login-pass-label">Password</span>
+<input id="login-pass" name="password" type="password" autocomplete="current-password" enterkeyhint="go"
+ autocapitalize="none" autocorrect="off" spellcheck="false" required></label>
+<label class="check"><input name="remember" type="checkbox" checked> Remember me for 30 days</label>
+<p id="login-error" role="alert" hidden></p>
+<button id="login-submit" type="submit" class="primary solid ctl-face">Sign in</button>
+<footer>{recovery}<a href="/">Open Lyra</a></footer>
+</form></main>""")
+
+
+def _unavailable():
+  from .web import signin_brand
+
+  return _page('Unavailable · Lyra', 'error', f"""<main class="login">
+<section class="login-card wa-missing">
+{signin_brand()}
+<h1>App unavailable</h1>
+<p class="muted">This account can't open this app, or it no longer exists.</p>
+<p id="login-error" role="alert" hidden></p>
+<button id="wa-switch" type="button" class="primary solid ctl-face">Use another account</button>
+<footer><a href="/">Open Lyra</a></footer>
+</section></main>""")
 
 
 def serve(ctx, method, path):
@@ -208,7 +244,7 @@ def serve(ctx, method, path):
     ctx.authenticate(BROWSER, method, touch=False)
   except ApiError as exc:
     if exc.status == 401 and not resource:
-      return send(200, _HTML, _page('Sign in · Lyra', 'login', _LOGIN))
+      return send(200, _HTML, _login(digits is None))
     return error(exc.status, exc.code)
   try:
     # Match Guest JSON reads. Keep grants, metadata and redaction rules together.
@@ -220,16 +256,14 @@ def serve(ctx, method, path):
     status = 404 if digits else 403
     if resource:
       return error(status, 'not_found' if digits else 'forbidden')
-    return send(status, _HTML, _page('Unavailable · Lyra', 'error',
-                                     '<main class="wa-panel"><h1>App unavailable</h1>'
-                                     '<a href="/">Return to Lyra</a></main>'))
+    return send(status, _HTML, _unavailable())
   base = '/app/' + app
   if size:
     return send(200, 'image/png', _icon(ctx, int(size), mid, name, ref, fit))
   if resource:
     manifest = dict(id=base, name=name, short_name=name[:24] if mid else 'Calendar',
                     start_url=base, scope=base, display='standalone', background_color='#121316',
-                    theme_color='#18191c', icons=[
+                    theme_color='#121316', icons=[
                       dict(src=f'{base}/icon-{n}.png', sizes=f'{n}x{n}', type='image/png') for n in (192, 512)])
     return send(200, 'application/manifest+json', json.dumps(manifest, ensure_ascii=False))
   links = (f'<link rel="manifest" crossorigin="use-credentials" href="{base}/manifest.webmanifest">'

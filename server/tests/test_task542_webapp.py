@@ -63,14 +63,23 @@ class WebApps(_QuickListBase):
     anon = Client(self.base)
     mid = self.static('Unpublished')
     with patch.object(self.app, '_widget', side_effect=AssertionError('anonymous lookup')):
-      login = self.get(anon, '/app/calendar')
-      for text in ('<title>Sign in · Lyra</title>', 'Owner', 'Guest', 'checked> Remember me for 30 days'):
-        self.assertIn(text, login)
-      self.assertIn('rel="icon" href="/static/favicon.svg?v=', login)
-      for text in ('manifest', 'apple-touch-icon', '/app/', 'Unpublished', 'data-mid', 'widgets.js'):
-        self.assertNotIn(text, login)
+      calendar = self.get(anon, '/app/calendar')
+      self.assertIn('<title>Lyra Calendar</title>', calendar)
+      self.assertIn('Sign in to open Calendar.', calendar)
+      for text in ('data-login-role', 'Guest', '/guest'):
+        self.assertNotIn(text, calendar)
+      widget = self.get(anon, f'/app/widget/{mid}')
+      for text in ('<title>Lyra widget</title>', 'Sign in to open this widget.', 'seg login-as ctl-seg',
+                   'Owner', 'Guest', '/guest#invite', '/guest#reset'):
+        self.assertIn(text, widget)
+      for login in (calendar, widget):
+        for text in ('rel="icon" href="/static/favicon.svg?v=', 'signin-prompt.css?v=', '<svg ',
+                     'checked> Remember me for 30 days', 'Open Lyra', 'enterkeyhint="next"', 'enterkeyhint="go"'):
+          self.assertIn(text, login)
+        for text in ('manifest', 'apple-touch-icon', '/app/', 'Unpublished', 'data-mid', 'widgets.js'):
+          self.assertNotIn(text, login)
       for base in ('/app/calendar', f'/app/widget/{mid}', '/app/widget/9999999'):
-        self.assertEqual(self.get(anon, base), login)
+        self.assertEqual(self.get(anon, base), calendar if base == '/app/calendar' else widget)
         for resource in RESOURCES:
           self.assertEqual(json.loads(self.get(anon, base + resource, 401))['error'], 'login_required')
           self.get(anon, base + resource, 401, head=True)
@@ -82,7 +91,8 @@ class WebApps(_QuickListBase):
     for suffix in ['', *RESOURCES]:
       cal = self.get(guest, '/app/calendar' + suffix, 403)
       if not suffix:
-        self.assertIn('Return to Lyra', cal)
+        for text in ('App unavailable', 'Use another account', 'Open Lyra', 'signin-prompt.css?v=', '<svg '):
+          self.assertIn(text, cal)
         self.assertIn('rel="icon" href="/static/favicon.svg?v=', cal)
       denied = self.get(guest, f'/app/widget/{mid}' + suffix, 404)
       self.assertNotIn('Unpublished', denied)
@@ -100,7 +110,7 @@ class WebApps(_QuickListBase):
     self.assertNotIn('/static/app.js', html)
     self.assertEqual(self.get(self.o, base + RESOURCES[0], owner=True), dict(
       id=base, start_url=base, scope=base, display='standalone', name='Lyra Calendar', short_name='Calendar',
-      background_color='#121316', theme_color='#18191c', icons=[
+      background_color='#121316', theme_color='#121316', icons=[
         dict(src=f'{base}/icon-{n}.png', sizes=f'{n}x{n}', type='image/png') for n in (192, 512)]))
     for suffix in RESOURCES[1:]:
       self.get(self.o, base + suffix, owner=True)

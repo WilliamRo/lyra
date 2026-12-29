@@ -150,7 +150,7 @@
     catch (_e) { return 'light'; }
   }
 
-  var THEME_COLORS = { light: '#eef0f3', dark: '#18191c' };   // the topbar color of each theme
+  var THEME_COLORS = { light: '#eeeff1', dark: '#121316' };
 
   function applyTheme(theme) {
     var doc = root.document;
@@ -158,7 +158,7 @@
     var t = theme === 'dark' || theme === 'light' ? theme : null;
     if (html) {
       if (t) html.setAttribute('data-theme', t); else html.removeAttribute('data-theme');
-      // Browser chrome follows the board: a pinned theme colors both meta tags, none restores the defaults.
+      // An explicit theme overrides both media queries.
       var metas = doc.querySelectorAll('meta[name="theme-color"]');
       for (var i = 0; i < metas.length; i++) {
         var media = metas[i].getAttribute('media') || '';

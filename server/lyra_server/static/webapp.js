@@ -3,7 +3,8 @@
   'use strict';
   const login = document.getElementById('wa-login');
   const app = document.getElementById('wa-app');
-  if (!login && !app) return;
+  const switchAccount = document.getElementById('wa-switch');
+  if (!login && !app && !switchAccount) return;
   const mid = Number(app?.dataset.mid), cid = Number(app?.dataset.cid);
   const viewer = Number(app?.dataset.viewer), guest = app?.dataset.guest === '1';
   const path = '/api/v1/messages/' + mid + '/widget';
@@ -64,23 +65,72 @@
     for (const type of ['focusin', 'focusout']) addEventListener(type, fitKeyboard);
   }
 
+  if (switchAccount) {
+    switchAccount.onclick = async () => {
+      if (LyraBrand.authEpoch() !== epoch) return location.reload();
+      const error = document.getElementById('login-error');
+      switchAccount.disabled = true;
+      error.hidden = true;
+      try {
+        await api('POST', '/api/v1/auth/logout', {}, AbortSignal.timeout(15000));
+      } catch (err) {
+        if (err.status !== 401) {
+          error.textContent = 'Could not sign out. Check your connection and try again.';
+          error.hidden = false;
+          switchAccount.disabled = false;
+          return;
+        }
+      }
+      LyraBrand.bumpAuth();
+      location.reload();
+    };
+    return;
+  }
+
   if (login) {
+    const key = 'lyra.webapp.role';
+    const links = document.getElementById('login-links');
+    const error = login.querySelector('[role=alert]'), submit = login.querySelector('[type=submit]');
+    const controls = bindSigninControls(login, value => {
+      role = value;
+      controls.select(role);
+      links.hidden = role !== 'guest';
+      error.hidden = true;
+      try { localStorage.setItem(key, role); } catch { /* storage unavailable */ }
+    });
+    let role = 'owner';
+    if (links) {
+      try { if (localStorage.getItem(key) === 'guest') role = 'guest'; } catch { /* storage unavailable */ }
+      controls.select(role);
+      links.hidden = role !== 'guest';
+    }
+    // The board or a recovery link may have signed in on a different tab.
+    document.addEventListener('visibilitychange', async () => {
+      if (document.hidden || checking || submit.disabled) return;
+      checking = true;
+      try {
+        const { user } = await api('GET', '/api/v1/auth/me?passive=1');
+        if (user && !submit.disabled) location.reload();
+      } catch { /* Signed out or offline. Keep the form intact. */ }
+      finally { checking = false; }
+    });
     login.onsubmit = async e => {
       e.preventDefault();
-      const submit = login.querySelector('button'), error = login.querySelector('[role=alert]');
       if (submit.disabled) return;
-      submit.disabled = true;
-      error.textContent = '';
+      controls.busy(true);
+      error.hidden = true;
+      for (const b of login.querySelectorAll('[data-login-role]')) b.disabled = true;
       const fields = new FormData(login);
       try {
-        await api('POST', '/api/v1/auth/' + (fields.get('role') === 'guest' ? 'guest/' : '') + 'login', {
+        await api('POST', '/api/v1/auth/' + (role === 'guest' ? 'guest/' : '') + 'login', {
           username: fields.get('username'), password: fields.get('password'), remember: fields.has('remember'),
-        });
+        }, AbortSignal.timeout(15000));
         LyraBrand.bumpAuth();
         location.reload();
       } catch (err) {
-        error.textContent = err.status === 429 ? 'Too many attempts. Try again later.' : 'Sign-in failed. Check your account and password.';
-        submit.disabled = false;
+        controls.showError(err);
+        controls.busy(false);
+        for (const b of login.querySelectorAll('[data-login-role]')) b.disabled = false;
       }
     };
     return;
@@ -248,7 +298,8 @@
   function fitKeyboard() {
     const root = document.documentElement, base = Math.max(innerHeight, root.clientHeight);
     const typing = !!document.activeElement?.matches('input, textarea, [contenteditable="true"], iframe.lw-frame');
-    const open = typing && matchMedia('(pointer: coarse)').matches && Math.abs(vv.scale - 1) < .01 && base - vv.height >= 40;
+    const open = typing && matchMedia('(pointer: coarse)').matches && Math.abs(vv.scale - 1) < .01 &&
+      (base - vv.height >= 40 || (login && isPhone() && vv.height <= 540));
     document.body.classList.toggle('is-typing', open);
     if (!open) return;
     if (scrollX || scrollY) scrollTo(0, 0);

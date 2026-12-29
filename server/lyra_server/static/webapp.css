@@ -49,20 +49,26 @@ body.webapp.is-typing { position: fixed; inset: var(--app-top) 0 auto; height: v
   html:has(> body.webapp.is-typing) > head { top: var(--app-top, 0px); }
 }
 
-.wa-panel { width: min(360px, 94%); max-height: 100%; overflow: auto; margin: auto; padding: 24px;
-  background: var(--card); border-radius: 16px; border: 1px solid var(--line); }
-.wa-panel h1 { font-size: 1.4rem; margin: 0 0 16px; }
-.wa-panel a { color: var(--accent); }
-#wa-login { display: grid; gap: 12px; }
-#wa-login fieldset { display: flex; gap: 24px; border: 0; margin: 0; padding: 0; }
-#wa-login legend { color: var(--muted); }
-#wa-login label { display: block; line-height: 2; }
-#wa-login input:is([type=password],[name=username]) { width: 100%; display: block; min-height: 44px; font-size: 16px; }
-#wa-login input:is([type=radio],[type=checkbox]) { width: 16px; height: 16px; vertical-align: middle; accent-color: var(--accent); }
-#wa-login button { min-height: 44px; border-radius: 10px; background: var(--accent); color: var(--card); }
-@media (max-width: 639px) {
-  #wa-login label:has(input:is([type=radio],[type=checkbox])) { display: flex; gap: 6px; min-height: 44px; align-items: center; }
-  #wa-login button { border: 5px solid transparent; border-inline: 0; padding-block: 0; background-clip: padding-box; }
+/* The whole sign-in surface scrolls inside the safe area, including recovery links. */
+.webapp .login { flex: 1; min-height: 0; overflow: auto; grid-template-columns: minmax(0, 1fr); }
+.webapp .login-card { max-width: 390px; }
+.webapp .login-card footer { display: grid; justify-items: center; margin-top: -6px; }
+.webapp .login-card a { color: var(--muted); text-decoration: none; display: inline-flex; min-height: 44px;
+  justify-content: center; align-items: center; font-size: 14px; font-weight: 550; }
+.webapp #login-links { width: 100%; }
+.webapp #login-links a { color: var(--text); font-size: 13.5px; }
+.wa-missing { text-align: center; text-wrap: balance; gap: 20px; }
+.wa-missing h1 { font-size: 21px; letter-spacing: -.025em; }
+.wa-missing p.muted { margin: -9px 0 3px; font-size: 15px; line-height: 1.5; }
+@media (width < 640px) {
+  .webapp .login { padding-top: max(16px, 13dvh - env(safe-area-inset-top)); }
 }
-#wa-login [role=alert] { color: var(--danger); }
-#wa-login [role=alert]:empty { display: none; }
+/* Fade the compact card shadow within the padding so it meets the plain status bar. */
+.webapp.is-typing .login { align-content: start; padding-block: 5px; background: var(--bg);
+  mask-image: linear-gradient(transparent 1px, black 5px); }
+.webapp.is-typing .login-card { padding: 8px 19px; gap: 4px; }
+.webapp.is-typing .login-brand svg { width: 30px; height: 30px; }
+.webapp.is-typing .wordmark { font-size: 25px; }
+.webapp.is-typing :is(#login-sub, footer) { display: none; }
+.webapp.is-typing .check { margin: 0; }
+.webapp.is-typing #login-error { font-size: 13px; line-height: 17px; padding: 7px 9px; }

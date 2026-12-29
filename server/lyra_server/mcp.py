@@ -109,23 +109,32 @@ def validate_redirect_uri(uri):
   return uri, origin
 
 
+def _oauth_client(name, origin=None):
+  # The client supplies its own name. Isolate it from the heading and redirect.
+  label = html.escape(name[:120])
+  target = (f'<div class="origin">Redirect to <bdi dir="ltr">{html.escape(origin)}</bdi></div>'
+            if origin else '')
+  return ('<section class="client"><small>Client name</small>'
+          f'<strong>“<bdi dir="auto">{label}</bdi>”</strong>{target}</section>')
+
+
 def _render_oauth_login_body(client_name, pending_id, error_msg=None):
-  client_label = html.escape(client_name)
   safe_pending = html.escape(pending_id)
   pending_q = urlencode({'pending': pending_id})
-  err_block = f'<div class="err">{html.escape(error_msg)}</div>' if error_msg else ''
+  err_block = f'<div class="err" role="alert">{html.escape(error_msg)}</div>' if error_msg else ''
   return (
-    err_block
-    + f'<p>Sign in as the workspace Owner to authorize <strong>{client_label}</strong> '
-    'to connect as a dedicated Lyra agent seat.</p>'
-    f'<p><a class="btn" href="/oauth/authorize?{html.escape(pending_q)}">Continue with existing Owner session</a></p>'
+    _oauth_client(client_name)
+    + '<p>Only the workspace Owner can approve this client’s request to connect to Lyra.</p>'
     '<form method="POST" action="/oauth/authorize">'
     f'<input type="hidden" name="pending_id" value="{safe_pending}">'
     '<input type="hidden" name="action" value="login">'
-    '<label>Username<input type="text" name="username" required autocomplete="username"></label>'
-    '<label>Password<input type="password" name="password" required autocomplete="current-password"></label>'
-    '<div class="row"><button type="submit" class="primary">Sign in &amp; Continue</button></div>'
+    '<label>Username<input type="text" name="username" required autocomplete="username" '
+    'autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next"></label>'
+    '<label>Password<input type="password" name="password" required autocomplete="current-password" '
+    'autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="go"></label>'
+    f'{err_block}<button type="submit" class="primary">Sign in &amp; continue</button>'
     '</form>'
+    f'<a href="/oauth/authorize?{html.escape(pending_q)}">Continue with an existing Owner session</a>'
   )
 
 
@@ -153,30 +162,63 @@ def _slugify_handle(text):
   return base
 
 
+# Self-contained by design. The authorization CSP permits no scripts or external styles.
+_OAUTH_CSS = """
+:root {
+  color-scheme: light dark;
+  --bg: #eeeff1; --card: #fafafb; --raised: #fff; --text: #1f2328; --muted: #595d62;
+  --line: #dedfe3; --border: #c4c7cd; --primary: #155ec4; --shadow: rgba(32,33,36,.16);
+  --bad: #c5221f; --bad-wash: rgba(197,34,31,.08);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121316; --card: #202124; --raised: #282a2e; --text: #e8eaed; --muted: #9aa0a6;
+    --line: #2f3136; --border: #52555c; --primary: #2e6bd1; --shadow: rgba(0,0,0,.5);
+    --bad: #f28b82; --bad-wash: rgba(242,139,130,.12);
+  }
+}
+* { box-sizing: border-box }
+body { margin: 0; min-height: 100dvh; display: flex; padding: 22px 16px; font: 15px/1.45 system-ui,sans-serif;
+  color: var(--text); background: var(--bg) }
+main, form, .client, label { display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; min-width: 0 }
+main { margin: auto; padding: 25px 28px; width: min(460px,100%); border-radius: 16px; gap: 17px;
+  border: 1px solid var(--line); background: var(--card); box-shadow: 0 12px 32px var(--shadow) }
+.login-brand { display: flex; align-items: center; justify-content: center; gap: 13px }
+.logo-slot svg { display: block; width: 52px; height: 52px }
+.wordmark { font: bold 37px Georgia,serif; letter-spacing: -.032em }
+h1 { margin: 0; font-size: 21px; line-height: 1.25; text-align: center; letter-spacing: -.025em }
+p, a, small, .origin { margin: 0; color: var(--muted); overflow-wrap: anywhere }
+a { text-align: center; font-size: 14px; align-content: center; min-height: 44px }
+.client { background: var(--bg); padding: 13px 15px; gap: 2px; border: 1px solid var(--line); border-radius: 10px }
+.client strong { display: flex; font-size: 18px; font-weight: 620 }
+.client bdi { unicode-bidi: isolate; overflow-wrap: anywhere; color: var(--text) }
+.client strong bdi { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden }
+.origin, small { font-size: 13px }
+label { gap: 4px; font-size: 14px; font-weight: 550 }
+input, select, button { min-width: 0; width: 100%; height: 44px; border: 1px solid var(--border);
+  padding: 0 12px; background: var(--raised); color: var(--text); font: 400 16px system-ui; border-radius: 10px }
+.row { display: grid; gap: 10px; grid-template-columns: 1fr 2fr; margin-top: 4px }
+button { cursor: pointer; font-size: 15px; font-weight: 600; padding: 0 6px }
+button.primary { color: white; border-color: transparent; background: var(--primary) }
+button:hover { filter: brightness(.93) }
+.err { color: var(--bad); background: var(--bad-wash); border-radius: 10px; padding: 10px 12px; font-size: 14px }
+@media (width < 640px) {
+  main { padding: 22px 20px; gap: 14px }
+  .logo-slot svg { width: 40px; height: 40px }
+  .wordmark { font-size: 32px }
+}
+"""
+
+
 def _render_oauth_page(title, body_html):
+  from .web import signin_brand
+
   safe_title = html.escape(title)
   return (
     '<!doctype html><html lang="en"><head><meta charset="utf-8">'
     '<meta name="viewport" content="width=device-width,initial-scale=1">'
-    f'<title>{safe_title}</title>'
-    '<style>'
-    'body{font-family:system-ui,-apple-system,sans-serif;background:#f6f7f9;color:#1f2328;'
-    'margin:0;padding:2rem 1rem;display:flex;justify-content:center}'
-    'main{background:#fff;border:1px solid #d0d7de;border-radius:12px;max-width:460px;'
-    'width:100%;padding:1.5rem;box-sizing:border-box}'
-    'h1{font-size:1.15rem;margin:0 0 .75rem}'
-    'p{margin:.5rem 0;line-height:1.45;font-size:.94rem}'
-    'label{display:block;font-size:.86rem;font-weight:600;margin-top:.85rem}'
-    'input,select{width:100%;box-sizing:border-box;padding:.55rem .65rem;margin-top:.25rem;'
-    'border:1px solid #cbd5e1;border-radius:8px;font-size:.95rem}'
-    '.row{display:flex;gap:.6rem;margin-top:1.1rem}'
-    'button,a.btn{display:inline-block;padding:.55rem .95rem;border-radius:8px;border:1px solid #cbd5e1;'
-    'background:#fff;color:#1f2328;font-size:.92rem;font-weight:600;text-decoration:none;cursor:pointer}'
-    'button.primary{background:#1f2328;color:#fff;border-color:#1f2328}'
-    '.meta{background:#f6f8fa;border:1px solid #e3e5e8;border-radius:8px;padding:.7rem .85rem;font-size:.86rem}'
-    '.err{background:#faeeed;border:1px solid #d69b96;color:#8f2e28;border-radius:8px;padding:.65rem .8rem;margin:.75rem 0;font-size:.88rem}'
-    '</style></head><body><main>'
-    f'<h1>{safe_title}</h1>{body_html}'
+    f'<title>{safe_title}</title><style>{_OAUTH_CSS}</style></head><body><main>'
+    f'{signin_brand()}<h1>{safe_title}</h1>{body_html}'
     '</main></body></html>'
   )
 
@@ -426,11 +468,10 @@ class McpMixin:
     if user and user['role'] != 'admin':
       return ('html', 403, _render_oauth_page('Forbidden', '<p>Only the workspace Owner may authorize MCP clients.</p>'), base_csp)
 
-    client_label = html.escape(pending['client_name'])
     safe_pending = html.escape(pending_id)
     if not user:
       body = _render_oauth_login_body(pending['client_name'], pending_id)
-      return ('html', 200, _render_oauth_page('Sign in to Lyra', body), base_csp)
+      return ('html', 200, _render_oauth_page('Sign in as Owner', body), base_csp)
 
     csrf_token = security.new_token('lyra_csrf')
     with self.db.tx() as c:
@@ -444,29 +485,27 @@ class McpMixin:
       return ('html', 400, _render_oauth_page('Expired Request', '<p>This authorization request has expired.</p>'), base_csp)
 
     safe_csrf = html.escape(csrf_token)
-    safe_origin = html.escape(redirect_origin)
     provider = _infer_mcp_provider(pending['client_name'], pending['redirect_uri'])
     options = ''.join(f'<option value="{key}"{" selected" if key == provider else ""}>{name}</option>'
                       for key, (name, _, _) in MCP_PROVIDERS.items())
     label = html.escape(pending['client_name'][:64])
     body = (
-      f'<div class="meta"><strong>Client:</strong> {client_label}<br>'
-      f'<strong>Redirect:</strong> {safe_origin}<br>'
-      '<strong>Seat granted:</strong> New standard agent seat (<code>role=NULL</code>, <code>mcp</code> scope)</div>'
+      _oauth_client(pending['client_name'], redirect_origin)
+      + '<p>Approving creates a new standard agent seat with MCP access. Only approve a client you trust.</p>'
       '<form method="POST" action="/oauth/authorize">'
       f'<input type="hidden" name="pending_id" value="{safe_pending}">'
       '<input type="hidden" name="action" value="consent">'
       f'<input type="hidden" name="csrf_token" value="{safe_csrf}">'
-      f'<label>Agent display name<input type="text" name="display_name" maxlength="64" value="{client_label}"></label>'
+      f'<label>Agent display name<input type="text" name="display_name" maxlength="64" value="{label}"></label>'
       f'<label>Provider<select name="provider">{options}</select></label>'
       f'<label>Client label<input type="text" name="client_label" maxlength="64" value="{label}"></label>'
       '<label>Agent handle (optional)<input type="text" name="handle" maxlength="32" placeholder="auto-generated if blank"></label>'
       '<div class="row">'
-      '<button type="submit" name="decision" value="approve" class="primary">Approve &amp; Connect</button>'
       '<button type="submit" name="decision" value="deny">Deny</button>'
+      '<button type="submit" name="decision" value="approve" class="primary">Approve &amp; connect</button>'
       '</div></form>'
     )
-    return ('html', 200, _render_oauth_page('Authorize MCP Connection', body), csp)
+    return ('html', 200, _render_oauth_page('Authorize MCP access', body), csp)
 
   def oauth_authorize_post(self, form, cookie_token, client_ip):
     if not self.mcp_public_url():

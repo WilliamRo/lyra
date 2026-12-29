@@ -329,6 +329,28 @@ class McpPhase1Tests(unittest.TestCase):
 
   # --- 3. Authorize: SameSite=Strict, CSRF, guest/rebind blocks, seat -----
 
+  def test_authorization_isolates_untrusted_client_names(self):
+    _, settings, _, _, base = self._boot()
+    owner, _ = self._login_owner(base, settings)
+    redirect = 'https://notes.example/callback'
+    status, _, client = self._json_req(base, 'POST', '/oauth/register', {
+      'client_name': 'Notes " & </bdi><strong>Test</strong>', 'redirect_uris': [redirect],
+    })
+    self.assertEqual(status, 201)
+    query = urllib.parse.urlencode(dict(response_type='code', client_id=client['client_id'],
+        redirect_uri=redirect, code_challenge=_pkce_pair()[1], code_challenge_method='S256',
+        scope='mcp', resource=RESOURCE_URI, state='test'))
+    for jar in (None, owner):
+      status, headers, raw = self._http(base, 'GET', '/oauth/authorize?' + query, jar=jar)
+      self.assertEqual(status, 200)
+      self.assertIn("script-src 'none'", headers['Content-Security-Policy'])
+      self.assertIn('“<bdi dir="auto">Notes &quot; &amp; &lt;/bdi&gt;&lt;strong&gt;Test&lt;/strong&gt;</bdi>”', raw.decode())
+      self.assertNotIn(b'<strong>Test', raw)
+      self.assertNotIn(b'<script', raw)
+      if jar:
+        self.assertIn(b'value="Notes &quot; &amp; &lt;/bdi&gt;', raw)
+        self.assertIn(b'<bdi dir="ltr">https://notes.example</bdi>', raw)
+
   def test_oauth_authorize_samesite_csrf_isolation_and_no_rebind(self):
     _d, settings, clock, app, base = self._boot(LYRA_MCP_PENDING_MAX_PER_IP='4', LYRA_MCP_PENDING_WINDOW_SEC='600')
     jar1, login_hdrs = self._login_owner(base, settings)
@@ -365,6 +387,13 @@ class McpPhase1Tests(unittest.TestCase):
     self.assertNotIn('chatgpt.com', csps[0])
     self.assertEqual(rh_nc.get_all('Referrer-Policy'), ['same-origin'])
     html_nc = raw_nc.decode('utf-8')
+    self.assertIn('prefers-color-scheme: dark', html_nc)
+    self.assertIn('color-scheme: light dark', html_nc)
+    self.assertIn('“<bdi dir="auto">Grok Bot</bdi>”', html_nc)
+    self.assertIn('<svg ', html_nc)
+    self.assertIn('type="password"', html_nc)
+    self.assertNotIn('<script', html_nc)
+    self.assertNotIn('data-login-role', html_nc)
     self.assertNotIn('name="csrf_token"', html_nc)
     self.assertIn('/oauth/authorize?pending=', html_nc)
     pending_id = re.search(r'name="pending_id"\s+value="([^"]+)"', html_nc).group(1)
@@ -416,6 +445,7 @@ class McpPhase1Tests(unittest.TestCase):
     self.assertNotIn('chatgpt.com', csps_lb[0])
     self.assertEqual(rh_lb.get_all('Referrer-Policy'), ['same-origin'])
     html_lb = raw_lb.decode('utf-8')
+    self.assertLess(html_lb.index('role="alert"'), html_lb.index('<button type="submit"'))
     self.assertIn('name="action" value="login"', html_lb)
     self.assertIn(f'name="pending_id" value="{pending_id}"', html_lb)
     self.assertIn(f'/oauth/authorize?pending={pending_id}', html_lb)
@@ -442,6 +472,9 @@ class McpPhase1Tests(unittest.TestCase):
     csps_c = rh_c.get_all('Content-Security-Policy')
     self.assertEqual(len(csps_c), 1, csps_c)
     self.assertTrue(csps_c[0].endswith("form-action 'self' https://chatgpt.com"), csps_c[0])
+    self.assertIn("script-src 'none'", csps_c[0])
+    self.assertIn('“<bdi dir="auto">Grok Bot</bdi>”', raw_c.decode())
+    self.assertNotIn(b'<script', raw_c)
     self.assertIn(b'<option value="openai" selected>', raw_c)
     self.assertIn(b'name="client_label" maxlength="64" value="', raw_c)
     csrf1 = re.search(r'name="csrf_token"\s+value="([^"]+)"', raw_c.decode('utf-8')).group(1)

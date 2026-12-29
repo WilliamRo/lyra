@@ -188,6 +188,13 @@ def static_asset(name, root=None):
   return entry
 
 
+def signin_brand():
+  """Inline the packaged Fu mark on both standalone and script-free consent pages."""
+  mark = static_asset('favicon.svg')[0].decode('utf-8')
+  return ('<div class="login-brand"><span class="logo-slot" aria-hidden="true">' + mark
+          + '</span><span class="wordmark">Lyra</span></div>')
+
+
 def start_root():
   """The sign-in link's own page (Task #462). It is not part of the board: lazy.js never loads it, and it
   is served only to this computer, under /start."""

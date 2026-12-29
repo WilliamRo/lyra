@@ -69,7 +69,7 @@
   --scroll-thumb: light-dark(rgba(32, 33, 36, .22), rgba(232, 234, 237, .2));
   --scroll-thumb-hover: light-dark(rgba(32, 33, 36, .38), rgba(232, 234, 237, .34));
   --shadow-1: light-dark(0 1px 2px rgba(32, 33, 36, .08), 0 1px 2px rgba(0, 0, 0, .4));
-  --shadow-float: light-dark(0 12px 32px rgba(32, 33, 36, .16), 0 12px 32px rgba(0, 0, 0, .5));
+  --shadow-float: 0 12px 32px light-dark(rgba(32, 33, 36, .16), rgba(0, 0, 0, .5));
   --imgpop-stage: #0b0c0e;
   --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-display: "KaTeX_Main", "Iowan Old Style", Georgia, serif;

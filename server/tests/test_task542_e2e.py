@@ -127,7 +127,7 @@ class WebAppE2E(unittest.TestCase):
     c.send('Network.clearBrowserCookies')
     c.eval("document.dispatchEvent(new Event('visibilitychange'))")
     self.wait(c, "!!document.querySelector('#wa-login')")
-    self.assertEqual(c.eval('document.title'), 'Sign in · Lyra')
+    self.assertEqual(c.eval('document.title'), 'Lyra Calendar')
     d = self.launch('/app/calendar', False, 'dark')
     self.assertIn('File → Add to Dock', d.eval("document.querySelector('#wa-guide').innerText"))
     self.shot(d, 'guide-desktop')
@@ -142,7 +142,7 @@ class WebAppE2E(unittest.TestCase):
     self.assertEqual(c.eval('location.pathname+location.hash'), '/app/calendar')
     self.assertTrue(c.eval("document.querySelector('#wa-guide')?.offsetHeight>0"))
     self.assertEqual(c.eval("""[...document.querySelectorAll('meta[name=theme-color]')]
-      .filter(x => matchMedia(x.media).matches).map(x=>x.content)"""), ['#18191c'])
+      .filter(x => matchMedia(x.media).matches).map(x=>x.content)"""), ['#121316'])
     self.assertIn('interactive-widget=resizes-content', c.eval("document.querySelector('meta[name=viewport]').content"))
     c.eval("document.querySelector('#wa-guide button:last-child').click()")
     self.full(c, '.cal')
@@ -197,7 +197,7 @@ class WebAppE2E(unittest.TestCase):
     url = '/app/widget/' + str(msg['id'])
     c = self.launch(url, True, 'dark', 'navigator', auth=False, setup="""
       window.EventSource=class extends EventSource {constructor(...a){super(...a);window.source=this}};""")
-    c.eval("""const f=document.forms[0];f.elements.role.value='guest';f.elements.username.value='alice';
+    c.eval("""const f=document.forms[0];f.querySelector('[data-login-role=guest]').click();f.elements.username.value='alice';
               f.elements.password.value=%s;f.requestSubmit();true""" % J(PASSWORD))
     self.wait(c, "document.querySelector('#wa-app')?.dataset.guest === '1' && !!document.querySelector('.lw-body iframe')")
     self.until(c, 'Atlas', "document.querySelector('h1').textContent", 'Map')

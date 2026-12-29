@@ -24,6 +24,9 @@ const loginStates = {
   reset: ['Set a new password with the reset code from the owner.', 'Set new password'],
 };
 let loginState = 'owner';
+const loginControls = bindSigninControls($('login-form'), role => {
+  showLoginState(role === 'owner' ? 'owner' : 'login');
+});
 function loginFromUrl() {
   const url = new URL(location.href);
   if (url.pathname !== '/guest') return 'owner';
@@ -41,15 +44,10 @@ function showLoginState(state, fromAddress = false, push = false) {
   }
   $('login-sub').textContent = loginStates[state][0] + (owner && /^(127\.0\.0\.1|\[::1\]|(lyra\.)?localhost)$/.test(location.hostname)
     ? ' Set up with Quick Start? Ask your agent to run its “open” command.' : '');
-  $('login-submit').textContent = loginStates[state][1];
-  $('login-submit').disabled = false;
+  loginControls.busy(false, loginStates[state][1]);
   $('login-error').hidden = $('login-notice').hidden = true;
   $('login-error').textContent = $('login-notice').textContent = '';
-  for (const b of document.querySelectorAll('[data-login-role]')) {
-    const selected = b.dataset.loginRole === (owner ? 'owner' : 'guest');
-    b.setAttribute('aria-checked', String(selected));
-    b.tabIndex = selected ? 0 : -1;
-  }
+  loginControls.select(owner ? 'owner' : 'guest');
   $('login-links').hidden = owner;
   for (const b of $('login-links').children) b.hidden = (b.dataset.loginState === 'login') !== code;
   $('login-code-field').hidden = $('login-code').disabled = !code;
@@ -65,16 +63,7 @@ function showLoginState(state, fromAddress = false, push = false) {
   $('login-pass-hint').hidden = !code;
   $('login-remember-field').hidden = reset;
   const first = [$('login-code'), $('login-user'), $('login-pass')].find(x => !x.disabled && !x.value);
-  first.focus();
-}
-for (const b of document.querySelectorAll('[data-login-role]')) {
-  b.addEventListener('click', () => showLoginState(b.dataset.loginRole === 'owner' ? 'owner' : 'login'));
-  b.addEventListener('keydown', ev => {
-    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight') return;
-    ev.preventDefault();
-    showLoginState(b.dataset.loginRole === 'owner' ? 'login' : 'owner');
-    document.querySelector('.login-as [aria-checked=true]').focus();
-  });
+  if (first && (code || ![$('login-user'), $('login-pass')].includes(document.activeElement))) first.focus();
 }
 for (const b of $('login-links').children) b.addEventListener('click', () => showLoginState(b.dataset.loginState, false, true));
 window.addEventListener('popstate', () => { if (!$('login').hidden) showLoginState(loginFromUrl(), true); });
@@ -83,13 +72,9 @@ window.addEventListener('hashchange', () => {
 });
 function showSigninError(e) {
   const code = e.data && e.data.error;
-  const messages = { bad_credentials: 'Username or password is incorrect.',
-    invalid_code: loginState === 'reset' ? 'That reset code has expired or was already used. Ask the owner for a new code.'
-      : 'That code has expired or was already used. Ask the owner for a new invite.' };
-  $('login-error').textContent = messages[code] || (e.name === 'AbortError'
-    ? 'Sign-in was interrupted. Please try again.' : e.message || 'Sign-in failed. Please try again.');
-  $('login-error').hidden = false;
-  $('login-pass').value = '';
+  loginControls.showError(e, code !== 'invalid_code' ? e.message : loginState === 'reset'
+    ? 'That reset code has expired or was already used. Ask the owner for a new code.'
+    : 'That code has expired or was already used. Ask the owner for a new invite.');
   const user = $('login-user');
   if (code === 'invalid_code') $('login-code').focus();
   else if (code === 'bad_username' || (!user.disabled && !user.value)) user.focus();
@@ -101,13 +86,13 @@ $('login-form').addEventListener('submit', async (ev) => {
   if ($('login-submit').disabled) return;
   const state = loginState, seq = ++loginAttempt;
   $('login-error').hidden = $('login-notice').hidden = true;
-  $('login-submit').disabled = true;
+  loginControls.busy(true);
   try {
     const path = state === 'owner' ? '/api/v1/auth/login' : '/api/v1/auth/guest/' + (state === 'invite' ? 'signup' : state);
     const data = { password: $('login-pass').value };
     if (state !== 'reset') Object.assign(data, { username: $('login-user').value, remember: $('login-remember').checked });
     if (state === 'invite' || state === 'reset') data.code = $('login-code').value;
-    const result = await api('POST', path, data);
+    const result = await api('POST', path, data, {}, { timeoutMs: 15000 });
     if (seq !== loginAttempt) return;
     $('login-pass').value = $('login-code').value = '';
     if (state === 'reset') {
@@ -127,7 +112,7 @@ $('login-form').addEventListener('submit', async (ev) => {
     } else await boot(true);
   } catch (e) {
     if (seq === loginAttempt) showSigninError(e);
-  } finally { if (seq === loginAttempt) $('login-submit').disabled = false; }
+  } finally { if (seq === loginAttempt) loginControls.busy(false, loginStates[state][1]); }
 });
 
 // Task #509: DOM/pagination/form teardown for sign-out and 401 transitions (zero cross-bundle globals).

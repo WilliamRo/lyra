@@ -2205,7 +2205,7 @@
       ok(document.documentElement.getAttribute('data-theme') === want, 'html data-theme');
       ok(JSON.parse(localStorage.getItem('lyra.ui.v2.state')).theme === want, 'persisted');
       const metas = qa('meta[name="theme-color"]').map((m) => m.getAttribute('content'));
-      ok(metas.every((c) => c === (want === 'dark' ? '#18191c' : '#eef0f3')), 'theme-color ' + metas);
+      ok(metas.every((c) => c === (want === 'dark' ? '#121316' : '#eeeff1')), 'theme-color ' + metas);
       t.click();
       await until(() => t.getAttribute('aria-checked') === before, 2000, 'toggle back');
     });
