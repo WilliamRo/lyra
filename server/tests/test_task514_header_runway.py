@@ -137,7 +137,6 @@ class Task514RoomE2E(_Runway, unittest.TestCase):
     c.wait_for("!!document.querySelector('.atrium-figure path[d]')", timeout=10)
 
   def test_nothing_in_the_header_moves(self):
-    seen = set()
     for apps in (0, 5, 16):
       with self.subTest(apps=apps):
         self.pin(apps - len(self._top_order())) if apps else None
@@ -146,27 +145,21 @@ class Task514RoomE2E(_Runway, unittest.TestCase):
         for w in WIDTHS:
           self.resize(c, w)
           self.look(c)
-          was[w] = c.eval(HEADER)
+          was[w] = c.eval(HEADER), c.eval(STRIP)
         self.resize(c, 2560)
         mid = self._widget('Figure', mode='static')
         self.drawn(c, mid)
         for w in WIDTHS:
           self.resize(c, w)
           got, note = self.strip(c), (apps, w)
-          self.assertEqual(c.eval(HEADER), was[w], note)
-          self.assertEqual((got['tight'], round(got['search'])), (False, 180), note)
-          self.assertEqual(got['state'], 'roam' if got['width'] >= 120 else 'still' if got['width'] else 'hidden', (note, got))
-          seen.add(got['state'])
-          if got['state'] == 'hidden':
-            self.assertLess(got['gap'], 60 + 2 * 12 + 24, note)                              # 24: room that is kept for the number on Chats
-          else:
-            self.assertTrue(12 <= got['left'] < 40 and 11.5 <= got['right'] <= 13 and got['width'] >= 60, (note, got))
-            self.assertEqual((got['inside'], got['floor'], got['size'], got['through']), (True, 1, [40, 28], True), note)
+          self.assertEqual((c.eval(HEADER), got['tight'], got['search']), (was[w][0], was[w][1]['tight'], was[w][1]['search']), note)
+          self.assertEqual(got['state'], 'roam', (note, got))                                # Search leaves it room at every width (Task #561)
+          self.assertTrue(12 <= got['left'] < 40 and 11.5 <= got['right'] <= 13 and got['width'] >= 120, (note, got))
+          self.assertEqual((got['inside'], got['floor'], got['size'], got['through']), (True, 1, [40, 28], True), note)
         self._clean(c)
         self.off(mid)
         c.wait_for("!document.getElementById('atrium-line') && !document.getElementById('atrium-runway')", timeout=8)
-        self.assertEqual(c.eval(HEADER), was[2560])
-    self.assertTrue({'roam', 'hidden'} <= seen, seen)
+        self.assertEqual(c.eval(HEADER), was[2560][0])
 
   def test_walks_stays_or_hides_by_the_px(self):
     """The last tab grows px by px: 120 to walk, 60 to be there. The room comes back, and so does the figure."""

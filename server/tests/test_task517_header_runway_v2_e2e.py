@@ -6,7 +6,6 @@
 4. The figure itself travels once and stays in the browser. Its mode is saved without it, also while the page closes.
 """
 
-import base64
 import json
 import os
 from pathlib import Path
@@ -78,7 +77,20 @@ class Task517RunwayV2E2E(t514._Runway, t485._Links):
   def beside(self, c):
     """The pixels of the header 180 px before and behind the strip."""
     left, right, high = c.eval("(() => { const s = document.getElementById('atrium-runway').getBoundingClientRect(); return [s.left, s.right, document.querySelector('.topbar').offsetHeight]; })()")
-    return [base64.b64decode(c.send('Page.captureScreenshot', {'format': 'png', 'clip': {'x': x, 'y': 0, 'width': 180, 'height': high, 'scale': 1}})['data']) for x in (left - 180, right)]
+    return [c.send('Page.captureScreenshot', {'format': 'png', 'clip': {'x': x, 'y': 0, 'width': 180, 'height': high, 'scale': 1}})['data'] for x in (left - 180, right)]
+
+  def changed(self, c, before):
+    """By how many of 255 steps a pixel there differs now. Chrome draws a round edge a little lighter or darker the next time."""
+    return c.eval('''(async (pairs) => {
+      const read = async (s) => {
+        const bits = await createImageBitmap(new Blob([Uint8Array.from(atob(s), (x) => x.charCodeAt(0))])), on = new OffscreenCanvas(bits.width, bits.height).getContext('2d');
+        on.drawImage(bits, 0, 0);
+        return on.getImageData(0, 0, bits.width, bits.height).data;
+      };
+      let most = 0;
+      for (const [a, b] of pairs) { const [p, q] = [await read(a), await read(b)]; p.forEach((v, i) => { most = Math.max(most, Math.abs(v - q[i])); }); }
+      return most;
+    })(%s)''' % J(list(zip(before, self.beside(c)))))
 
   def another(self, mid, **more):
     """Another device sends another figure."""
@@ -251,7 +263,7 @@ class Task517RunwayV2E2E(t514._Runway, t485._Links):
       seen.add(spot)
       if spot in ('before', 'behind'):
         over += 1
-        self.assertTrue(self.beside(c) == before, spot)
+        self.assertLess(self.changed(c, before), 40, spot)                                     # the ball differs by more than 100
     self.assertTrue(over > 1 and seen >= {'before', 'inside', 'behind', 'gone'}, (over, seen))
     self.clean(c)
 

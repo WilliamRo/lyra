@@ -21,6 +21,7 @@
     try {
       audio?.onPurgeSignal(viewer);
       widgets?.dropScope('local');
+      window.LyraCalendar?.reset?.();
     } catch { /* A failed teardown must not block the sign-in page. */ }
     document.title = 'Lyra';
     document.body.replaceChildren();
@@ -218,7 +219,10 @@
 
   function refresh() {
     if (widgets) widgets.connection(true);
-    else window.LyraCalendar?.invalidate();
+    else {
+      window.LyraCalendar?.invalidate();
+      window.LyraCalendar?.syncReminders?.();
+    }
   }
 
   function connect() {
@@ -233,7 +237,7 @@
       'project', 'message', 'message_state', 'message_progress', 'queue_reordered', 'reaction', 'question', 'comment',
       'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read', 'skill', 'skill_read', 'diary',
       'consul_wake', 'task_work', 'ci', 'wakeup', 'widget', 'widget_action', 'widget_chat', 'widget_lease', 'atrium',
-      'calendar', 'replay_end', 'reset', 'tick', 'workspace']) es.addEventListener(type, heartbeat);
+      'calendar', 'calendar_reminder', 'calendar_preferences', 'replay_end', 'reset', 'tick', 'workspace']) es.addEventListener(type, heartbeat);
     es.onopen = async () => {
       heartbeat();
       const valid = await validate();
@@ -271,6 +275,11 @@
     }
     if (!mid) {
       es.addEventListener('calendar', () => window.LyraCalendar.invalidate());
+      es.addEventListener('calendar_preferences', () => window.LyraCalendar.invalidate(true));
+      es.addEventListener('calendar_reminder', () => {
+        if (leaving || stream !== es) return;
+        window.LyraCalendar?.onReminder?.();
+      });
       return;
     }
     for (const type of ['widget', 'widget_action', 'widget_chat', 'widget_lease', 'message_state']) {
@@ -329,6 +338,7 @@
       const names = new Map(JSON.parse(app.dataset.authors));
       window.LyraCalendar.open({
         container: app, ownerId: viewer, api, toast, isPhone, changed() {},
+        copyText: text => navigator.clipboard.writeText(text),
         person(id) {
           const name = names.get(id) || 'Former member';
           return { name, avatar: element('span', name.slice(0, 1)) };

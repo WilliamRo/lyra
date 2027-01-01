@@ -258,6 +258,8 @@ class QuickListSchemaTests(_QuickListBase):
 
   def to_v66(self, path):
     with redirect_stdout(io.StringIO()):
+      self.assertEqual(load_script('downgrade_v79').main([str(path), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v78').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v77').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v76').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v75').main([str(path), '--yes']), 0)
@@ -278,7 +280,7 @@ class QuickListSchemaTests(_QuickListBase):
       "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
 
   def test_migration_and_downgrade(self):
-    self.assertEqual(SCHEMA_VERSION, 78)
+    self.assertEqual(SCHEMA_VERSION, 80)
     script = Path(__file__).resolve().parents[2] / 'scripts/downgrade_v65.py'
     if os.name == 'posix':
       self.assertTrue(stat.S_IMODE(script.stat().st_mode) & 0o100)
@@ -309,12 +311,14 @@ class QuickListSchemaTests(_QuickListBase):
           down = self.shape(raw)
         self.assertEqual(self.script(empty, '--yes')[0], 2)                      # already v65
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (78, 78, current))
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (80, 80, current))
           db._migrate_v66(), db._migrate_v67(), db._migrate_v68(), db._migrate_v69(), db._migrate_v70(), db._migrate_v71(), db._migrate_v72(), db._migrate_v73(), db._migrate_v74()
           db._migrate_v75()
           db._migrate_v76()
           db._migrate_v77()
-          db._migrate_v78()                # safe to run again
+          db._migrate_v78()
+          db._migrate_v79()                # safe to run again
+          db._migrate_v80()
           self.assertEqual(self.shape(db.conn), current)
       with closing(Database(fixture)):
         pass
@@ -342,7 +346,7 @@ class QuickListSchemaTests(_QuickListBase):
           query = f'SELECT {cols} FROM widget_states ORDER BY 1'
           self.assertEqual(raw.execute(query).fetchall(), old.execute(query).fetchall())
       with closing(Database(copy)) as db:
-        self.assertEqual((db._version(), self.shape(db.conn)), (78, current))
+        self.assertEqual((db._version(), self.shape(db.conn)), (80, current))
         self.assertEqual([r[0] for r in db.all('SELECT quick_listed FROM widget_states WHERE message_id IN (?,?)', (kept, plain))], [0, 0])
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
         with self.assertRaises(sqlite3.IntegrityError), db.tx() as c:

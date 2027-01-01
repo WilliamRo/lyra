@@ -36,7 +36,7 @@ class Task480BackendPolishTests(WakeupBase):
     return [{'id': r['id'], 'type': r['type'], 'payload': json.loads(r['payload'])} for r in rows]
 
   def test_schema_stays_71(self):
-    self.assertEqual(SCHEMA_VERSION, 78)
+    self.assertEqual(SCHEMA_VERSION, 80)
 
   def test_wakeup_sse_owner_only_content_free_and_all_transitions(self):
     # 0. Audience check: strictly Owner-only; Consul, regular agent, and Guest are rejected.
@@ -207,10 +207,14 @@ class Task480BackendPolishTests(WakeupBase):
     self.assertEqual(evs[0]['payload'], {})
     self.assertGreater(self.app.events._gen, gen0)
 
-    # 10b. MCP 24h expiry inside sweep_wakeups (due_fired) -> 1 'wakeup' event + notify()!
-    self.ping_agent(self.peer, busy=False, connector='mcp')
-    w_mcp = self.api(self.peer, 'POST', 'wakeups', {
-      'conversation_id': self.cid, 'kind': 'time', 'delay_sec': 60, 'key': 'mcp-exp',
+    # 10b. Run the independent wakeup expiry before the message sweep.
+    # Only the regular connector can fail. Its wakeup emits one event + notify.
+    w_regular = self.api(self.peer, 'POST', 'wakeups', {
+      'conversation_id': self.cid, 'kind': 'time', 'delay_sec': 60, 'key': 'regular-exp',
+    }, expected=201)['wakeup']['id']
+    self.ping_agent(self.consul, busy=False, connector='mcp')
+    w_mcp = self.api(self.consul, 'POST', 'wakeups', {
+      'conversation_id': self.proj_cid, 'kind': 'time', 'delay_sec': 60, 'key': 'mcp-exp',
     }, expected=201)['wakeup']['id']
     self.clock.advance(65)
     self.assertTrue(self.app.sweep_wakeups())
@@ -219,7 +223,8 @@ class Task480BackendPolishTests(WakeupBase):
     ev0 = self.app.events.latest_id()
     gen0 = self.app.events._gen
     self.assertTrue(self.app.sweep_wakeups())
-    self.assertEqual(self.wakeup_row(w_mcp)['state'], 'failed')
+    self.assertEqual(self.wakeup_row(w_regular)['state'], 'failed')
+    self.assertEqual(self.wakeup_row(w_mcp)['state'], 'fired')
     evs = self._wakeup_events_since(ev0)
     self.assertEqual(len(evs), 1)
     self.assertEqual(evs[0]['payload'], {})

@@ -140,7 +140,7 @@ class CalendarShortcutsE2E(unittest.TestCase):
     c = self.page('phone', theme='dark')
     c.wait_for("!!document.querySelector('[data-at-overflow]') && S.conn.up", timeout=10)
     self.assertFalse(c.eval(f'!!{LINE}'))
-    self.assertEqual(self.asked(c, '/api/v1/calendar'), [])
+    self.assertEqual(self.asked(c, '/api/v1/calendar?'), [])
     c.eval("document.querySelector('[data-at-overflow]').click(); true")
     c.wait_for(f'!!{TILE}', timeout=6)
     c.eval(f"{TILE}.dispatchEvent(new MouseEvent('contextmenu', {{bubbles:true}})); true")

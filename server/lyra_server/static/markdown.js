@@ -1400,6 +1400,7 @@
 
     var list = el(doc, 'ol', 'md-q-list');
     var rows = [];
+    var syncs = [];
     var err = el(doc, 'p', 'md-q-error');
     var submit = null;
     var notesInput = null;
@@ -1488,6 +1489,7 @@
         if (q.placeholder) input.setAttribute('placeholder', q.placeholder);
         if (q.required) input.setAttribute('aria-required', 'true');
         input.value = a.text;
+        syncs.push(function () { input.value = a.text; });
         input.addEventListener('input', function () { a.text = input.value; changed(row); });
         input.addEventListener('keydown', function (ev) {
           if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) { ev.preventDefault(); if (!ev.repeat) focusNext(qi); }
@@ -1572,9 +1574,10 @@
           var current = buttons.filter(function (btn) { return btn.getAttribute('aria-checked') === 'true'; })[0] || buttons[0];
           buttons.forEach(function (btn) { btn.tabIndex = btn === current ? 0 : -1; });
         }
-        if (otherInput) otherInput.hidden = !a.otherOn;
+        if (otherInput) { otherInput.hidden = !a.otherOn; if (otherInput.value !== a.other) otherInput.value = a.other; }
       }
       paint();
+      syncs.push(paint);
       main.appendChild(group);
       if (otherInput) main.appendChild(otherInput);
     });
@@ -1596,6 +1599,7 @@
       notesInput.setAttribute('placeholder', 'Anything else?');
       notesInput.setAttribute('data-focus', '$note:text');
       notesInput.value = typeof answers[NOTE_KEY] === 'string' ? answers[NOTE_KEY] : '';
+      syncs.push(function () { notesInput.value = typeof answers[NOTE_KEY] === 'string' ? answers[NOTE_KEY] : ''; });
       notesInput.addEventListener('input', function () { answers[NOTE_KEY] = notesInput.value; changed(null); });
       notesInput.addEventListener('keydown', function (ev) {
         if (ev.key === 'Enter' && !ev.isComposing && ev.keyCode !== 229) { ev.preventDefault(); if (!ev.repeat) focusSubmitFromEnter(); }
@@ -1664,6 +1668,8 @@
         deferInput.readOnly = !!busy;
         if (notesInput) notesInput.readOnly = !!busy;
         if (withdrawButton) withdrawButton.disabled = !!busy;
+        var undoBtn = card.querySelector('.md-q-staged-undo');
+        if (undoBtn) undoBtn.disabled = !!busy;
         if (busy) card.setAttribute('aria-busy', 'true');
         else card.removeAttribute('aria-busy');
       }
@@ -1695,18 +1701,20 @@
         syncActions();
       });
       deferInput.addEventListener('keydown', function (event) {
+        if (!event.isTrusted) return;
         if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || event.repeat) return;
         event.preventDefault();
         event.stopPropagation();
         defer();
       });
-      deferButton.addEventListener('click', defer);
-      if (withdrawButton) withdrawButton.addEventListener('click', function () { send('withdraw', function () { return cfg.onWithdraw(); }); });
+      deferButton.addEventListener('click', function (ev) { if (ev.isTrusted) defer(); });
+      if (withdrawButton) withdrawButton.addEventListener('click', function (ev) { if (ev.isTrusted) send('withdraw', function () { return cfg.onWithdraw(); }); });
       deferRow.appendChild(deferInput);
       deferRow.appendChild(deferButton);
       syncActions();
       if (cfg && cfg.error) err.textContent = cfg.error;
-      submit.addEventListener('click', function () {
+      submit.addEventListener('click', function (ev) {
+        if (!ev.isTrusted) return;
         var errors = validateAnswers(spec, answers);
         rows.forEach(function (r) {
           r.row.classList.toggle('is-invalid', errors.some(function (e) { return e.id === r.q.id; }));
@@ -1726,7 +1734,8 @@
     if (withdrawButton && !active) {
       err.setAttribute('role', 'alert');
       foot.appendChild(err);
-      withdrawButton.addEventListener('click', function () {
+      withdrawButton.addEventListener('click', function (ev) {
+        if (!ev.isTrusted) return;
         withdrawButton.disabled = true;
         Promise.resolve().then(cfg.onWithdraw).catch(function (error) {
           withdrawButton.disabled = false;
@@ -1736,7 +1745,11 @@
     }
     if (withdrawButton) foot.appendChild(withdrawButton);
     if (foot.childNodes.length) card.appendChild(foot);
-    if (active) card.appendChild(deferRow);
+    if (active) {
+      card.appendChild(deferRow);
+      card._mdqSync = function () { syncs.forEach(function (f) { f(); }); };
+      if (cfg && cfg.onRender) cfg.onRender(card);
+    }
     return card;
   }
 

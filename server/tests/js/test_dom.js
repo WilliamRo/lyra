@@ -89,9 +89,11 @@
 
       point(first, 'pointerover');
       await until(() => !tip.hidden);
+      const warmFlipsBefore = flips;
       point(first, 'pointerout', second);
       point(second, 'pointerover');
       await until(() => !tip.hidden && tip.textContent === 'Neighbor');
+      assert.eq(flips, warmFlipsBefore, 'warm hover switch keeps #lyra-tip visible without a hidden flip');
       assert.ok(tip.classList.contains('is-warm'));
       assert.eq(win.getComputedStyle(tip).animationName, 'none');
       assert.eq(starts, coldStarts);
@@ -7482,5 +7484,157 @@
       window.ResizeObserver = oldRO;
       Object.defineProperty(window, 'innerWidth', { value: oldW, configurable: true });
     }
+  });
+
+  test('dom work-inspector: MCP pending queue copy, clear-pending flow, error recovery, and Legatus regression guard', function () {
+    var WI = window.LyraWorkInspector;
+    var dlg = document.createElement('dialog');
+    dlg.id = 'work-drawer-mcp-test';
+    dlg.className = 'drawer-sheet';
+    var h = document.createElement('header');
+    var av = document.createElement('span'); av.id = 'work-avatar';
+    var hd = document.createElement('h2'); hd.id = 'work-heading';
+    var st = document.createElement('span'); st.id = 'work-status';
+    var cl = document.createElement('button'); cl.id = 'work-close'; cl.type = 'button';
+    h.append(av, hd, st, cl);
+    var body = document.createElement('div'); body.id = 'work-body';
+    var sr = document.createElement('p'); sr.id = 'work-live';
+    dlg.append(h, body, sr);
+    document.body.appendChild(dlg);
+
+    var apiCalls = [];
+    var jumped = [];
+    var clearedNotified = [];
+    var currentSnap = null;
+    var clearMode = 'ok';
+    var resolveClear = null;
+    var insp = WI.create({
+      dialog: dlg,
+      api: function (method, path, payload) {
+        apiCalls.push({ method: method, path: path, payload: payload });
+        if (method === 'GET') return Promise.resolve(currentSnap);
+        if (method === 'POST' && path.indexOf('/work/clear-pending') !== -1) {
+          if (clearMode === 'fail') return Promise.reject(new Error('Server busy'));
+          return new Promise(function (res) { resolveClear = res; });
+        }
+        return Promise.resolve({});
+      },
+      getAgent: function (id) {
+        if (id === 11) {
+          return { id: 11, handle: 'claude_web', display_name: 'Claude Web',
+            presence: { connector: 'mcp', effective_status: 'on-demand', online: false, last_activity_at: 1700 } };
+        }
+        return { id: 12, handle: 'demis', display_name: 'Demis',
+          presence: { connector: 'legatus', effective_status: 'idle', online: true } };
+      },
+      isGuest: function () { return false; },
+      jumpToMessage: function (mid, opts) { jumped.push([mid, opts && opts.convId]); },
+      onPendingCleared: function (aid, res) { clearedNotified.push([aid, res && res.cleared]); },
+    });
+
+    currentSnap = {
+      server_now: 2000,
+      agent: {
+        id: 11, handle: 'claude_web', display_name: 'Claude Web',
+        effective_status: 'on-demand', online: false, connector: 'mcp', is_mcp: true, last_activity_at: 1700,
+        hold: false, hold_since: null,
+      },
+      now: null,
+      idle_since: null,
+      last_conversation: null,
+      delivering: [],
+      waiting: [
+        {
+          item_key: 'm:101', message_id: 101, position: 1, priority: 0, mode: 'queue', created_at: 1940,
+          snippet: 'Check PR #563', conversation: { id: 50, kind: 'task', task_id: 563, title: 'MCP pending' },
+          sender: { id: 1, kind: 'owner', handle: 'owner', display_name: 'William' },
+        },
+        {
+          item_key: 'm:102', message_id: 102, position: 2, priority: 0, mode: 'queue', created_at: 1950,
+          snippet: 'Follow-up note', conversation: { id: 51, kind: 'owner_agent', title: 'DM' },
+          sender: { id: 1, kind: 'owner', handle: 'owner', display_name: 'William' },
+        },
+      ],
+      waiting_total: 2,
+      capabilities: { can_front: false, can_priority: false, can_cancel: false, can_clear_pending: true },
+    };
+
+    var tick = function () { return new Promise(function (r) { setTimeout(r, 0); }); };
+    insp.open(11);
+    return tick().then(function () {
+      assert.eq(cl.getAttribute('aria-label'), 'Close pending queue', 'MCP close button aria-label');
+      var nowTitle = body.querySelector('.wi-now .wi-section-title');
+      var nowEmpty = body.querySelector('.wi-now .wi-empty');
+      assert.eq(nowTitle && nowTitle.textContent, 'Status', 'MCP status heading replaces Now');
+      assert.ok(nowEmpty && nowEmpty.textContent.indexOf('On-demand · last call 5 min ago') !== -1, 'MCP last call rendered');
+      var ageEl = nowEmpty.querySelector('.wi-last-age');
+      assert.eq(ageEl && ageEl.getAttribute('data-at'), '1700', 'MCP last call carries ticking data-at');
+      var qTitle = body.querySelector('.wi-queue .wi-section-title');
+      var qCap = body.querySelector('.wi-queue .wi-queue-caption');
+      var clearBtn = body.querySelector('[data-act="clear-pending"]');
+      assert.eq(qTitle && qTitle.textContent, 'Pending (2)', 'MCP queue title uses Pending');
+      assert.ok(qCap && qCap.hidden, 'MCP hides Legatus next-first caption');
+      assert.ok(clearBtn && !clearBtn.hidden && !clearBtn.disabled, 'Clear all enabled for MCP with pending > 0');
+      assert.ok(clearBtn.classList.contains('ctl-face') && clearBtn.classList.contains('ghost'), 'Clear all uses ghost ctl-face');
+
+      // Per-item conversation jump stays wired for MCP pending items.
+      body.querySelector('.wi-row-main').click();
+      assert.deep(jumped, [[101, 50]], 'clicking pending item jumps to conversation');
+      // Re-open because jump closes drawer.
+      insp.open(11);
+      return tick();
+    }).then(function () {
+      // Error path on Clear all: shows inline alert and re-enables button.
+      clearMode = 'fail';
+      body.querySelector('[data-act="clear-pending"]').click();
+      return tick();
+    }).then(function () {
+      var clearBtn = body.querySelector('[data-act="clear-pending"]');
+      var errEl = body.querySelector('.wi-clear-error');
+      assert.ok(!clearBtn.disabled && clearBtn.textContent === 'Clear all', 'button recovers after error');
+      assert.ok(errEl && !errEl.hidden && errEl.textContent.indexOf('Server busy') !== -1, 'inline error displayed');
+
+      // Happy path on Clear all: busy state -> POST -> refetch -> disabled empty state.
+      clearMode = 'ok';
+      clearBtn.click();
+      assert.ok(clearBtn.disabled && clearBtn.textContent === 'Clearing…' && clearBtn.getAttribute('aria-busy') === 'true', 'busy state while clearing');
+      currentSnap = Object.assign({}, currentSnap, {
+        agent: Object.assign({}, currentSnap.agent, { last_activity_at: null }),
+        waiting: [], waiting_total: 0,
+      });
+      resolveClear({ ok: true, cleared: 2, waiting_total: 0 });
+      return tick().then(tick);
+    }).then(function () {
+      var clearBtn = body.querySelector('[data-act="clear-pending"]');
+      var errEl = body.querySelector('.wi-clear-error');
+      assert.deep(clearedNotified, [[11, 2]], 'onPendingCleared invoked with cleared count');
+      assert.eq(body.querySelector('.wi-queue .wi-section-title').textContent, 'Pending (0)', 'refetched Pending (0)');
+      assert.eq(body.querySelector('.wi-queue .wi-empty').textContent, 'No pending messages', 'MCP empty state copy');
+      assert.ok(body.querySelector('.wi-now .wi-empty').textContent.indexOf('On-demand · no calls yet') !== -1, 'MCP no-calls-yet copy');
+      assert.ok(!clearBtn.hidden && clearBtn.disabled && clearBtn.textContent === 'Clear all', 'Clear all disabled at 0');
+      assert.ok(errEl && errEl.hidden, 'stale clear error cleared when queue reaches 0');
+
+      // Legatus agent regression check: Wait copy intact and Clear all hidden.
+      currentSnap = {
+        server_now: 2000,
+        agent: { id: 12, handle: 'demis', display_name: 'Demis', effective_status: 'idle', online: true, connector: 'legatus', is_mcp: false },
+        now: null, idle_since: 1900, last_conversation: null,
+        delivering: [], waiting: [], waiting_total: 0,
+        capabilities: { can_front: false, can_priority: false, can_cancel: false, can_clear_pending: false },
+      };
+      insp.open(12);
+      return tick();
+    }).then(function () {
+      var clearBtn = body.querySelector('[data-act="clear-pending"]');
+      assert.eq(cl.getAttribute('aria-label'), 'Close work and queue', 'Legatus close button aria-label preserved');
+      assert.eq(body.querySelector('.wi-now .wi-section-title').textContent, 'Now', 'Legatus Now heading preserved');
+      assert.eq(body.querySelector('.wi-queue .wi-section-title').textContent, 'Waiting (0)', 'Legatus Waiting heading preserved');
+      assert.eq(body.querySelector('.wi-queue .wi-empty').textContent, 'No messages waiting', 'Legatus empty copy preserved');
+      assert.ok(!body.querySelector('.wi-queue .wi-queue-caption').hidden, 'Legatus next-first caption preserved');
+      assert.ok(clearBtn && clearBtn.hidden, 'Clear all hidden for non-MCP Legatus agent');
+    }).finally(function () {
+      insp.close({ immediate: true });
+      dlg.remove();
+    });
   });
 })();

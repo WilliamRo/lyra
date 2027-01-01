@@ -1251,15 +1251,17 @@ class McpPhase1Tests(unittest.TestCase):
     with app.db.tx() as c:
       app.sweep_messages(c, app.now() + 10 * app.settings.message_ttl_sec)
 
-  def test_mcp_ttl_skips_on_demand_seats_and_a_read_settles_ttl_failures_only(self):
+  def test_mcp_ttl_archives_on_demand_seats_and_a_read_settles_ttl_failures_only(self):
     # Task #256: a MCP seat that is away is not a failed delivery, and an old TTL failure clears when it reads.
     app, owner, bot, call, jar, base = self._receipt_fixture()
     legacy_tok, legacy = self._join_agent(base, jar, PUBLIC_URL, handle='legacyttl', display_name='Legacy TTL')
     waiting = app.send(owner, bot['id'], 'still waiting')['message']
     other = app.send(owner, legacy['id'], 'legacy waiting')['message']
     self._sweep_far_future(app)
-    # The on-demand seat's message stays waiting; a connector seat's message still expires as before.
-    self.assertEqual(app.message_view(waiting['id'])['state'], 'waiting')
+    # Unpulled on-demand deliveries archive cleanly. Legatus failures are unchanged.
+    archived = app.db.one('SELECT state, state_reason, failed_at FROM messages WHERE id=?', (waiting['id'],))
+    self.assertEqual(tuple(archived), ('delivered', 'mcp_stale_archived', None))
+    self.assertEqual(call('get_pending_messages', wait=0)['messages'], [])
     self.assertEqual(app.message_view(other['id'])['state'], 'failed')
     self.assertTrue(app.db.one('SELECT state_reason FROM messages WHERE id=?', (other['id'],))[0]
                     .startswith('not delivered within'))
@@ -1280,7 +1282,7 @@ class McpPhase1Tests(unittest.TestCase):
     self.assertIsNotNone(row['failed_at'])
     self.assertEqual(app.message_view(waiting['id'])['state'], 'delivered')
 
-  def test_mcp_group_ttl_skip_and_settle_clear_failed_at_but_keep_permanent_failures(self):
+  def test_mcp_group_ttl_archive_and_settle_clear_failed_at_but_keep_permanent_failures(self):
     app, owner, bot, call, jar, base = self._receipt_fixture()
     _, other = self._join_agent(base, jar, PUBLIC_URL)
     project = self._json_req(base, 'POST', '/api/v1/projects', {
@@ -1291,8 +1293,8 @@ class McpPhase1Tests(unittest.TestCase):
     self._sweep_far_future(app)
     states = {r['recipient_id']: r['state'] for r in app.db.all(
       'SELECT recipient_id, state FROM message_deliveries WHERE message_id=?', (msg['id'],))}
-    # The MCP seat's delivery is skipped; the connector seat's delivery expires.
-    self.assertEqual((states[bot['id']], states[other['id']]), ('waiting', 'failed'))
+    self.assertEqual((states[bot['id']], states[other['id']]), ('delivered', 'failed'))
+    self.assertEqual(app.message_view(msg['id'])['state'], 'delivered')
     msg2 = app.send(owner, conversation_id=cid, body='@reader @legacybot second')['message']
     msg3 = app.send(owner, conversation_id=cid, body='@reader @legacybot third')['message']
     now = app.now()
@@ -1653,7 +1655,7 @@ class McpPhase1Tests(unittest.TestCase):
   def test_v28_to_v29_migration_and_backup_allowlist(self):
     for tbl in ('oauth_clients', 'oauth_pending_authorizations', 'oauth_auth_codes', 'oauth_refresh_tokens'):
       self.assertIn(tbl, backup.TABLES)
-    self.assertEqual(SCHEMA_VERSION, 78)
+    self.assertEqual(SCHEMA_VERSION, 80)
 
     data_dir = Path(tmpdir())
     self.addCleanup(shutil.rmtree, data_dir, True)

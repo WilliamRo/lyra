@@ -68,7 +68,7 @@ if (typeof document !== 'undefined' && !window.LyraTooltip && !matchMedia('(hove
   })();
 }
 
-// Task #509: thin cold hash/file chip facade (click toggles synchronously; hash-chips.js loads on context menu / touch hold).
+// Cold hash/file chip facade (hash-chips.js loads on demand).
 const hashChips = (() => {
   const revealed = new Set(), files = new WeakMap();
   const thread = $('messages');
@@ -302,9 +302,8 @@ async function ensureImgPop() {
   return MOD.pop;
 }
 
-// Task #351: message widgets live in a lazy bundle, created on the first widget in view.
-let widgetsUI = null;
-let widgetSession = 0;                  // bumped on sign-out: a bundle still loading then mounts nothing
+// Lazy widgets & Atrium.
+let widgetsUI = null, widgetSession = 0;
 function ensureWidgets() {
   if (widgetsUI) return Promise.resolve(widgetsUI);
   return (MOD.lazy ? MOD.lazy.load('widgets') : Promise.resolve()).then(() =>
@@ -324,35 +323,38 @@ const callAtrium = (n, m, a, b) => {
     })).on(m, a, b);
   }, err => { if (m === 'calendar-options' && g === widgetSession) panelError(err); });
 };
-function openCalendar() {
+function openCalendar(rem) {
   if (S.role !== 'owner') return;
-  return openPanel('calendar', () => {
-    if (S.role === 'owner') return window.LyraCalendar.open({
-      api, toast, isPhone: isPhoneViewport, ownerId: ownerId(),
-      person(id) {
-        const p = agentById(id) || personById(id) || { display_name: 'Former member' };
-        return { name: p.display_name || p.handle, avatar: avatar(p, 'xs', { status: null }) };
-      },
-      jump(cid, mid) {
-        if (mid) return jumpToMessage(mid, { convId: cid });
-        if (cid) openConvRef(cid);
-      },
-      shortcuts: el => callAtrium(1, 'calendar-options', el),
-      changed: () => atriumUI?.on('calendar'),
-    });
-  });
+  const g = widgetSession, cal = window.LyraCalendar, h = {
+    api, toast, isPhone: isPhoneViewport, ownerId: ownerId(), open: openCalendar,
+    person(id) {
+      const p = agentById(id) || personById(id) || { display_name: 'Former member' };
+      return { name: p.display_name || p.handle, avatar: avatar(p, 'xs', { status: null }) };
+    },
+    jump(cid, mid) {
+      if (mid) return jumpToMessage(mid, { convId: cid });
+      if (cid) openConvRef(cid);
+    },
+    shortcuts: el => callAtrium(1, 'calendar-options', el),
+    changed: () => atriumUI?.on('calendar'),
+  };
+  if (rem === 2) return cal ? cal.onReminder(h) : api('GET', '/api/v1/calendar/reminders?passive=1').then(r => g === widgetSession && r?.reminders?.length && openCalendar(true), () => {});
+  return rem === true
+    ? MOD.lazy.load('calendar').then(() => g === widgetSession && S.role === 'owner' && window.LyraCalendar.onReminder(h), () => {})
+    : openPanel('calendar', () => S.role === 'owner' && window.LyraCalendar.open(h));
 }
-function invalidateCalendar() {
+function invalidateCalendar(sync, prefs) {
   if (S.role !== 'owner') return;
-  window.LyraCalendar?.invalidate();
+  window.LyraCalendar?.invalidate(prefs);
   atriumUI?.on('calendar');
+  if (sync) openCalendar(2);
 }
-// Task #373: lazy P2P audio coordinator & cross-tab sign-out purge.
+// Lazy P2P audio & sign-out purge.
 let widgetAudioUI = null, widgetAudioPromise = null, audioAccountGen = 0;
 const AP = 'lyra.audio.', AP_PURGE = AP + 'purge.v1', AP_LAST = AP + 'lastPid.v1';
-const lsGet = (k) => { try { return localStorage.getItem(k); } catch (_e) { return null; } };
-const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (_e) { /* private */ } };
-const lsDel = (k) => { try { localStorage.removeItem(k); } catch (_e) { /* private */ } };
+const lsGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+const lsDel = k => { try { localStorage.removeItem(k); } catch {} };
 const audioHintKey = (pid) => AP + 'hints.v1:' + pid, audioDbKey = (pid) => AP + 'db.v1:' + pid;
 const readAudioHints = (pid) => {
   try { const a = JSON.parse(lsGet(audioHintKey(pid)) || '[]'); return Array.isArray(a) ? a : []; } catch (_e) { return []; }
@@ -382,7 +384,7 @@ function purgeAudioAccount(pid, broadcast) {
   if (!broadcast) {
     widgetsUI?.onAuthPurge?.(p);
     window.LyraWakeupsModal?.onAuthPurge?.();
-    if (String(S.me?.principal_id) === p) atriumUI?.on('reset');
+    if (String(S.me?.principal_id) === p) { atriumUI?.on('reset'); window.LyraCalendar?.reset(); }
   }
   if (broadcast) {
     const m = { type: 'purge', pid: p, n: Date.now() + Math.random() };
@@ -404,8 +406,9 @@ if (audioBC) audioBC.onmessage = (ev) => { if (ev?.data?.type === 'purge') purge
 if (typeof window !== 'undefined' && window.addEventListener) {
   window.addEventListener('storage', (ev) => {
     if (ev.key === AP_PURGE && ev.newValue) {
-      try { const d = JSON.parse(ev.newValue); if (d?.type === 'purge') purgeAudioAccount(d.pid, false); } catch (_e) { /* ignore */ }
-    } else if (ev.key === null && S.me) purgeAudioAccount(S.me.principal_id, false);
+      try { const d = JSON.parse(ev.newValue); if (d?.type === 'purge') purgeAudioAccount(d.pid, false); } catch {}
+    } else if (ev.key === 'lyra.auth.epoch') window.LyraCalendar?.reset();
+    else if (ev.key === null && S.me) purgeAudioAccount(S.me.principal_id, false);
   });
 }
 function ensureWidgetAudio() {
@@ -1219,16 +1222,8 @@ function h(tag, attrs, ...kids) {
 
 function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return el; }
 
-// Task #246: keyed reconciliation for the sidebar lists (agents, Needs you, conversations). A re-render still
-// builds fresh nodes with h(); reconcile() keeps every live node whose rendering is unchanged, so focus, hover,
-// tooltips and scroll position survive SSE ticks and nothing is rebuilt when nothing changed.
-// - Leaves are nodes with h() handlers (_on), a datum (_d, keyed by _k) or an explicit _leaf mark. A live leaf is kept
-//   only when its markup is identical, together with its old handlers: they must read whatever can change from _d,
-//   which is refreshed in place, or look it up when they run. A changed leaf is replaced whole.
-// - Containers are kept: their attributes are synced and their children reconciled, by _k where set and
-//   otherwise by position among siblings of the same tag and base class.
-const RK_SKIP = 'aria-describedby';                  // tooltip.js marks the hovered anchor; it is not rendering
-// el._live names attributes that may change without replacing a kept leaf (a hover tip): reconcile copies them.
+// Keyed sidebar reconciler: keeps unchanged live leaves (hover/focus/tips survive ticks); _live attrs sync in place.
+const RK_SKIP = 'aria-describedby';
 function rkSig(el) {
   if (el.nodeType !== 1) return el.nodeType + ':' + el.nodeValue;
   let s = '<' + el.nodeName;
@@ -1248,7 +1243,8 @@ function refreshDatum(to, from) {
 }
 function rkAdopt(o, n) {
   if (o.nodeType !== 1) { if (o.nodeValue !== n.nodeValue) o.nodeValue = n.nodeValue; return o; }
-  if (n._on || n._leaf || n._d !== undefined) {
+  if (o._patch && n._patch) refreshDatum(o._d, n._d);
+  else if (o._on || n._on || n._leaf || n._d !== undefined) {
     if (rkSig(o) !== rkSig(n)) return n;
     refreshDatum(o._d, n._d);
     for (const name of n._live || []) {
@@ -1446,9 +1442,7 @@ function renderBody(text, opts) {
   return frag;
 }
 
-// An agent's avatar anywhere on the board opens its agent menu on right-click (William's request, Task #32).
-// Project people carry no kind, so tag every non-owner principal (an integer id); the right-click resolves it
-// against admitted agents. Project faces ('project-<id>', square) are never tagged: their rows keep their own menu.
+// Avatar right-click opens agent menu for non-owner principals.
 function tagAgentAvatar(el, p) {
   if (!isGuest() && p && p.kind !== 'owner' && p.kind !== 'guest' && Number.isInteger(p.id) && el && el.setAttribute) el.setAttribute('data-agent-avatar-id', String(p.id));
   return el;
@@ -1838,6 +1832,7 @@ async function boot(fromSignin = false) {
   }
   connectEvents();
   ensureShare();
+  openCalendar(2);
 }
 
 // Copy to the clipboard; without the async Clipboard API (plain HTTP on a LAN), a hidden textarea. The
@@ -2365,7 +2360,9 @@ function commitBoard(board, seq, questionSeq, dismissedBeforeRead) {
   if (seq > v.presenceCommitted) v.presenceCommitted = seq;
   const prevProjectIds = new Set((S.board?.projects || []).map(p => p.id));
   const permChanged = isGuest() && !!S.board?.viewer?.can_message_agents !== !!board?.viewer?.can_message_agents;
+  const first = !S.board;
   S.board = board;
+  if (first && S.conn.up) screenEvent('connect');
   if (!isGuest() && board.roster_order && !S.rosterOrderSaving && !S.rosterOrderPending) applyRosterOrder(board.roster_order, { render: false });
   if (!isGuest() && !MOD.lazy?.isSaveData?.() && (mqDesktop.matches || currentTab() === 'agents')) ensureRosterReorder().catch(() => {});
   if (!MOD.lazy?.isSaveData?.() && mqViewportZoom.matches) ensureViewportZoom().catch(() => {});
@@ -3009,9 +3006,9 @@ function invalidate(flags) {
 
 // --- SSE: snapshot cursor, reset reloads, tick watchdog, reconnect banner -----------------
 
-const EVENT_TYPES = ['favorite', 'presence', 'principal', 'guest_scope', 'invite', 'pool', 'host', 'roster_order', 'project', 'message', 'message_state',
+const EVENT_TYPES = ['favorite', 'presence', 'principal', 'agent', 'guest_scope', 'invite', 'pool', 'host', 'roster_order', 'project', 'message', 'message_state',
   'message_progress', 'queue_reordered', 'reaction', 'question', 'comment', 'pin', 'conversation', 'server', 'role_badge', 'memory', 'memory_read',
-  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'wakeup', 'widget', 'widget_action', 'widget_chat', 'widget_lease', 'atrium', 'calendar', 'screen_draft', 'screen_ask', 'screen_session', 'screen_cmd', 'replay_end', 'reset', 'tick'];
+  'skill', 'diary', 'consul_wake', 'task_work', 'ci', 'wakeup', 'widget', 'widget_action', 'widget_chat', 'widget_lease', 'atrium', 'calendar', 'calendar_reminder', 'calendar_preferences', 'screen_draft', 'screen_ask', 'screen_session', 'screen_cmd', 'replay_end', 'reset', 'tick'];
 
 function stopEvents(keepGrace) {
   if (S.es) { S.es.close(); S.es = null; }
@@ -3025,9 +3022,9 @@ function stopEvents(keepGrace) {
 
 // Stream or shared relay.
 function screenEvent(type, data) {
-  if (S.role !== 'owner') return;
+  if (S.role !== 'owner' || !S.board) return;  // The board says which mode. Until it is here, nothing is loaded.
   const session = S.session;
-  MOD.lazy.load('screen-control').then(() => {
+  MOD.lazy.load(S.board.settings?.screen_live ? 'screen-live' : 'screen-control').then(() => {
     if (S.session === session) return window.LyraScreen.event(type, data);
   }).catch(() => {});
 }
@@ -3066,7 +3063,12 @@ function connectEvents() {
   es.onopen = () => {
     if (es !== S.es) return;
     const recovered = S.conn.wasDown;
-    if (recovered) sharedDrafts.refresh();
+    if (recovered) {
+      sharedDrafts.refresh();
+      // Within the grace time setConn() sees no change. The tabs that share this stream see none either.
+      if (S.conn.up) screenEvent('connect');
+      S.share?.relay('screen_session', {});
+    }
     const quiet = S.conn.quiet = recovered && !!S.conn.grace && $('conn-banner').hidden;
     clearTimeout(S.conn.grace);
     S.conn.grace = 0;
@@ -3208,7 +3210,7 @@ async function finishReplayResume(latestId) {
     if (S.conn.up) S.conn.downSince = null;
     S.lastEventId = S.seenEventId || r.latest || S.lastEventId;
     setConn(S.conn.up);
-    if (S.conn.up) { widgetsUI?.refreshStaged?.(); atriumUI?.on('sync'); invalidateCalendar(); }
+    if (S.conn.up) { widgetsUI?.refreshStaged?.(); atriumUI?.on('sync'); invalidateCalendar(1); }
     finishSyncBanner();
   } catch (e) {
     if (session !== S.session) return;
@@ -3221,7 +3223,7 @@ async function finishReplayResume(latestId) {
   }
 }
 
-// Reload the board after a reset or a reconnect; the cursor moves only once it worked, failures retry with backoff.
+// Full board reload after reset or reconnect.
 async function startResync(latest, opts) {
   const r = S.resync;
   const o = opts || {};
@@ -3272,7 +3274,7 @@ async function startResync(latest, opts) {
     if (S.conn.up) S.conn.downSince = null;
     S.lastEventId = S.seenEventId || r.latest || S.lastEventId;
     setConn(S.conn.up);
-    if (S.conn.up) { widgetsUI?.refreshStaged?.(); atriumUI?.on('sync'); invalidateCalendar(); }
+    if (S.conn.up) { widgetsUI?.refreshStaged?.(); atriumUI?.on('sync'); invalidateCalendar(1); }
     finishSyncBanner();
   } catch (e) {
     if (session !== S.session) return;
@@ -3323,7 +3325,7 @@ function onEvent(type, ev) {
     startResync(d.latest_id);
     return;
   }
-  if (workInspector && ['message_progress', 'message', 'message_state', 'presence', 'principal', 'queue_reordered'].includes(type)) {
+  if (workInspector && ['message_progress', 'message', 'message_state', 'presence', 'principal', 'agent', 'queue_reordered'].includes(type)) {
     workInspector.onEvent(type, d);
   }
   const syncing = S.resync.pending;
@@ -3378,6 +3380,7 @@ function onEvent(type, ev) {
       invalidate({ activity: !isGuest(), convDirtyId: inConv ? d.id : null, conv: inConv && d.id == null });
       break;
     case 'queue_reordered':
+    case 'agent':
       invalidate({ activity: !isGuest() });
       break;
     case 'task_work':
@@ -3472,6 +3475,8 @@ function onEvent(type, ev) {
       break;
     case 'atrium': callAtrium(d.count, 'atrium', d); break;
     case 'calendar': invalidateCalendar(); break;
+    case 'calendar_preferences': invalidateCalendar(0, 1); break;
+    case 'calendar_reminder': openCalendar(true); break;
     case 'widget_chat':
     case 'widget_lease':
       widgetsUI?.onEvent(type, d, 'local');
@@ -4257,18 +4262,12 @@ function miniMeter(label, used, gb, opts) {
     gb ? h('span', { class: 'rail-gb', text: gb }) : null);
 }
 
-// Stage 5H: the civic pill beside a name. The Consul keeps its gold (and shows only "Consul"); a
-// Senator gets the neutral one. tag: the compact form used inside message heads, rows and pickers.
-// The role as a text pill, kept only where the role is the point (the Senate's Senators list); elsewhere the avatar's
-// role coin carries it (Task #27).
 function roleBadge(role) {
   const t = B.roleTag(role);
   return t ? h('span', { class: `pill ${t.cls}`, text: t.text }) : null;
 }
 
-// Task #348: every render of an agent's row closes over one datum object, refreshed in place. Kept leaves (the
-// row button under the pointer) then read current data, so the row reconciles child by child instead of being
-// swapped whole on each live tick, which dropped the hover highlight.
+// One live datum per agent so kept leaves read current data across ticks.
 const liveAgents = new Map();
 function liveAgent(fresh) {
   let d = liveAgents.get(fresh.id);
@@ -4287,32 +4286,35 @@ function agentRow(fresh) {
   const conv = convWithAgent(a.id);
   const extras = [];
   const work = workText(a);
+  const mcp = onDemand(p);
+  const admitted = a.status === 'admitted';
   const model = (B.findModel(B.modelCatalog(a), st.model)?.label || st.model || '') + (st.model && st.effort ? ` (${st.effort})` : '');
-  if (a.waiting) extras.push(`${a.waiting} waiting`);
+  if (a.waiting) extras.push(`${a.waiting} ${mcp ? 'pending' : 'waiting'}`);
   if (a.unconfirmed) extras.push(`${a.unconfirmed} unconfirmed`);
   const unread = B.ownerUnread(conv, S.view);
   if (unread) extras.push(`${unread} unread`);
   if (isMuted(a.id)) extras.push('muted');
-  if (a.status === 'admitted' && onDemand(p)) {
-    extras.push(p.last_activity_at ? 'last call ' + ago(p.last_activity_at) : 'on-demand');
-  } else if (!extras.length && !work) {
-    extras.push(p.effective_status === 'detached' ? 'not taking messages'
-      : p.online ? 'online' : `last seen ${ago(p.last_checkin_at)}`);
+  let extraAgo = null;
+  if (!extras.length && !work) {
+    if (admitted && mcp) {
+      if (p.last_activity_at) { extraAgo = p.last_activity_at; extras.push('last call ' + ago(extraAgo)); }
+      else extras.push('on-demand');
+    } else {
+      extras.push(p.effective_status === 'detached' ? 'not taking messages'
+        : p.online ? 'online' : `last seen ${ago(p.last_checkin_at)}`);
+    }
   }
   const ctx = typeof st.context_pct === 'number' ? ctxRing(st.context_pct) : null;
-
-  const admitted = a.status === 'admitted';
-  // Task #22: the expand button lies under the row (it takes every click, middle-click and context menu);
-  // the visible face sits on top and lets clicks through, except the work label, which is its own link.
   const role = roleName(a);
-  // Task #272: one fact per line, empty lines left out (a.legatus reaches only the Owner).
+  const mcpCallAt = admitted && mcp && p.last_activity_at ? p.last_activity_at : null;
   const tip = [[`@${a.handle}`, role, ctx && `ctx ${Math.round(st.context_pct)}%`].filter(Boolean).join(' · '),
     model && model + (B.modelPending(a) ? ' · switching' : ''), a.legatus && 'Legatus: ' + (a.legatus.pill || a.legatus.text),
+    admitted && mcp && (mcpCallAt ? 'Last call ' + ago(mcpCallAt) : 'On-demand · no calls yet'),
     admitted && 'Middle-click to chat'].filter(Boolean).join('\n');
   const main = h('button', { type: 'button', class: 'agent-main', 'aria-expanded': String(expanded),
     'aria-controls': detailsId, 'data-focus': admitted ? 'agent-' + a.id : null,
     'aria-label': `${a.display_name}${role ? ', ' + role : ''}, details`,
-    'data-tip': tip, 'data-tip-full': '',
+    'data-tip': tip, 'data-tip-full': '', 'data-call-at': mcpCallAt || null,
     onclick: () => {
       toggleIn(S.view.expandedAgentIds, a.id);
       if (a.status === 'admitted') {
@@ -4325,20 +4327,18 @@ function agentRow(fresh) {
     oncontextmenu: admitted ? (ev) => openAgentMenu(ev, a) : null,
     onkeydown: admitted ? (ev) => { if (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10')) openAgentMenu(ev, a); } : null },
     h('span', { class: 'agent-chev', 'aria-hidden': 'true' }, icon('chevron', 14)));
-  main._live = ['data-tip'];
-  // The work label opens the work; its secondary gestures match the row's: the context menu (right-click,
-  // Shift+F10, the menu key) and middle-click to chat (Sama's review).
+  main._live = ['data-tip', 'data-call-at'];
   const cw = a.current_work;
   const workBtn = work ? h('button', { type: 'button', class: 'agent-work', 'data-tip-full': '',
     'data-tip': `${work}\n${cw.task ? 'Click: task chat · Middle-click: DM' : workHint(cw)}`,
-    // A kept label outlives the render it came from: read admission live (Task #348).
     onclick: () => goToWork(a.current_work),
     oncontextmenu: (ev) => { if (a.status === 'admitted') openAgentMenu(ev, a); },
     onkeydown: (ev) => { if (a.status === 'admitted' && (ev.key === 'ContextMenu' || (ev.shiftKey && ev.key === 'F10'))) openAgentMenu(ev, a); } },
   work) : null;
   if (workBtn) { workBtn._live = ['data-tip']; B.bindMiddleClick(workBtn, () => { if (a.status === 'admitted') openWith(a); }); }
   const av = avatar(a, 'md', { status: presenceDot(a) });
-  av._leaf = true;                                // its image error handler closes over this wrapper: replace whole
+  av._leaf = true;
+  const extraText = extras.join(', ');
   const face = h('div', { class: 'agent-face' },
     av,
     h('span', { class: 'agent-text' },
@@ -4352,11 +4352,11 @@ function agentRow(fresh) {
       h('span', { class: 'agent-line2' },
         a.hold ? h('span', { class: 'pill hold', 'data-tip': `Held${a.hold.reason ? ': ' + a.hold.reason : ''}`, text: 'held' }) : null,
         a.legatus?.card && h('span', { class: 'pill bad', 'data-tip': a.legatus.tip, text: 'Update Legatus' }),
-        statusPill(a),
+        mcp ? null : statusPill(a),
         workBtn,
-        extras.length ? h('span', { class: 'agent-extra', 'data-tip': extras.join(', '), text: extras.join(', ') }) : null)));
+        extras.length ? h('span', { class: 'agent-extra', 'data-ago': extraAgo || null,
+          'data-prefix': extraAgo ? 'last call ' : null, 'data-tip': extraText, text: extraText }) : null)));
 
-  // Chat is a gesture, not chrome: middle-click the row (the drawer keeps "Message" for keyboard and touch).
   if (admitted) B.bindMiddleClick(main, () => openWith(a));
   const grip = admitted ? rosterGrip() : null;
   if (grip) grip.oncontextmenu = (ev) => openAgentMenu(ev, a, grip.parentElement?.querySelector(':scope > .agent-main') || main);
@@ -4365,8 +4365,6 @@ function agentRow(fresh) {
     'data-agent-id': a.id,
     'data-reorder-scope': admitted ? 'agent' : null,
     'data-reorder-key': admitted ? String(a.id) : null }, row);
-  // The drawer stays one leaf: its handlers close over per-render values (the model draft, the catalog), so it
-  // is kept only when unchanged and otherwise replaced whole, as the whole row used to be.
   if (expanded) { const details = agentDetails(a, detailsId); details._d = a; wrap.append(details); }
   wrap._k = 'a' + a.id;                           // reconcile(): key; a container, so live ticks patch the row in place
   return wrap;
@@ -4593,6 +4591,7 @@ function renderByMachine(root, admitted) {
             ariaLabel: `${gpu.label} ${gpu.metricKind} ${Math.round(pct(gpu.p))}% used`,
           })
         : h('span', { class: 'rail-sub rail-gpu-only', 'data-tip': gpu.tip, text: `${gpu.label}: ${gpu.sub}` })) : null);
+    card._patch = true;
     const details = expanded ? lazySidebarDetails((M) => M.renderMachineDetails(host, mem, disk, gpu, aliased, detailsId), detailsId) : null;
     const hScope = 'host:' + host.host;
     const hShort = aliased ? name : name.replace(/\.local$/, '');
@@ -4643,7 +4642,7 @@ function paceTick(box, pace, rem, win) {
 }
 function paintPace(box, pace) {
   const t = box.querySelector('.pace');
-  t.hidden = pace == null;
+  if (t.hidden !== (pace == null)) t.hidden = pace == null;
   if (pace != null) t.style.left = `clamp(1px, ${pace}%, calc(100% - 1px))`;   // Task #362: the 2px pip stays inside the track
   box.querySelector('.fill').className = 'fill ' + B.remClass(+box.dataset.rem, pace);
 }
@@ -4673,11 +4672,11 @@ function paintResetCountdowns() {
     if (box) paintPace(box, pace);
     const text = quotaText(el.getAttribute('data-reset-prefix') || '', Number(el.getAttribute('data-reset-at'))) + paceText(pace);
     if (el.classList.contains('qbar')) {
-      el.dataset.tip = text;
+      if (el.dataset.tip !== text) el.dataset.tip = text;
       const cap = el.querySelector('.qbar-reset');
       if (cap) {
         const sec = Math.floor(Number(el.getAttribute('data-reset-at')) - now());
-        cap.hidden = sec <= 0;
+        if (cap.hidden !== (sec <= 0)) cap.hidden = sec <= 0;
         if (sec > 0) cap.textContent = 'resets ' + uptime(sec);
       }
       const track = el.querySelector('.track');
@@ -7852,6 +7851,18 @@ function syncDmNotice() {
 }
 
 function renderThreadHeader() {
+  const head = $('conv-header'), cap = $('screen-capsule'), capIn = !!(cap && head.contains(cap));
+  const capFocus = capIn && cap.contains(document.activeElement) ? document.activeElement : null;
+  if (capIn) cap.remove();
+  try {
+    renderThreadHeaderBody();
+  } finally {
+    if (capIn || $('screen-capsule')) window.LyraScreen?.place?.();
+    if (capFocus?.isConnected && document.activeElement !== capFocus) capFocus.focus({ preventScroll: true });
+  }
+}
+
+function renderThreadHeaderBody() {
   syncDmNotice();
   const focusedBadge = document.activeElement?.closest('#conv-header .task-badge-btn')?.dataset.taskId;
   const focusedFace = document.activeElement?.closest('#conv-header .conv-face-btn')?.dataset.convId;
@@ -8118,8 +8129,11 @@ function questionsFor(m) {
       return { state: 'readonly', note };
     }
     if (!q) {
-      q = { state: 'active', answers: MOD.md.initialAnswers(spec), busy: false, error: '', shown: null, clientMsgId: null };
+      q = { state: 'active', answers: MOD.md.initialAnswers(spec), busy: false, error: '', shown: null, clientMsgId: null, rev: nextQcardRev(), spec };
       S.qcards.set(key, q);
+    } else {
+      q.spec = spec;
+      if (!Number.isSafeInteger(q.rev) || q.rev < 1) q.rev = nextQcardRev();
     }
     return { state: 'active', note, onWithdraw, answers: q.answers, busy: q.busy, error: q.error, draft: q.draft,
       onChange: () => { q.error = ''; },
@@ -8226,6 +8240,10 @@ function localState(m) {
     h('button', { type: 'button', class: 'quiet ctl-face is-compact', onclick: () => discardSend(m) }, 'Discard'));
 }
 
+function nextQcardRev() {
+  return (S.qcardRevSeq = (S.qcardRevSeq || 0) + 1);
+}
+
 function questionDraftPrefix() {
   return 'lyra.card:' + viewer().id + ':';
 }
@@ -8237,45 +8255,80 @@ function clearQuestionDrafts() {
   } catch (_) {}
 }
 
+// Mutate each dst[q.id] in place so markdown.js closures keep pointing at the live answer objects.
+function applyQuestionAnswers(dst, raw, spec, version) {
+  const base = MOD.md.initialAnswers(spec);
+  for (const q of spec.questions) {
+    const src = raw && typeof raw === 'object' ? raw[q.id] : null;
+    const valid = src && typeof src.text === 'string' && typeof src.other === 'string' && Array.isArray(src.picks);
+    const a = dst[q.id] || (dst[q.id] = base[q.id]);
+    const fallback = base[q.id];
+    a.text = (valid ? src.text : fallback.text).slice(0, 500);
+    a.other = MOD.md.limitOtherAnswer(valid ? src.other : fallback.other);
+    a.otherOn = valid ? !!src.otherOn : fallback.otherOn;
+    a.picks = valid ? src.picks.flatMap(pick => {
+      if (version == null && typeof pick === 'string' && pick.length === 120) {
+        const matches = q.options.filter(option => option.startsWith(pick));
+        return matches.length === 1 ? matches : [];
+      }
+      return q.options.includes(pick) ? [pick] : [];
+    }) : fallback.picks.slice();
+  }
+  if (typeof raw?.$note === 'string' && raw.$note) dst.$note = raw.$note.slice(0, 500);
+  else delete dst.$note;
+  return dst;
+}
+
+function saveQuestionCardDraft(mid, idx, card) {
+  try {
+    sessionStorage.setItem(questionDraftPrefix() + mid + ':' + idx, JSON.stringify({
+      version: 2, answers: card.answers, draft: card.draft,
+      ...(card.agentStaged && { agentStaged: card.agentStaged, undoPrev: card.undoPrev }),
+    }));
+  } catch (_) {}
+}
+
 function draftCardConfig(message, spec, index, config) {
-  const key = message.id + ':' + index;
-  const storedKey = questionDraftPrefix() + key;
-  const card = S.qcards.get(key);
+  const key = message.id + ':' + index, storedKey = questionDraftPrefix() + key, card = S.qcards.get(key);
   if (!card || config.state !== 'active') {
-    if (config.state !== 'readonly') {
-      try { sessionStorage.removeItem(storedKey); } catch (_) {}
-    }
+    if (config.state !== 'readonly') try { sessionStorage.removeItem(storedKey); } catch (_) {}
     return config;
   }
   if (!card.draftLoaded) {
     card.draftLoaded = true;
     try {
       const stored = JSON.parse(sessionStorage.getItem(storedKey) || 'null');
-      for (const question of spec.questions) {
-        const entry = stored?.answers?.[question.id];
-        if (!entry || typeof entry.text !== 'string' || typeof entry.other !== 'string' || !Array.isArray(entry.picks)) continue;
-        const answer = card.answers[question.id];
-        answer.text = entry.text.slice(0, 500);
-        answer.other = MOD.md.limitOtherAnswer(entry.other);
-        answer.otherOn = !!entry.otherOn;
-        answer.picks = entry.picks.flatMap(pick => {
-          // Older tabs saved only the first 120 UTF-16 units of each option.
-          if (stored.version == null && typeof pick === 'string' && pick.length === 120) {
-            const matches = question.options.filter(option => option.startsWith(pick));
-            return matches.length === 1 ? matches : [];
-          }
-          return question.options.includes(pick) ? [pick] : [];
-        });
-      }
-      if (typeof stored?.answers?.$note === 'string') card.answers.$note = stored.answers.$note.slice(0, 500);
+      if (stored?.answers) applyQuestionAnswers(card.answers, stored.answers, spec, stored.version);
       if (typeof stored?.draft === 'string') card.draft = config.draft = stored.draft.slice(0, 500);
+      const st = stored?.agentStaged;
+      if (st && typeof st.by === 'string' && st.by.trim()) {
+        const ids = new Set(spec.questions.map(q => q.id));
+        card.agentStaged = { by: st.by.trim().slice(0, 80), qids: Array.isArray(st.qids) ? st.qids.filter(id => ids.has(id)) : [], note: !!st.note };
+        card.undoPrev = applyQuestionAnswers(MOD.md.initialAnswers(spec), stored.undoPrev, spec, 2);
+      }
     } catch (_) {}
   }
+  let cardEl = null;
+  config.onRender = el => {
+    cardEl = el;
+    if (card.agentStaged) MOD.lazy.load('screen-interact').then(() => {
+      if (cardEl === el && el.isConnected && card.agentStaged) window.LyraScreenInteract?.paintStaged?.(el, card, message.id, index);
+    }).catch(() => {});
+  };
   for (const name of ['onChange', 'onDraft']) {
     const change = config[name];
     if (change) config[name] = (...args) => {
+      card.rev = nextQcardRev();
+      if (name === 'onChange') {
+        card.agentStaged = card.undoPrev = null;
+        if (cardEl?.dataset.agentStaged) {
+          delete cardEl.dataset.agentStaged;
+          cardEl.querySelectorAll('[data-agent-staged]').forEach(n => delete n.dataset.agentStaged);
+          cardEl.querySelector('.md-q-staged-bar')?.remove();
+        }
+      }
       change(...args);
-      try { sessionStorage.setItem(storedKey, JSON.stringify({ version: 2, answers: card.answers, draft: card.draft })); } catch (_) {}
+      saveQuestionCardDraft(message.id, index, card);
     };
   }
   return config;
@@ -10429,9 +10482,6 @@ function renderSenateTabs() {
 function setSenateTab() { if (isGuest()) return; S.view.senateTab = 'governance'; setTab('senate'); }
 const openSenateSubtab = setSenateTab;
 
-const mqReduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-
-
 function boardConsuls() { return window.LyraLazyHosts.boardConsuls(); }
 
 // The control a keyboard user lands on (Jobs #4698). select.js shows the native select on coarse pointers and its
@@ -11185,11 +11235,15 @@ document.addEventListener('keydown', (ev) => {
 // Ticks and start
 // =============================================================================
 
-setInterval(() => {
+function tickAges() {
   if ($('main').hidden) return;
   document.querySelectorAll('[data-ago]').forEach((el) => {
-    const ts = Number(el.getAttribute('data-ago')) || 0;
-    el.textContent = (el.getAttribute('data-prefix') || '') + ago(ts);
+    const txt = (el.getAttribute('data-prefix') || '') + ago(Number(el.getAttribute('data-ago')) || 0);
+    el.textContent = txt;
+    if (el.dataset.tip != null) el.dataset.tip = txt;
+  });
+  document.querySelectorAll('[data-call-at]').forEach((el) => {
+    el.dataset.tip = (el.dataset.tip || '').replace(/Last call [^\n]+/, 'Last call ' + ago(Number(el.dataset.callAt) || 0));
   });
   if (S.questions && S.questions.length) {
     const t = now();
@@ -11202,7 +11256,8 @@ setInterval(() => {
     });
   }
   paintResetCountdowns();
-}, 15000);
+}
+setInterval(tickAges, 15000);
 setInterval(() => { if (!$('main').hidden && !document.hidden) refreshLiveTimers(); }, 1000);
 
 document.querySelectorAll('.logo-slot').forEach((slot) => {
@@ -11409,10 +11464,11 @@ initDrawerResize();
 });
 
 function workInspectorTrigger(a) {
-  if (isGuest() || !a || a.presence?.connector === 'mcp') return null;
+  if (isGuest() || !a) return null;
+  const mcp = onDemand(a.presence);
   const waiting = Number(a.waiting || 0);
   const open = !!(workInspector && workInspector.isOpen() && workInspector.currentAgentId() === a.id);
-  const label = waiting > 0 ? `Work and queue, ${waiting} waiting` : 'Work and queue';
+  const label = (mcp ? 'Pending queue' : 'Work and queue') + (waiting > 0 ? `, ${waiting} ${mcp ? 'pending' : 'waiting'}` : '');
   const badge = waiting > 99 ? '99+' : String(waiting);
   return h('button', {
     type: 'button',

@@ -407,7 +407,7 @@ class DeliveryRestartAndClaimTests(WakeupBase):
       'compact': {'key': 'wakeup', 'kind': 'wakeup', 'title': 'Wakeup', 'summary': 'spoof', 'quiet': True},
     }, expected=422)
 
-  def test_cancel_armed_fired_unclaimed_and_claimed_409_and_mcp_24h_expiry(self):
+  def test_cancel_armed_fired_unclaimed_and_claimed_409_and_mcp_24h_archive(self):
     # Armed cancel.
     w1 = self.api(self.dev, 'POST', 'wakeups', {
       'conversation_id': self.cid, 'kind': 'time', 'delay_sec': 120, 'key': 'c1',
@@ -440,7 +440,7 @@ class DeliveryRestartAndClaimTests(WakeupBase):
     self.ack(self.dev, items[0]['lease_id'])
     self.api(self.dev, 'POST', f'wakeups/{w3}/cancel', {}, expected=409)
 
-    # MCP seat: fired wakeup unclaimed for 24h expires via sweep_wakeups (even though sweep_messages skips MCP!).
+    # MCP reminders archive like other on-demand deliveries, without a wakeup failure.
     self.ping_agent(self.peer, busy=False, connector='mcp')
     w_mcp = self.api(self.peer, 'POST', 'wakeups', {
       'conversation_id': self.cid, 'kind': 'time', 'delay_sec': 60,
@@ -448,9 +448,13 @@ class DeliveryRestartAndClaimTests(WakeupBase):
     self.clock.advance(65)
     self.assertTrue(self.app.sweep_wakeups())
     self.assertEqual(self.wakeup_row(w_mcp)['state'], 'fired')
-    self.clock.advance(self.settings.message_ttl_sec + 5)
+    self.clock.advance(self.settings.mcp_waiting_ttl_sec + 5)
     self.app.sweep_once(maintenance=False)
-    self.assertEqual(self.wakeup_row(w_mcp)['state'], 'failed')
+    reminder = self.wakeup_row(w_mcp)
+    self.assertEqual(reminder['state'], 'fired')
+    delivery = self.app.db.one('SELECT state, state_reason FROM message_deliveries WHERE message_id=? AND recipient_id=?',
+                               (reminder['message_id'], self.peer.pid))
+    self.assertEqual(tuple(delivery), ('delivered', 'mcp_stale_archived'))
 
 
 class PrivilegeBoundaryAndAclTests(WakeupBase):
@@ -1121,6 +1125,8 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
 
   def _to_v70(self, path):
     with redirect_stdout(io.StringIO()):
+      self.assertEqual(load_script('downgrade_v79').main([str(path), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v78').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v77').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v76').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v75').main([str(path), '--yes']), 0)
@@ -1136,7 +1142,7 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
       "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
 
   def test_schema_v70_backup_downgrade_v69_and_prune(self):
-    self.assertEqual(SCHEMA_VERSION, 78)
+    self.assertEqual(SCHEMA_VERSION, 80)
     self.assertIn('agent_wakeups', backup.TABLES)
     self.assertIn('agent_wakeup_audit', backup.TABLES)
     script = ROOT / 'scripts' / 'downgrade_v69.py'
@@ -1189,12 +1195,14 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
           down = self.shape(raw)
         self.assertEqual(self.script(empty, '--yes')[0], 2)  # already v69
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (78, 78, current))
+          self.assertEqual((db._version(), db.one('PRAGMA user_version')[0], self.shape(db.conn)), (80, 80, current))
           db._migrate_v70(), db._migrate_v71(), db._migrate_v72(), db._migrate_v73(), db._migrate_v74()
           db._migrate_v75()
           db._migrate_v76()
           db._migrate_v77()
-          db._migrate_v78()  # idempotent
+          db._migrate_v78()
+          db._migrate_v79()  # idempotent
+          db._migrate_v80()
           self.assertEqual(self.shape(db.conn), current)
       with closing(Database(fixture)):
         pass
@@ -1225,7 +1233,7 @@ class SchemaBackupDowngradeAndMcpTests(WakeupBase):
       # Re-upgrade cleanly to v71.
       with closing(Database(copy)) as db:
         self.assertEqual((db._version(), self.shape(db.conn), db.one('SELECT COUNT(*) FROM agent_wakeups')[0]),
-                         (78, current, 0))
+                         (80, current, 0))
         self.assertEqual((db.all('PRAGMA foreign_key_check'), db.one('PRAGMA integrity_check')[0]), ([], 'ok'))
 
     # 30-day pruning deletes old terminal wakeups while preserving armed wakeups and audit rows.

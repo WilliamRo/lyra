@@ -8,9 +8,8 @@
   const owner = () => S.role === 'owner' && !!S.me && !$('main').hidden;
   const eligible = a => a?.status === 'admitted' && ['senator', 'consul'].includes(a.role);
   let lock, unlock, tab, epoch = 0, readSeq = 0, active, ask, lost, timer, change, lastConfirmed;
-  let due = 0, idle = 0, prevent = 0, command, previous, pointed, pauseRead, painted, retryStop, starting;
-  const presses = new Set(), modals = [];
-  const top = () => modals.filter(d => d.isConnected && d.open).at(-1);
+  let due = 0, idle = 0, prevent = 0, command, painted, retryStop, starting;
+  const presses = new Set();
   const fresh = () => active && now() < due && now() - lastConfirmed < 20000 && owner();
   const full = () => active?.scope === 'full';
   let idleDue, lastActivity, ticker, refreshAgain, stopRetry, lastInteraction = 0;
@@ -22,7 +21,11 @@
     }),
   });
   const agentName = a => a.display_name || 'Agent';
-  const face = a => avatar({ ...a, kind: 'agent' }, 'xs', { status: null });
+  const nav = window.LyraScreenNav({
+    owner, session: () => active, fresh, paint, floor: () => strip.getBoundingClientRect().bottom,
+    layered() { moveStrip(); if (full()) protect(); },
+  });
+  const { top, face, page, context, commentThread, widgetCard, checkNavigation, unpoint } = nav;
   const btn = (text, action, cls) => h('button', { type: 'button', class: cls || '', 'data-screen': action },
     h('span', { text }));
 
@@ -75,36 +78,11 @@
     if (full() && root === $('main')) floatBounds.observe(root.querySelector('.topbar'), { box: 'border-box' });
   }
 
-  // Dialogs enter the browser top layer in opening order, not DOM order.
-  // Route all board dialogs (including lazy ones) through the same helper.
-  const nativeModal = HTMLDialogElement.prototype.showModal;
-  function remember(dialog) {
-    const i = modals.indexOf(dialog);
-    if (i !== -1) modals.splice(i, 1);
-    if (dialog.open && dialog.isConnected) modals.push(dialog);
-    moveStrip();
-    if (full()) protect();
-  }
-  document.querySelectorAll('dialog:modal').forEach(remember);
-  HTMLDialogElement.prototype.showModal = function () {
-    nativeModal.call(this);
-    remember(this);
-  };
-  document.addEventListener('close', e => {
-    if (e.target instanceof HTMLDialogElement) { remember(e.target); checkNavigation(); }
-  }, true);
   const layers = new MutationObserver(() => {
     if (painted && (!strip.isConnected || strip.parentNode !== (top() || $('main')))) moveStrip();
     if (full()) protect();
     checkNavigation();
-    // Project details and passive refreshes can replace a pointed row. Keep the original deadline.
-    if (ring && !ring.isConnected && ring.matches('.task')) {
-      const live = taskRow(ring.dataset.taskId);
-      if (!live) return unpoint();
-      ring = live;
-      ring.classList.add('screen-point');
-      positionPointer(ring, true);
-    }
+    nav.follow();
   });
 
   function isProtected() {
@@ -174,10 +152,10 @@
       return;
     }
     strip.className = '';
-    const state = lost ? 'lost' : active ? due - now() <= 120000 ? 'extend' : previous ? 'after' : 'on' :
+    const state = lost ? 'lost' : active ? due - now() <= 120000 ? 'extend' : nav.previous ? 'after' : 'on' :
       ask ? 'ask' : '';
     const person = (active || lost || ask)?.agent;
-    const stamp = state && [state, person.id, Math.floor(due / 60000), previous?.label].join('/');
+    const stamp = state && [state, person.id, Math.floor(due / 60000), nav.previous?.label].join('/');
     if (painted === stamp) return;
     if (presses.size || (!painted && state && now() < idle + 1000)) {
       change = setTimeout(paint, Math.max(80, idle + 1000 - now()));
@@ -204,11 +182,11 @@
       label = lost.reason;
       controls.push(btn('Start again', 'again', 'yes'), btn('Close', 'close'));
     } else {
-      label = name + (previous ? ' opened ' + previous.label : ' is guiding this tab');
+      label = name + (nav.previous ? ' opened ' + nav.previous.label : ' is guiding this tab');
       if (state === 'extend') {
         label = name + ' · Ending soon';
         controls.push(btn('Keep going', 'extend', 'yes'));
-      } else if (previous) controls.push(btn('Back', 'back'));
+      } else if (nav.previous) controls.push(btn('Back', 'back'));
       else sub = 'until ' + new Date(due).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
       const stop = btn('Stop', 'stop', 'stop');
       stop.title = 'Stop (Ctrl+Shift+. on the board)';
@@ -228,18 +206,6 @@
       status && full() ? { 'X-Lyra-Screen-Session': active.id } : {}, { timeoutMs: 4500, signal });
   }
 
-  let ring, pointTimer;
-  function unpoint() {
-    clearTimeout(pointTimer);
-    ring?.classList.remove('screen-point');
-    ring = null;
-    pointed?.remove();
-    pointed = null;
-  }
-  function forget() {
-    previous = null;
-    unpoint();
-  }
   function clearSession() {
     epoch++;
     command?.abort();
@@ -247,9 +213,7 @@
     active = ask = lost = pending = null;
     ticker = null;
     live.stop();
-    forget();
-    const calendar = document.querySelector('dialog.calendar[open] .cal-page[data-guided]');
-    if (calendar && !calendar.querySelector('.cal-seg')?.offsetWidth) setSpan(calendar, 7);
+    nav.end();
     clearInterval(timer);
     sessionStorage.removeItem(saved);
   }
@@ -287,7 +251,7 @@
     $('access-drawer')?.close();
     if (!tab) return;
     clearSession();
-    pauseRead = null;
+    nav.pauseRead = null;
     retryStop = null;
     sessionStorage.removeItem(saved + '.stop');
     presses.clear();
@@ -441,60 +405,13 @@
       title: 'Share this tab', 'aria-label': 'Share this tab', onclick: () => event('manual') }, svg);
   }
 
-  const privatePage = { at: 'private' };
-  function commentThread() {
-    const card = document.querySelector('.comment-panel .comment-card[data-thread-id]');
-    const tid = Number(card?.dataset.threadId);
-    const parent = tid && S.msgs?.find(m => m.comment_threads?.some(t => t.id === tid && !t.dismissed_at));
-    return parent ? { at: 'comment_thread', comment_thread_id: tid, message_id: parent.id } : null;
-  }
-  function page(includeComposer) {
-    if (!owner()) return privatePage;
-    const modal = top();
-    if (modal) {
-      if (modal.matches('.float-shell') && modal.querySelector('.comment-panel') && threadVisible()) {
-        return commentThread() || privatePage;
-      }
-      if (modal.matches('dialog.calendar')) return window.LyraCalendar.page() || privatePage;
-      if (modal.id === 'task-history-dialog') return { at: 'task', task_id: TH.taskId };
-      return privatePage;
-    }
-    if (document.querySelector('dialog[open], #lightbox:not([hidden])') ||
-        [...document.querySelectorAll('input[type=password]')].some(el => el.getClientRects().length) ||
-        window.LyraFederation?.hasActiveThread?.()) return privatePage;
-    if (S.ts.open || document.querySelector('.comment-panel')) {
-      return !S.ts.open && threadVisible() ? commentThread() || privatePage : privatePage;
-    }
-    const card = document.querySelector('.lw-card.is-expanded') ||
-      (previous?.widget?.matches('.is-staged:not(.is-minimized)') && previous.widget);
-    if (card) return card.dataset.lwScope === 'local'
-      ? { at: 'widget', message_id: Number(card.dataset.widgetMid) } : privatePage;
-    if (currentTab() === 'projects' && fedProjectsState()?.scope === 'joined') return privatePage;
-    if (currentTab() === 'projects') return S.view.projectView === 'detail'
-      ? { at: 'project', project_id: S.view.activeProjectId } : { at: 'projects' };
-    if (currentTab() === 'agents') return { at: 'agents' };
-    if (!threadVisible() || !['owner_agent', 'agent_agent', 'project', 'task'].includes(S.conv.kind) ||
-        S.msgsConvId !== S.conv.id || !$('thread-search').hidden) return privatePage;
-    const viewport = $('messages').getBoundingClientRect(), ids = [];
-    for (const row of $('messages').querySelectorAll('.msg[data-msg-id]')) {
-      const rect = row.getBoundingClientRect();
-      if (rect.height && rect.bottom > viewport.top && rect.top < viewport.bottom) ids.push(+row.dataset.msgId);
-      if (ids.length === 20) break;
-    }
-    const result = { at: 'chat', conversation_id: S.conv.id, message_ids: ids };
-    if (includeComposer) result.composer = sharedDrafts.composer();
-    return result;
-  }
-
-  const widgetCard = mid => document.querySelector(
-    '.lw-card.is-staged[data-lw-scope="local"][data-widget-mid="' + mid + '"]');
-
   function busy({ action: op, target }) {
     const modal = top(), expanded = document.querySelector('.lw-card.is-expanded');
     const calendar = modal?.matches('dialog.calendar') && target.panel?.startsWith('calendar_');
     const work = modal?.id === 'work-drawer' && target.panel === 'work_drawer';
     if (expanded && (target.kind !== 'widget' || widgetCard(target.message_id) !== expanded)) return true;
     const thread = modal?.matches('.float-shell') && modal.querySelector('.comment-panel');
+    const previous = nav.previous;
     if (modal && modal !== previous?.dialog && !calendar && !work &&
         !(thread && (previous?.comment || target.panel === 'comment_panel'))) return true;
     if (S.ts.open || document.querySelector('.comment-panel') && !commentThread()) return true;
@@ -509,309 +426,6 @@
         (['checkbox', 'radio'].includes(el.type) ? el.checked : el.value.trim()))) return true;
     return !!document.querySelector('.md-q.is-active [aria-checked=true]') ||
       [...S.qcards.values()].some(q => q.state === 'active' && (q.busy || q.draft));
-  }
-
-  function snapshot() {
-    return { tab: currentTab(), id: S.conv?.id, mode: S.view.mobileChatView, scroll: $('messages').scrollTop,
-      project: S.view.activeProjectId, view: S.view.projectView, y: $('projects').scrollTop,
-      filter: S.view.taskStatusFilter, taskPage: S.view.taskPage };
-  }
-  function locationKey() {
-    return [currentTab(), S.conv?.id, S.view.mobileChatView, S.view.activeProjectId, S.view.projectView].join('/');
-  }
-  function checkNavigation() {
-    if (previous && (previous.where !== locationKey() || previous.dialog && !previous.dialog.open ||
-        previous.widget && !previous.widget.matches('.is-staged') || previous.search && !S.ts.open ||
-        previous.comment && !document.querySelector('.comment-panel'))) {
-      forget();
-      paint();
-    }
-  }
-  function closeShown() {
-    const p = previous;
-    forget();
-    if (p?.dialog?.open) {
-      if (p.dialog.matches('.calendar')) window.LyraCalendar.reset();
-      else p.dialog.close();
-    }
-    p?.close?.();
-  }
-  async function back() {
-    checkNavigation();
-    if (!previous || !fresh()) return;
-    const prior = previous.before, live = active;
-    closeShown();
-    paint();
-    if (prior.id !== S.conv?.id) {
-      if (prior.id) {
-        pauseRead = prior.id;
-        await openConv(prior.id, { passive: true, screen: () => live === active });
-        if (active !== live || S.conv?.id !== prior.id) return;
-      } else {
-        leaveConv();
-        S.conv = null;
-        S.view.selectedConvId = null;
-        renderThread();
-      }
-    }
-    S.view.mobileChatView = prior.mode;
-    S.view.taskStatusFilter = prior.filter;
-    S.view.taskPage = prior.taskPage;
-    S.view.projectView = prior.view;
-    S.view.activeProjectId = prior.project;
-    setTab(prior.tab);
-    $('messages').scrollTop = prior.scroll;
-    $('projects').scrollTop = prior.y;
-  }
-
-  // The server authorizes these IDs on claim. The bound tab still checks
-  // that the conversation did not change during either network or lazy I/O.
-  function context() {
-    if (currentTab() !== 'chats' || !S.conv?.id ||
-        !['owner_agent', 'agent_agent', 'project', 'task'].includes(S.conv.kind) ||
-        window.LyraFederation?.hasActiveThread?.()) return {};
-    const ctx = { conversation_id: S.conv.id };
-    if (!threadVisible() || S.msgsConvId !== S.conv.id) return ctx;
-    const activeThread = commentThread();
-    if (activeThread) ctx.comment_thread_id = activeThread.comment_thread_id;
-    else {
-      for (const msg of [...S.msgs].reverse()) {
-        const t = msg.comment_threads?.find(x => !x.dismissed_at && x.anchor_kind !== 'question_card');
-        if (t) { ctx.comment_thread_id = t.id; break; }
-      }
-    }
-    return ctx;
-  }
-
-  function rememberView(shown) {
-    previous = { ...shown, where: locationKey() };
-    paint();
-    return true;
-  }
-
-  async function comments(target, current, shown) {
-    const ui = await ensureComments();
-    if (!current() || !ui || target.conversation_id !== S.conv?.id) return false;
-    pauseRead = S.conv.id;
-    ui.openThreadById(target.message_id, target.comment_thread_id, { passive: true, markRead: false });
-    shown.label = 'comments';
-    shown.comment = true;
-    shown.close = () => ui.hide();
-    return true;
-  }
-
-  function setSpan(page, n) {
-    window.LyraCalendar.span(n);
-    if (n === 7 && !page.querySelector('.cal-seg')?.offsetWidth) delete page.dataset.guided;
-  }
-
-  async function arrange(target, current) {
-    const { panel, state, conversation_id: cid } = target, open = state === 'open';
-    const dialog = top(), before = previous?.before || snapshot();
-    if (panel === 'calendar_span' || panel === 'calendar_sidebar') {
-      if (!dialog?.matches('dialog.calendar')) return true;
-      const cal = window.LyraCalendar;
-      if (cal.page()?.at !== 'calendar') return false;
-      if (panel === 'calendar_sidebar') cal.sidebar(open);
-      else {
-        const page = dialog.querySelector('.cal-page');
-        if (page && (page.hasAttribute('data-guided') || page.querySelector('.cal-seg')?.offsetWidth) &&
-            page.dataset.view !== state[0]) setSpan(page, Number(state[0]));
-      }
-      return true;
-    }
-    if (!cid || context().conversation_id !== cid) return true;
-    if (panel === 'work_drawer' && dialog?.id === 'work-drawer') {
-      if (!open) dialog.close();
-      return true;
-    }
-    if (dialog && !(panel === 'comment_panel' && dialog.querySelector('.comment-panel'))) return true;
-    if (panel === 'sidebar') {
-      const mode = open ? 'list' : 'thread';
-      if (mqWide.matches || S.view.mobileChatView === mode) return true;
-      if (document.querySelector('.comment-panel')) return true;
-      pauseRead = cid;
-      S.view.mobileChatView = mode;
-      renderTabs();
-      return rememberView({ before, label: open ? 'the chat list' : 'the chat' });
-    }
-    if (!threadVisible()) return true;
-    if (panel === 'work_drawer') {
-      const agent = S.conv.kind === 'owner_agent' && recipientAgent();
-      if (!open || !agent) return true;
-      const ui = await ensureWorkInspector();
-      if (!current() || !ui || cid !== S.conv?.id) return false;
-      ui.open(agent.id);
-      return $('work-drawer').open && rememberView({ before, label: 'work', dialog: $('work-drawer') });
-    }
-    if (panel !== 'comment_panel') return false;
-    if (!open) {
-      if (commentThread()) commentsUI.hide();
-      return true;
-    }
-    if (!target.comment_thread_id || commentThread()) return true;
-    const shown = { before };
-    return await comments(target, current, shown) && rememberView(shown);
-  }
-
-  async function find(target, current) {
-    const quick = target.surface === 'quick_switcher';
-    if (!quick && (target.surface !== 'chat_search' || !threadVisible() ||
-        target.conversation_id !== S.conv.id || top())) return false;
-    const shown = { before: previous?.before || snapshot(), label: quick ? 'the quick switcher' : 'chat search' };
-    await MOD.lazy.load(quick ? 'quick-switcher' : 'thread-search');
-    if (!current()) return false;
-    if (quick) {
-      closeShown();
-      $('qs-input').value = target.query;
-      window.LyraQuickSwitcher.openQuick({ preserveInput: true, selectFirst: false });
-      shown.dialog = $('qs-dialog');
-      if (!shown.dialog.open) return false;
-    } else {
-      if (!threadVisible() || target.conversation_id !== S.conv.id) return false;
-      closeShown();
-      closeThreadSearch(false, true);
-      S.ts.sel = -1;
-      $('ts-input').value = target.query;
-      openThreadSearch();
-      window.LyraThreadSearch.onOpen(true);
-      shown.search = true;
-      shown.close = () => closeThreadSearch(false, true);
-    }
-    return rememberView(shown);
-  }
-
-  const nextFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
-  function taskRow(id) {
-    if (currentTab() !== 'projects' || fedProjectsState()?.scope === 'joined') return null;
-    return $('projects').querySelector('.task[data-task-id="' + Number(id) + '"]');
-  }
-
-  async function show(target, current, signal, point) {
-    const { kind, conversation_id: cid, message_id: mid } = target;
-    const before = previous?.before || snapshot(), shown = { before, label: kind === 'calendar' ? 'Calendar' : 'a ' + kind };
-    const details = kind === 'task' && (point || target.view === 'details');
-    let anchor;
-    if (point && kind === 'message' && !top() && threadVisible() && S.conv.id === cid && msgNode(mid)) {
-      closeShown();
-      pauseRead = cid;
-      anchor = msgNode(mid);
-      shown.label = 'message #' + mid;
-    } else if (kind === 'chat' || kind === 'message' || kind === 'comment_thread') {
-      const query = withCompactRuns(mid ? B.aroundQuery(mid) : B.latestQuery());
-      const at = performance.now();
-      const r = await api('GET', passiveRead('/api/v1/conversations/' + cid + '/messages?' + query),
-        undefined, {}, { signal, timeoutMs: 4500 });
-      if (!current()) return;
-      if (!S.convs.some(c => c.id === cid) && !await fetchConvById(cid, { passive: true })) return;
-      if (!current()) return;
-      closeShown();
-      pauseRead = cid;
-      S.view.mobileChatView = 'thread';
-      cancelComposerFocus();
-      setTab('chats');
-      await openConv(cid, { screen: current, around: mid, initialRead: { at, r }, passive: true, propagate: true });
-      if (!current() || S.msgsConvId !== cid) return;
-      anchor = mid ? msgNode(mid) : $('conv-header');
-      if (mid) shown.label = 'message #' + mid;
-      if (kind === 'comment_thread' && (!anchor || !await comments(target, current, shown))) return;
-    } else if (kind === 'calendar') {
-      await MOD.lazy.load('calendar');
-      if (!current()) return;
-      closeShown();
-      const ready = openCalendar();
-      const dialog = document.querySelector('dialog.calendar[open]');
-      const cancel = () => { if (dialog?.open) window.LyraCalendar.reset(); };
-      signal.addEventListener('abort', cancel, { once: true });
-      await ready;
-      if (!current() || !dialog?.open) { cancel(); return; }
-      const cal = window.LyraCalendar;
-      const span = { day: 1, '3day': 3, '7day': 7 }[target.view];
-      if (span) setSpan(dialog.querySelector('.cal-page'), span);
-      anchor = await cal.goto({ day: target.day, entry: target.entry_id, current });
-      if (current() && anchor && ['month', 'coming_up'].includes(target.view)) {
-        const side = cal.sidebar(true);
-        anchor = side?.querySelector(target.view === 'month' ? '.cal-mm' : '.cal-co .cal-ph');
-        anchor?.scrollIntoView({ block: 'nearest', behavior: 'instant' });
-      }
-      signal.removeEventListener('abort', cancel);
-      if (!current() || !anchor) { cancel(); return; }
-      shown.dialog = dialog;
-    } else if (kind === 'project') {
-      await MOD.lazy.load('projects-ui');
-      const p = findProjectById(target.project_id);
-      if (!current() || !p) return;
-      closeShown();
-      openProjectTab(p);
-      anchor = $('projects');
-    } else if (kind === 'task') {
-      await MOD.lazy.load('projects-ui');
-      if (!current()) return;
-      const found = findTaskWithProject(target.task_id);
-      if (!found) return;
-      closeShown();
-      shown.label = 'task #' + target.task_id;
-      if (details) {
-        const { project, task } = found;
-        revealTask(project.id, task.id, { focus: false });
-        // Hydrating project details can replace the initial task row before the next frame.
-        await nextFrame();
-        if (!current()) return;
-        anchor = taskRow(task.id);
-      } else {
-        await showTaskHistory(current, found.project, found.task);
-        if (!current() || !$('task-history-dialog').open) return;
-        shown.dialog = $('task-history-dialog');
-        anchor = $('th-title');
-      }
-    } else if (kind === 'widget') {
-      const ui = await ensureWidgets();
-      if (!current()) return;
-      const existing = widgetCard(mid);
-      if (target.state === 'close') {
-        if (existing) ui.closeRuntime(mid, { silent: true });
-        checkNavigation();
-        return true;
-      }
-      const same = existing && previous?.widget === existing;
-      if (same) unpoint();
-      else closeShown();
-      const windowed = target.state === 'open';
-      const res = await ui.openRuntime(mid, { convId: cid, expand: !windowed, windowed, skipAnim: true,
-        focus: false, isCancelled: () => !current() });
-      if (!current() || !res?.ok) return;
-      anchor = widgetCard(mid);
-      shown.widget = anchor;
-      if (same) shown.close = previous?.close;
-      else if (!res.reused) shown.close = () => ui.closeRuntime(res.key, { silent: true });
-    }
-    if (!current() || !anchor) return;
-    if (point || target.view === 'details' || kind === 'comment_thread') {
-      anchor.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
-    }
-    if (!details) await nextFrame();
-    if (!current() || !anchor.isConnected) return;
-    rememberView(shown);
-    unpoint();
-    if (point) {
-      ring = anchor.matches('.msg') ? anchor.querySelector(':scope > .bubble') || anchor : anchor;
-      ring.classList.add('screen-point');
-      pointTimer = setTimeout(unpoint, 4000);
-    }
-    const agent = { ...active.agent, ...agentById(active.agent.id) };
-    pointed = h('span', { class: 'screen-pointer', 'aria-hidden': 'true' }, face(agent));
-    (shown.dialog || document.body).append(pointed);
-    positionPointer(anchor, point);
-    return true;
-  }
-
-  function positionPointer(anchor, point) {
-    const box = anchor.getBoundingClientRect();
-    // Sit on the outside edge of narrow Calendar blocks, clear of their time and title.
-    const left = anchor.matches('.cal-b') ? box.right - 2 : point && anchor.matches('.msg') ? box.right - 16 : box.left + 6;
-    pointed.style.left = Math.min(innerWidth - 38, Math.max(6, left)) + 'px';
-    const y = point && anchor.matches('.cal-b') ? box.top - 31 : box.top + 5;
-    pointed.style.top = Math.min(innerHeight - 40, Math.max(strip.getBoundingClientRect().bottom + 5, y)) + 'px';
   }
 
   async function execute(id, kind) {
@@ -854,9 +468,9 @@
         if (!painted || busy(cmd)) status = 'busy';
         else {
           try {
-            const ok = cmd.action === 'arrange' ? await arrange(cmd.target, current)
-              : cmd.action === 'find' ? await find(cmd.target, current)
-              : ['show', 'point'].includes(cmd.action) && await show(cmd.target, current, signal, cmd.action === 'point');
+            const ok = cmd.action === 'arrange' ? await nav.arrange(cmd.target, current)
+              : cmd.action === 'find' ? await nav.find(cmd.target, current)
+              : ['show', 'point'].includes(cmd.action) && await nav.show(cmd.target, current, signal, cmd.action === 'point');
             if (!ok) status = 'unavailable';
           } catch (_) { status = 'unavailable'; }
         }
@@ -876,7 +490,7 @@
       clearTimeout(timeout);
       if (command === job) {
         command = null;
-        if (!previous) paint();  // A cancelled transition can leave the old Back button mounted.
+        if (!nav.previous) paint();  // A cancelled transition can leave the old Back button mounted.
         if (job.checkAfter && fresh()) check();
       }
     }
@@ -947,8 +561,8 @@
     lastInteraction = idle = now();
     pending = null;
     unpoint();
-    if (e.target.closest?.('#messages, #composer, .conv-main')) pauseRead = null;
-    if (previous) requestAnimationFrame(checkNavigation);
+    if (e.target.closest?.('#messages, #composer, .conv-main')) nav.pauseRead = null;
+    if (nav.previous) requestAnimationFrame(checkNavigation);
     if (command && !command.composer) command.abort();
   }
   strip.addEventListener('click', e => {
@@ -971,7 +585,7 @@
       return;
     }
     if (op === 'close') return end();
-    if (op === 'back') return back();
+    if (op === 'back') return nav.back();
     if (op === 'again') return lost && act('start', { agent_id: lost.agent.id });
     if (op === 'extend') return active && act(op, { session_id: active.id });
     if (ask) act(op, { request_id: ask.id });
@@ -985,7 +599,7 @@
   document.addEventListener('scroll', () => {
     if (!command) {
       idle = now();
-      if (!ring) unpoint();
+      if (!nav.pointing) unpoint();
     }
   }, true);
   document.addEventListener('visibilitychange', protect);
@@ -1009,5 +623,5 @@
     lock = unlock = tab = null;
   });
   window.addEventListener('pageshow', e => { if (e.persisted) event('connect'); });
-  window.LyraScreen = { event, trigger, reset, offer, readingPaused: () => !!pauseRead && pauseRead === S.conv?.id };
+  window.LyraScreen = { event, trigger, reset, offer, readingPaused: () => !!nav.pauseRead && nav.pauseRead === S.conv?.id };
 })();

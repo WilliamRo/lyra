@@ -39,7 +39,7 @@ class WorkInspectorTests(ServerCase):
     self.assertEqual(data['agent']['id'], worker.pid)
     self.assertEqual(data['capabilities'], {
       'can_front': False, 'can_priority': False, 'can_cancel': False,
-      'can_steer': True, 'supports_live_interrupt': False,
+      'can_steer': True, 'supports_live_interrupt': False, 'can_clear_pending': False,
     })
     self.assertIsInstance(data['server_now'], (int, float))
     # Never exposed on /board

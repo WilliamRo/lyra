@@ -1,10 +1,10 @@
-"""Full Access. Only the eligibility switch and closed-vocabulary audit records are durable."""
+"""Screen composer CAS and metadata audit shared by legacy Full Access and unified leases."""
 from dataclasses import dataclass, field
 import hashlib
 import json
 import secrets
 
-from . import drafts
+from . import drafts, screen_ops
 from .events import ApiError
 from .guest_redact import mask_credentials
 
@@ -12,7 +12,7 @@ from .guest_redact import mask_credentials
 LIFETIME = 7200
 IDLE = 300
 RETENTION = 30 * 86400
-COMPOSER = ('composer_read', 'composer_edit')
+COMPOSER = tuple(k for k, v in screen_ops.OPS.items() if v.composer)
 MAX_TEXT = 64000
 
 
@@ -28,10 +28,13 @@ class Grant:
   rev: int = field(default_factory=lambda: secrets.randbits(48))
   snapshot: bytes = None
 
-  def arm(self, cid=None):
+  def clear_snapshot(self):
     self.epoch += 1
+    self.cid = self.snapshot = None
+
+  def arm(self, cid):
+    self.clear_snapshot()
     self.cid = cid
-    self.snapshot = None
 
   def public(self):
     return dict(session_ref=self.ref, idle_until=self.idle_until, paused=self.paused,
@@ -116,7 +119,8 @@ class FullAccess:
   """Used by Screen under the same database lock as Limited Mode."""
 
   def tick(self):
-    if self.contributions or self.active and self.active.full:
+    s = self.active
+    if self.contributions or s and (s.full or s.limited_cap is not None):
       with self._locked() as (_, now):
         while self.contributions:
           key = next(iter(self.contributions))
@@ -130,7 +134,17 @@ class FullAccess:
          FROM principals p LEFT JOIN screen_access_eligibility e ON e.principal_id=p.id
          WHERE p.kind='agent' AND p.role='senator' AND p.status='admitted' ORDER BY p.id""")]
     s = self.active
-    active = dict(s.full.public(), agent_id=s.agent, until=s.until) if s and s.full else None
+    active = None
+    if s and s.full:
+      if s.lease:
+        active = dict(scope='unified', grant_epoch=s.lease.epoch, must_reobserve=s.lease.must_reobserve,
+                      session_ref=s.full.ref, agent_id=s.agent, until=s.until, idle_until=s.full.idle_until)
+      else:
+        active = dict(s.full.public(), agent_id=s.agent, until=s.until)
+    if self.enabled:
+      senators = [dict(r) for r in c.execute(
+        "SELECT id,display_name,handle FROM principals WHERE kind='agent' AND status='admitted' "
+        "AND role IN ('senator','consul') ORDER BY id")]
     return dict(senators=senators, active=active)
 
   def manage(self, auth, op, data):
@@ -151,6 +165,8 @@ class FullAccess:
                                           'ORDER BY id DESC LIMIT ?', (now - RETENTION, before, limit + 1))]
         return dict(events=rows[:limit], next_before=rows[limit-1]['id'] if len(rows) > limit else None)
       if op == 'eligibility':
+        if self.enabled:
+          raise ApiError(409, 'unified_control', 'A single Owner grant controls this window.')
         pid, grant = data.get('agent_id'), data.get('full_access_allowed')
         if type(grant) is not bool or not drafts._id(pid) or not c.execute(
             "SELECT 1 FROM principals WHERE id=? AND kind='agent' AND status='admitted' AND role='senator'",
@@ -178,7 +194,7 @@ class FullAccess:
         if s and s.full and s.full.ref == edit.ref and s.full.cid == edit.cid:
           s.full.snapshot = None
           if s.command and s.command.action in COMPOSER:
-            self._finish({'status': 'changed'})
+            self._finish(self._denied(s, 'target_changed', 'changed'))
         return {'undone': True}
       return self._full_status(c)
 
@@ -204,11 +220,13 @@ class FullAccess:
 
   def _disarm(self, s, reason):
     if s.full.cid is not None:
-      audit(self.app.db.conn, self.app.now(), s.agent, 'unshare', s.full.ref, s.full.cid, reason=reason)
-      s.full.arm()
+      if not s.lease:
+        audit(self.app.db.conn, self.app.now(), s.agent, 'unshare', s.full.ref, s.full.cid, reason=reason)
+      s.full.clear_snapshot()
       if s.command and s.command.action in COMPOSER:
-        self._finish({'status': 'changed'})
-      self._poke()
+        self._finish(self._denied(s, 'target_changed', 'changed'))
+      if not s.lease:
+        self._poke()
 
   def _control(self, c, now, s, op, data):
     f = s.full
@@ -242,12 +260,19 @@ class FullAccess:
 
   def _prepare(self, c, s, action, raw):
     f = s.full
-    if not f or not f.cid:
-      return 'unarmed'
-    cid = raw.get('conversation_id', f.cid)
-    if not drafts._id(cid) or cid != f.cid or not drafts.live_writable(self.app, c, s.agent, cid):
-      return 'changed'
-    raw['conversation_id'] = cid
+    if s.lease:
+      # An optional read target is a constraint, never evidence of which chat is open.
+      if 'conversation_id' in raw and not drafts._id(raw['conversation_id']):
+        return 'changed'
+      if action == 'composer_read':
+        f.clear_snapshot()
+    else:
+      if not f or not f.cid:
+        return 'unarmed'
+      cid = raw.get('conversation_id', f.cid)
+      if not drafts._id(cid) or cid != f.cid or not drafts.live_writable(self.app, c, s.agent, cid):
+        return 'changed'
+      raw['conversation_id'] = cid
     if action == 'composer_read':
       f.snapshot = None
     else:
@@ -264,16 +289,30 @@ class FullAccess:
 
     def reject(status='changed'):
       f.snapshot = None
-      self._finish({'status': status})
-      return {'acknowledged': False, 'status': status}
+      reason = {'typing': 'owner_active', 'changed': 'target_changed'}.get(status, status)
+      result = self._denied(s, reason, status)
+      self._finish(result)
+      return dict(acknowledged=False, status=result['status'], **({'reason': reason} if s.lease else {}))
 
-    if data.get('at') != 'chat' or data.get('status') in ('asleep','private'):
-      self._control(c, now, s, 'pause', {'reason': 'private'})
-      return {'acknowledged': False, 'status': 'paused'}
-    if (not drafts._id(data.get('conversation_id')) or data['conversation_id'] != f.cid
-        or raw['conversation_id'] != f.cid or not drafts.live_writable(self.app, c, s.agent, f.cid)):
-      self._disarm(s, 'changed')
-      return reject()
+    cid = data.get('conversation_id')
+    if s.lease:
+      if data.get('at') != 'chat' or not drafts._id(cid) or cid != raw.get('conversation_id', cid):
+        return reject('chat_not_open')
+      if not drafts.live_writable(self.app, c, s.agent, cid):
+        return reject('unavailable')
+      if op == 'claim' and not edit:
+        # This binding is scoped to the read and its CAS. It grants no future access.
+        raw['conversation_id'] = f.cid = cid
+      if cid != f.cid:
+        return reject()
+    else:
+      if data.get('at') != 'chat' or data.get('status') in ('asleep','private'):
+        self._control(c, now, s, 'pause', {'reason': 'private'})
+        return {'acknowledged': False, 'status': 'paused'}
+      if (not drafts._id(cid) or cid != f.cid or raw['conversation_id'] != f.cid
+          or not drafts.live_writable(self.app, c, s.agent, f.cid)):
+        self._disarm(s, 'changed')
+        return reject()
     if not _rest(data) or data.get('status') == 'typing':
       return reject('typing')
     if op == 'ack' and data.get('status') != 'ok':

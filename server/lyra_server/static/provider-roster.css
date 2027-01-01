@@ -1,21 +1,27 @@
 /* Task #509: Provider roster, pool quota/spend bars, local pool telemetry, and control-plane badges.
    Loaded with provider-roster, agent-details, and senate bundles. */
 
-/* Remaining quota on pool cards: the primary window and the 5 h or session window. */
-.quota-bars { display: grid; gap: 6px; width: 100%; min-width: 0; }
+/* Remaining quota on pool cards: the primary window and the 5 h or session window.
+   Row spacing lives inside .qbar padding on desktop so pointer moves between bars never cross a dead card-tip gap. */
+.quota-bars { display: grid; gap: 0; width: 100%; min-width: 0; }
 .quota-bars.is-grouped { gap: 10px; }
 /* Task #362: a model group is a section: an uppercase header with a hairline, its rows, and on a low group a red accent. */
-.qbar-section { display: grid; gap: 6px; min-width: 0; }
+.qbar-section { display: grid; gap: 0; min-width: 0; }
 .qbar-section.is-low { border-left: 2px solid var(--bad); padding-left: 7px; }
-.qbar-group { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; margin-bottom: -2px;
+.qbar-group { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%;
   font-size: .62rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); line-height: 1.15;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .qbar-group::after { content: ''; flex: 1; height: 1px; background: var(--rail-line); opacity: .7; }
-.pool-card { --pace-halo: var(--rail); }
+.pool-card { --pace-halo: var(--rail); transition-property: background-color, border-color, color; }
 .pool-card:hover { --pace-halo: var(--rail-hover); }
+.qbar.is-zero .fill { transition: none; }
 .rail-details { --pace-halo: var(--card); }
 .qbar { display: grid; grid-template-columns: 2.7em minmax(0, 1fr) 2.5em; align-items: start; gap: .3rem; min-width: 0;
   font-size: .66rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.quota-bars .qbar { padding-block: 3px; }
+.quota-bars:not(.is-grouped) > .qbar:first-child { padding-top: 0; }
+.qbar-group + .qbar { padding-top: 4px; }
+.quota-bars .qbar:last-child { padding-bottom: 0; }
 .qbar .track { height: 6px; border-radius: 3px; margin-top: 3px; overflow: visible;
   background: color-mix(in srgb, var(--line-strong) 70%, transparent); }
 .qbar-reset { grid-column: 2 / 4; font-size: .6rem; color: var(--muted); }
@@ -64,7 +70,7 @@
   .pool-card:has(.quota-bars.is-grouped) .rail-chev { margin-left: auto; }
   .pool-card .rail-name { -webkit-line-clamp: 1; white-space: nowrap; }
   .quota-bars:not(.is-grouped) { display: flex; flex-wrap: nowrap; align-items: center; gap: .5rem; flex: 1 1 10.5rem; width: auto; }
-  .quota-bars .qbar { flex: 1 1 0; grid-template-columns: auto minmax(28px, 1fr) auto; align-items: center; gap: .25rem; }
+  .quota-bars .qbar { flex: 1 1 0; grid-template-columns: auto minmax(28px, 1fr) auto; align-items: center; gap: .25rem; padding-block: 0; }
   .quota-bars .qbar .track { margin-top: 0; }
   .quota-bars.is-grouped { flex: 1 0 100%; gap: .25rem; }
   .quota-bars.is-grouped .qbar-section { display: flex; align-items: center; gap: .4rem; }

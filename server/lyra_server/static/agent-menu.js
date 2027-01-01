@@ -26,11 +26,10 @@
         onclick: () => { leave(); openAvatarDialog(a); } },
       ctxIcon('edit'), h('span', { class: 'ctx-label', text: 'Edit name & avatar…' })),
     ];
-    if (agentById(a.id)?.presence?.connector !== 'mcp') {
-      items.unshift(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'work-inspector',
-        onclick: () => { const trigger = S.agentMenu?.back; leave(); openWorkInspector(a.id, trigger); } },
-      ctxIcon('activity'), h('span', { class: 'ctx-label', text: 'Work and queue…' })));
-    }
+    const mcp = onDemand(agentById(a.id)?.presence || a.presence);
+    items.unshift(h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'work-inspector',
+      onclick: () => { const trigger = S.agentMenu?.back; leave(); openWorkInspector(a.id, trigger); } },
+    ctxIcon('activity'), h('span', { class: 'ctx-label', text: mcp ? 'Pending queue…' : 'Work and queue…' })));
     if (!inSameDm) {
       items.push(
         h('button', { type: 'button', role: 'menuitem', class: 'ctx-item', 'data-act': 'message',

@@ -463,7 +463,8 @@
   // === Chat header: more actions of a DM, and the task and thread controls ===
 
   function openDmOverflowMenu(anchor) {
-    const btns = [...$('conv-header').querySelectorAll('.is-hdr-overflow button, button.is-hdr-overflow')];
+    const btns = [...$('conv-header').querySelectorAll('.is-hdr-overflow button, button.is-hdr-overflow, button.conv-work-btn')]
+      .filter(b => b.matches('.is-hdr-overflow, .is-hdr-overflow *') || !b.getClientRects().length);
     const menu = $('conv-overflow-menu');
     if (!btns.length || !menu || !anchor?.getBoundingClientRect) return;
     closeTransientMenusForZoom();
@@ -477,7 +478,8 @@
         onclick: () => {
           const a = S.convOverflowMenu?.anchor || anchor;
           closeConvOverflowMenu(false);
-          if (act === 'widgets') openLiveWidgets(a, S.conv.id, { triggerEl: a });
+          if (act === 'work-inspector') openWorkInspector(Number(b.dataset.agentId), a);
+          else if (act === 'widgets') openLiveWidgets(a, S.conv.id, { triggerEl: a });
           else if (act === 'agent-memory') openAgentMemoryDrawer(Number(b.dataset.agentId), a);
           else { if (a?.isConnected && a.getClientRects().length) a.focus({ preventScroll: true }); b.click(); }
         } }, h('span', { class: 'ctx-ico', 'aria-hidden': 'true' }, ico),

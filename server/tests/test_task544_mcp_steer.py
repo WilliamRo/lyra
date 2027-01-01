@@ -93,7 +93,7 @@ class McpSteerTests(ServerCase):
     return msg
 
   def test_initialize_catalog_and_guest_tools(self):
-    self.assertEqual(self.rpc('initialize')['result']['serverInfo']['version'], '1.2.12')
+    self.assertEqual(self.rpc('initialize')['result']['serverInfo']['version'], '1.2.18')
     tools = {t['name']: t for t in self.rpc('tools/list')['result']['tools']}
     for name in ('send_message', 'reply_message'):
       schema = tools[name]['inputSchema']

@@ -4,11 +4,12 @@
 
 import logging
 import shutil
+import sqlite3
 import stat
 import threading
 import time
 
-from . import __version__, drafts
+from . import __version__, drafts, calendar_reminders
 from .accounts import AccountsMixin
 from .screen import Screen
 from . import screen_access
@@ -20,7 +21,7 @@ from .billing import BillingMixin
 from .break_in import BreakInMixin
 from .calendar import CalendarMixin
 from .ci import CiMixin
-from .db import Database, loads
+from .db import Database, SQLITE_MAINTENANCE_INTERVAL_SEC, loads
 from .events import ApiError, EventLog
 from .external_store import ExternalStoreMixin
 from .favorites import FavoritesMixin
@@ -104,6 +105,7 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
     self._init_wakeups()
     self._sync_servers_file()
     self._started_at = self.now()
+    self._last_sqlite_maintenance_at = self._started_at
     self._stop = threading.Event()
     self._sweeper = None
 
@@ -122,10 +124,11 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       derived_changed = self.sweep_derived_presence(c, now)
       expired, _lapsed = self.sweep_messages(c, now)
       expired_drafts = drafts.expire(self, c, now)
+      reminders = calendar_reminders.sweep(self, c, now)
       flushed_guest = self.stage_guest_activity_flush(c, force=False)
     self.ack_guest_activity_flush(flushed_guest)
     self.screen.tick()
-    if went_offline or expired or expired_drafts or reaped_progress or derived_changed:
+    if reminders or went_offline or expired or expired_drafts or reaped_progress or derived_changed:
       self.events.notify()
     try:
       self.sweep_watchdog()                       # one flag test and nothing else while no task has a watchdog on
@@ -183,6 +186,9 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
         c, now - max(0, int(s.progress_payload_retention_sec)), limit=batch_limit)
     if self._stop.is_set():
       return out
+    bot_replays_pruned = self.prune_stale_bot_event_replays(now, limit=batch_limit)
+    if self._stop.is_set():
+      return out
     with self.db.tx() as c:                     # small, unbatched tasks share one transaction
       self.prune_sessions(c, now)
       self.sweep_orphan_attachments(c, now)
@@ -193,7 +199,20 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       screen_access.prune(c, now)
     if not self._stop.is_set():
       self.sweep_uploads(now)
-    out['more'] = out['events_pruned'] >= batch_limit or out['progress_cleared'] >= batch_limit
+    if not self._stop.is_set():
+      if now < self._last_sqlite_maintenance_at:
+        self._last_sqlite_maintenance_at = now
+      elif (now - self._last_sqlite_maintenance_at) >= SQLITE_MAINTENANCE_INTERVAL_SEC:
+        self._last_sqlite_maintenance_at = now
+        try:
+          self.db.maintain_sqlite()
+        except sqlite3.Error:
+          log.exception('sqlite maintenance failed')
+    out['more'] = (
+      out['events_pruned'] >= batch_limit
+      or out['progress_cleared'] >= batch_limit
+      or bot_replays_pruned >= batch_limit
+    )
     return out
 
   def start(self, interval=2.0, maintenance_interval=60.0):
@@ -473,7 +492,8 @@ class Lyra(PolicyHooksMixin, CommentsMixin, PinsMixin, FavoritesMixin, Federatio
       'atrium_rev': atrium_rev,
       'atrium_count': atrium_count,
       'server_storage': self.storage_view(include_external=True) if include_storage else None,
-      'settings': {'question_legacy_cutoff_id': self.settings.question_legacy_cutoff_id,
+      'settings': {**({'screen_live': True} if self.screen.enabled else {}),
+                   'question_legacy_cutoff_id': self.settings.question_legacy_cutoff_id,
                    'max_attachment_bytes': self.settings.max_attachment_bytes,
                    'max_file_attachment_bytes': self.settings.max_file_attachment_bytes,
                    'max_large_file_bytes': self.settings.max_large_file_bytes,

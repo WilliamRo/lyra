@@ -17,8 +17,12 @@ import time
 
 
 log = logging.getLogger(__name__)
-SCHEMA_VERSION = 78
+SCHEMA_VERSION = 80
 READ_POOL_MAX = 8          # read-only WAL connections; past this, reads share the write connection
+WAL_JOURNAL_SIZE_LIMIT = 16 * 1024 * 1024      # 16 MiB: cap retained -wal file size after checkpoints
+INCREMENTAL_VACUUM_THRESHOLD_PAGES = 256       # ~1 MiB at 4 KiB pages before incremental page reclamation
+INCREMENTAL_VACUUM_STEP_PAGES = 256            # bounded pages reclaimed per periodic maintenance pass
+SQLITE_MAINTENANCE_INTERVAL_SEC = 900.0        # 15 min throttle for page/WAL/planner maintenance
 POOLS_ACCOUNT_KEY_INDEX_SQL = (
   'CREATE UNIQUE INDEX IF NOT EXISTS uq_pools_provider_account_key '
   'ON pools(provider, account_key) WHERE account_key IS NOT NULL'
@@ -306,7 +310,12 @@ class Database:
       str(self.path) if self._file_backed else ':memory:', check_same_thread=False, isolation_level=None, timeout=30,
     )
     c.row_factory = sqlite3.Row
+    # Enable INCREMENTAL auto_vacuum on brand-new databases before journal_mode=WAL writes page 1.
+    # Existing auto_vacuum=NONE databases are left unchanged until an explicit offline VACUUM.
+    if c.execute('PRAGMA page_count').fetchone()[0] == 0:
+      c.execute('PRAGMA auto_vacuum=INCREMENTAL')
     c.execute('PRAGMA journal_mode=WAL')
+    c.execute(f'PRAGMA journal_size_limit={WAL_JOURNAL_SIZE_LIMIT}')
     c.execute('PRAGMA foreign_keys=ON')
     c.execute('PRAGMA synchronous=NORMAL')
     c.execute('PRAGMA busy_timeout=5000')
@@ -316,6 +325,60 @@ class Database:
     if self._trace is not None:
       c.set_trace_callback(self._trace)
     return c
+
+  def maintain_sqlite(self, *, freelist_threshold=INCREMENTAL_VACUUM_THRESHOLD_PAGES,
+                      vacuum_pages=INCREMENTAL_VACUUM_STEP_PAGES):
+    """Bounded, non-blocking SQLite maintenance: incremental vacuum, PASSIVE WAL checkpoint, PRAGMA optimize.
+
+    Never runs full VACUUM and uses a scoped busy_timeout=0 so external writer contention returns
+    immediately instead of holding db.lock for seconds.
+    """
+    result = {
+      'auto_vacuum': 0,
+      'freelist_before': 0,
+      'pages_reclaimed': 0,
+      'wal_checkpoint': None,
+      'optimized': False,
+      'busy': False,
+    }
+    with self.lock:
+      c = self._write_conn
+      if c.in_transaction:
+        return result
+      prev_timeout = int(c.execute('PRAGMA busy_timeout').fetchone()[0])
+      c.execute('PRAGMA busy_timeout=0')
+      try:
+        auto_vacuum = int(c.execute('PRAGMA auto_vacuum').fetchone()[0])
+        freelist = int(c.execute('PRAGMA freelist_count').fetchone()[0])
+        result['auto_vacuum'] = auto_vacuum
+        result['freelist_before'] = freelist
+        if auto_vacuum == 2 and freelist > int(freelist_threshold) and int(vacuum_pages) > 0:
+          # Use executescript() (sqlite3_exec) instead of execute().fetchall(): SQLite's PRAGMA
+          # incremental_vacuum(N) yields SQLITE_ROW per page with column_count == 0, so Python 3.11+
+          # execute().fetchall() stops after 1 page.
+          c.executescript(f'PRAGMA incremental_vacuum({int(vacuum_pages)});')
+          freelist_after = int(c.execute('PRAGMA freelist_count').fetchone()[0])
+          result['pages_reclaimed'] = max(0, freelist - freelist_after)
+        if self._file_backed:
+          cp = c.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
+          result['wal_checkpoint'] = tuple(cp) if cp is not None else None
+        c.execute('PRAGMA optimize').fetchall()
+        result['optimized'] = True
+      except sqlite3.OperationalError as exc:
+        if c.in_transaction:
+          self._end_failed_tx()
+        msg = str(exc).lower()
+        if 'locked' in msg or 'busy' in msg:
+          result['busy'] = True
+        else:
+          raise
+      finally:
+        try:
+          if not self._write_conn.in_transaction:
+            self._write_conn.execute(f'PRAGMA busy_timeout={prev_timeout}')
+        except sqlite3.Error:
+          pass
+    return result
 
   def _end_failed_tx(self):
     """After a failed write, under db.lock: roll back (once more if that fails), and if the connection is still
@@ -988,6 +1051,12 @@ COMMIT;""")
       if v < 78:
         self._migrate_v78()
         v = 78
+      if v < 79:
+        self._migrate_v79()
+        v = 79
+      if v < 80:
+        self._migrate_v80()
+        v = 80
       if v == SCHEMA_VERSION:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='account_secret'").fetchone():
           log.warning(
@@ -1196,6 +1265,38 @@ COMMIT;""")
         self.conn.rollback()
       raise
 
+  def _migrate_v79(self):
+    """Rebuild the audit CHECK once. Keep its ids, high-water mark, indexes and triggers."""
+    schema = _schema_sql()
+    audit = schema[schema.index('CREATE TABLE IF NOT EXISTS screen_access_audit'):schema.index('-- Screen access v77 end')]
+    lease = schema.split('-- Screen lease v79 begin', 1)[1].split('-- Screen lease v79 end', 1)[0]
+    c = self.conn
+    try:
+      c.executescript("""BEGIN IMMEDIATE;
+        CREATE TEMP TABLE saved_screen_seq AS SELECT * FROM sqlite_sequence WHERE name='screen_access_audit';
+        CREATE TEMP TABLE saved_screen_audit AS SELECT * FROM screen_access_audit;
+        DROP TABLE screen_access_audit;
+        """ + audit + lease + """
+        INSERT INTO screen_access_audit SELECT * FROM saved_screen_audit;
+        UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM saved_screen_seq),0))
+          WHERE name='screen_access_audit';
+        -- Even an empty INSERT SELECT can create an AUTOINCREMENT row.
+        DELETE FROM sqlite_sequence WHERE name='screen_access_audit' AND seq=0
+          AND NOT EXISTS(SELECT 1 FROM saved_screen_seq);
+        DROP TABLE saved_screen_seq;
+        DROP TABLE saved_screen_audit;
+      """)
+      for table in ('screen_access_audit', 'screen_leases'):
+        if c.execute(f'PRAGMA foreign_key_check({table})').fetchone():
+          raise RuntimeError(f'screen migration failed foreign key check in {table}')
+      c.execute("UPDATE meta SET value='79' WHERE key='schema_version'")
+      c.execute('PRAGMA user_version=79')
+      c.commit()
+    except Exception:
+      if c.in_transaction:
+        c.rollback()
+      raise
+
   def _migrate_v78(self):
     """Task #556: public read-only widget shares, share-scoped media, and cookie signing secret."""
     ddl = _schema_sql().split('-- Widget public shares v78 begin', 1)[1].split('-- Widget public shares v78 end', 1)[0]
@@ -1237,14 +1338,26 @@ COMMIT;""")
       raise
 
   def _migrate_v76(self):
-    """Rebuild the two widened CHECK constraints without cascading into history."""
+    self._calendar_schema(76, 'important')
+
+  def _migrate_v80(self):
+    self._calendar_schema(80, 'critical')
+
+  def _calendar_schema(self, version, sentinel):
+    # Rebuild with the exact fresh DDL without cascading into parts, files or history.
     c = self.conn
-    ddl = _schema_sql().split('-- Calendar v76 begin', 1)[1].split('-- Calendar v76 end', 1)[0]
+    schema = _schema_sql()
+    ddl = schema.split('-- Calendar v76 begin', 1)[1].split('-- Calendar v76 end', 1)[0]
+    tables = ('calendar_entries', 'calendar_entry_history', 'calendar_entry_attachments')
+    if version == 76:
+      ddl = ddl.split('  -- Calendar v80 fields', 1)[0] + ddl.split('  -- End v80 fields\n', 1)[1]
+    else:
+      tables += ('calendar_reminders', 'calendar_reminder_deliveries')
     c.execute('PRAGMA foreign_keys=OFF')
     try:
       c.execute('BEGIN IMMEDIATE')
       columns = [r[1] for r in c.execute('PRAGMA table_info(calendar_entries)')]
-      if 'important' not in columns:
+      if sentinel not in columns:
         c.execute('CREATE TEMP TABLE cal_copy AS SELECT * FROM calendar_entries')
         seq = c.execute("SELECT seq FROM sqlite_sequence WHERE name='calendar_entries'").fetchone()
         c.execute('DROP TABLE calendar_entries')
@@ -1255,13 +1368,18 @@ COMMIT;""")
         c.execute('DROP TABLE cal_copy')
         if seq:
           c.execute("UPDATE sqlite_sequence SET seq=? WHERE name='calendar_entries'", (seq[0],))
+      if version == 80:
+        extra = schema.split('-- Calendar v80 begin', 1)[1].split('-- Calendar v80 end', 1)[0]
+        for stmt in extra.split(';'):
+          if stmt.strip():
+            c.execute(stmt)
       # Only the rebuilt table and its dependants belong to this migration.
       # Legacy task history can contain references to tasks that no longer exist.
-      for table in ('calendar_entries', 'calendar_entry_history', 'calendar_entry_attachments'):
+      for table in tables:
         if c.execute(f'PRAGMA foreign_key_check({table})').fetchone():
           raise RuntimeError(f'calendar migration failed foreign key check in {table}')
-      c.execute("UPDATE meta SET value='76' WHERE key='schema_version'")
-      c.execute('PRAGMA user_version=76')
+      c.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(version),))
+      c.execute(f'PRAGMA user_version={version}')
       c.commit()
     except Exception:
       c.rollback()
@@ -1893,6 +2011,48 @@ COMMIT;""")
   def _shares_write_conn(self, t):
     held = getattr(self.lock, 'held', None)     # a lock swapped in without held() keeps the old, locked reads
     return t.tx > 0 or held is None or held() or not self._file_backed
+
+  @contextmanager
+  def try_read_pool(self):
+    """Borrow a pooled read-only WAL snapshot without falling back to db.lock.
+
+    Yields None when all READ_POOL_MAX readers are occupied or the thread already holds a
+    write/lock context, so background scans never stall writers. For in-memory databases
+    (which have no separate read pool), yields the shared connection under db.lock.
+    """
+    t = self._state()
+    if not self._file_backed:
+      if t.reads:
+        yield t.reads[-1]
+        return
+      with self.lock:
+        t.reads.append(self._write_conn)
+        try:
+          yield self._write_conn
+        finally:
+          t.reads.pop()
+      return
+    if t.reads or self._shares_write_conn(t):
+      yield None
+      return
+    c = self._take_reader()
+    if c is None:
+      yield None
+      return
+    t.reads.append(c)
+    healthy = True
+    try:
+      c.execute('BEGIN')
+      try:
+        yield c
+      finally:
+        try:
+          c.execute('ROLLBACK')
+        except sqlite3.Error:
+          healthy = False
+    finally:
+      t.reads.pop()
+      self._give_reader(c, healthy)
 
   @contextmanager
   def read(self):

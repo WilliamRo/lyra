@@ -2,6 +2,7 @@
 
 1. At 1440 and 1920 px more than 7 tiles show, and at 1024 and 1280 px the count follows the free room, not a fixed cap.
    The bar never comes closer than 8 px to the last tab, never reaches Search, and leaves less than one tile unused.
+   Search and a strip beside the tabs are 180 px together (Task #561): what Search gives up stays free for an agent's capsule.
 2. Unread badges that grow, and any control placed between the tabs and the bar, shrink the bar at once. It grows back
    when they leave. Unread counts from 0 to 99 never move the icons or redraw them, and a press keeps its click even when
    the room changes under it.
@@ -28,7 +29,8 @@ ROW = """(() => { const q = (s) => document.querySelector(s), box = (n) => n.get
   const tabs = [...document.querySelectorAll('.tabs .tab')].filter((t) => box(t).width > 0);
   const guests = Math.max(...tabs.map((t) => box(t).right)), spare = q('#spare'), next = spare && box(spare).width ? spare : bar;
   const unread = box(q('#tab-unread')).width / k;
-  return { cells: cells.length, kept: unread ? Math.max(0, 24 - unread) : 30, tile: Math.round(box(cells[0]).width / k), more: !!bar.querySelector('[data-at-overflow]'),
+  const strip = innerWidth < 960 ? 0 : 180 - q('#qs-open').offsetWidth;
+  return { cells: cells.length, kept: unread ? Math.max(0, 24 - unread) : 30, strip, tile: Math.round(box(cells[0]).width / k), more: !!bar.querySelector('[data-at-overflow]'),
     left: (box(next).left - parseFloat(getComputedStyle(next).marginLeft) - guests) / k, beside: next === bar ? 0 : (box(bar).left - box(next).right) / k, right: (box(q('#qs-open')).left - box(bar).right) / k,
     sideways: document.documentElement.scrollWidth - innerWidth, clipped: q('.tabs').scrollWidth - q('.tabs').clientWidth }; })()"""
 
@@ -60,11 +62,11 @@ class Task444E2E(unittest.TestCase):
     self.fail(f'the row never settles: {last}')
 
   def fits(self, r, note=''):
-    self.assertGreaterEqual(r['left'], 8, (note, r))
+    self.assertGreaterEqual(r['left'] - r['strip'], 8, (note, r))
     self.assertGreaterEqual(min(r['right'], r['beside']), 0, (note, r))
     self.assertEqual((r['sideways'], r['clipped']), (0, 0), (note, r))
     if r['more']:                                              # something is hidden, so no whole tile may be left unused,
-      self.assertLess(r['left'], 8 + 8 + r['tile'] + r['kept'], (note, r))      # besides the room kept for a two-digit unread count
+      self.assertLess(r['left'] - r['strip'], 8 + 8 + r['tile'] + r['kept'], (note, r))      # besides the room kept for a two-digit unread count
 
   def test_01_the_bar_fills_the_room_at_every_desktop_width(self):
     self.pin(16)
@@ -234,8 +236,8 @@ class Task444E2E(unittest.TestCase):
     z.eval("__badge('tab-unread', '9999+'); true")                      # makes it measure again
     z.wait_for(f'document.querySelectorAll("#atrium-bar .atrium-cell").length < {flat["cells"]}', timeout=5)
     r = self.row(z)
-    self.assertGreaterEqual(r['left'], 8, r)
-    self.assertLess(r['left'], 8 + 8 + r['tile'] + r['kept'], r)
+    self.assertGreaterEqual(r['left'] - r['strip'], 8, r)
+    self.assertLess(r['left'] - r['strip'], 8 + 8 + r['tile'] + r['kept'], r)
     self._clean(z)
 
   def test_04_drag_across_the_wide_bar_and_a_bar_that_comes_back(self):

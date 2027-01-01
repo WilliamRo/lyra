@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+- **A picture of the window for an agent's look (Task #565, MCP 1.2.18).** With unified control on, `look`
+  takes `format: "image"` or `"both"` and brings a picture of the whole window, alone or as the last step of
+  a run. The page paints itself anew, with the chalk and the widgets, in the same coordinates as `draw`. Private
+  chats, decision cards, Guest widgets, locked entries, machine names and typed words are grey. The server
+  clears everything with an ID before it is painted, when it arrives and when it is handed over. The Owner
+  allows it in the same card as the window. A grant from before this release gives JSON only. At most 12 a
+  minute, in memory only. The new page files load with the first picture. An agent that opens a Calendar
+  entry on a phone no longer hears `view_not_found` when the day is drawn anew at that moment, and one that
+  opens a message of the chat on the screen now gets there when that chat stood at its end.
+
+- **Calendar (Task #568, schema 80, MCP 1.2.17).** Entries support three priority
+  levels, locations, creator details and timed errand deadlines. The Owner can
+  schedule a private reminder and toggle bilingual Chinese holiday and adjusted
+  workday labels. Existing entries keep their priorities and start with reminders Off.
+
+- **Screen interactions (Task #567, Wave A, MCP 1.2.16).** A fresh Owner approval
+  allows bounded window controls, allowlisted shortcuts and revision-checked staging
+  of option picks and Additional Notes. The Owner keeps final control of messages
+  and question decisions. Existing grants retain their original scope. Schema 79.
+
+- **Grouped chalk drawings (Task #566, MCP 1.2.15).** Draw steps share a group within a run.
+  Set `mark.group` to split or extend a drawing. Each draw returns `mark_id` and `group_id`.
+  Pass either ID to `clear_mark` to remove a stroke or the full drawing.
+
+- **Unified window control preview (Task #561, schema 79, MCP 1.2.14).** Adds a default-off
+  screen broker for Senators and Consuls. Discovery and execution use the same permission
+  checks. A bound window can recover its grant after reload or restart and must observe
+  again before taking action. Runs can guide the page through up to 20 typed steps.
+  Scene labels respect the agent's access. The Owner can share a selected region privately.
+  Private notices stay out of Work Inspector. The existing audit log keeps its send receipts. See the
+  [API guide](API.md) for the CLI, feature switch and offline rollback.
+- **One capsule, chalk and a pen on the page (Task #561, the page half).** With the same switch on, the
+  header shows one capsule: who controls this tab, for how long, Draw, Clear and Stop. An agent's marks
+  are hand-drawn chalk that stays on its place, fades while the page moves and never covers the header,
+  Stop, Send, a form or a decision card. The Owner can circle something, also with a finger, and ask the
+  agent about it: a picture of only that part and its words go out after the Owner's own press. What an
+  agent sets off in a widget is never saved, whatever the Owner presses there. The new page files load
+  at the first request, so the first load of the board stays as small as before.
+
 - **Public read-only widget shares (Task #556, schema 78).** Adds Owner-only management endpoints
   (`/api/v1/widgets/{mid}/shares`, `/api/v1/widget-shares`, rotate/expiry, explicit snapshot
   refresh, and instant revoke) and anonymous `/s/{slug}` public routes with zero-leak locked HTML,

@@ -11,7 +11,7 @@ import threading
 import time
 import unicodedata
 
-from . import drafts, read_scope
+from . import drafts, read_scope, screen_capture
 from .attachments import attachment_view, shell_attachment_limits
 from .break_in import STOP_NOTE, stopped_steps, with_carried
 from .db import dumps, loads
@@ -841,6 +841,8 @@ class MessagingMixin:
   def _is_hidden_quiet_action(self, c, m, viewer):
     if m is None or viewer is None:
       return False
+    if 'mode' in m.keys() and m['mode'] == 'screen_notice':
+      return True
     if m['message_kind'] == 'widget_action':
       return bool(self._hidden_quiet_ids(c, viewer, [m['id']]))
     if viewer['kind'] == 'guest':
@@ -861,6 +863,7 @@ class MessagingMixin:
   @staticmethod
   def _quiet_sql_for(viewer, alias='messages'):
     sql = (
+      f" AND {alias}.mode!='screen_notice'"
       f" AND NOT ({alias}.message_kind='widget_action' AND EXISTS ("
       'SELECT 1 FROM widget_actions wa JOIN widget_states ws ON ws.message_id=wa.widget_message_id '
       f'WHERE wa.action_message_id={alias}.id AND wa.quiet=1 '
@@ -965,7 +968,9 @@ class MessagingMixin:
           raise guest_not_found()
         if not orig:
           raise ApiError(404, 'no_message', 'unknown message')
-        if self._is_hidden_quiet_action(c, orig, sender):
+        # A connector may reply to its private turn. The quote stays hidden.
+        private_turn = orig['mode'] == 'screen_notice' and orig['recipient_id'] == sender['id']
+        if not private_turn and self._is_hidden_quiet_action(c, orig, sender):
           raise guest_not_found() if sender['kind'] == 'guest' else ApiError(404, 'no_message', 'unknown message')
       if conv is None:
         if orig is not None:
@@ -1560,13 +1565,17 @@ class MessagingMixin:
     now = self.now()
     emit = False
     with self.db.tx() as c:
-      m = c.execute('SELECT m.recipient_id, m.conversation_id, m.comment_thread_id, m.message_kind, '
+      m = c.execute('SELECT m.recipient_id, m.conversation_id, m.comment_thread_id, m.message_kind, m.mode, '
                     'p.kind AS sender_kind FROM messages m '
                     'JOIN principals p ON p.id=m.sender_id WHERE m.id=?', (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
       if not self._is_member(c, m['conversation_id'], actor['id']):
         raise ApiError(403, 'not_member', 'you are not in this conversation')
+      if m['mode'] == 'screen_notice':
+        if actor['id'] != m['recipient_id']:
+          raise ApiError(404, 'no_message', 'unknown message')
+        return {'ok': True, 'progress_audience': 'private'}
       has_deliv_tbl = c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? LIMIT 1', (mid,)).fetchone()
       if has_deliv_tbl:
         if not c.execute('SELECT 1 FROM message_deliveries WHERE message_id=? AND recipient_id=?',
@@ -1776,6 +1785,8 @@ class MessagingMixin:
         if reactor['kind'] == 'owner' and conv['kind'] == 'agent_agent':
           raise ApiError(403, 'read_only', 'agent-to-agent conversations are read-only for the owner')
         raise ApiError(403, 'not_member', 'you are not in this conversation')
+      if m['mode'] == 'screen_notice' and m['recipient_id'] == reactor['id']:
+        return {'ok': True, 'reactions': []}  # Legatus completed a private turn.
       if self._is_hidden_quiet_action(c, m, reactor):
         raise ApiError(404, 'no_message', 'unknown message')
       ev_extra = {}
@@ -1827,7 +1838,7 @@ class MessagingMixin:
     views = self.message_views([mid], c=c, viewer=viewer)
     return views[0] if views else None
 
-  def message_views(self, ids, c=None, viewer=None):
+  def message_views(self, ids, c=None, viewer=None, *, _claim_pid=None):
     """Views for a page of messages with a fixed number of batched queries.
 
     Every per-message part (deliveries, attachments, reactions, progress and the
@@ -1855,7 +1866,8 @@ class MessagingMixin:
       'LEFT JOIN screen_drafts sd ON sd.used_message_id = m.id '
       'LEFT JOIN principals da ON da.id = sd.author_id '
       'LEFT JOIN tasks tk ON tk.id = cv.task_id WHERE m.id IN ({marks})', ids)}
-    found = [i for i in ids if i in rows]
+    found = [i for i in ids if i in rows and
+             (rows[i]['mode'] != 'screen_notice' or rows[i]['recipient_id'] == _claim_pid)]
     if not found:
       return []
     delivs = {}
@@ -1884,7 +1896,7 @@ class MessagingMixin:
     reply_ids = [rows[i]['reply_to_id'] for i in found if rows[i]['reply_to_id']]
     quoted = {o['id']: o for o in batched(
       'SELECT m.id, m.conversation_id, m.body, p.display_name FROM messages m JOIN principals p '
-      'ON p.id = m.sender_id WHERE m.id IN ({marks})', reply_ids)} if reply_ids else {}
+      "ON p.id = m.sender_id WHERE m.mode!='screen_notice' AND m.id IN ({marks})", reply_ids)} if reply_ids else {}
     for hidden in self._hidden_quiet_ids(c, viewer, quoted):
       del quoted[hidden]
     empty = [o['id'] for o in quoted.values() if not o['body'].strip()]
@@ -2209,7 +2221,7 @@ class MessagingMixin:
         reads = {r['conversation_id']: r for r in self._batched(
           'SELECT cv.id AS conversation_id, COALESCE(r.last_read_message_id, 0) AS cursor, '
           '(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = cv.id '
-          "AND m.message_kind!='widget_action' AND m.comment_thread_id IS NULL "
+          "AND m.message_kind!='widget_action' AND m.mode!='screen_notice' AND m.comment_thread_id IS NULL "
           'AND m.id > COALESCE(r.last_read_message_id, 0) AND m.sender_id != ? '
           'AND NOT EXISTS (SELECT 1 FROM message_compact_meta cm '
           f'WHERE cm.message_id = m.id AND {unread_cm_cond})) AS unread, '
@@ -2223,7 +2235,7 @@ class MessagingMixin:
         reads = {r['conversation_id']: r for r in self._batched(
           'SELECT cv.id AS conversation_id, COALESCE(r.last_read_message_id, 0) AS cursor, '
           '(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = cv.id '
-          "AND m.message_kind!='widget_action' AND m.comment_thread_id IS NULL "
+          "AND m.message_kind!='widget_action' AND m.mode!='screen_notice' AND m.comment_thread_id IS NULL "
           'AND m.id > COALESCE(r.last_read_message_id, 0) AND m.sender_id != ?) AS unread, '
           '0 AS unread_quiet '
           'FROM conversations cv LEFT JOIN conversation_reads r '
@@ -3114,6 +3126,7 @@ class MessagingMixin:
                    'WHERE cm.conversation_id=m.conversation_id AND cm.principal_id=?)')
       args.append(viewer['id'])
 
+    where.append("m.mode!='screen_notice'")
     where.append(
       "NOT (m.message_kind='widget_action' AND EXISTS ("
       'SELECT 1 FROM widget_actions wa JOIN widget_states ws ON ws.message_id=wa.widget_message_id '
@@ -3211,7 +3224,7 @@ class MessagingMixin:
                     'ct.parent_message_id, cv.kind '
                     'FROM messages m '
                     'LEFT JOIN comment_threads ct ON ct.id=m.comment_thread_id '
-                    'JOIN conversations cv ON cv.id=m.conversation_id WHERE m.id=?', (int(mid),))
+                    "JOIN conversations cv ON cv.id=m.conversation_id WHERE m.id=? AND m.mode!='screen_notice'", (int(mid),))
     if not m:
       raise ApiError(404, 'no_message', 'unknown message')
     with self.db.read():
@@ -3235,7 +3248,8 @@ class MessagingMixin:
       conv = c.execute('SELECT id FROM conversations WHERE dm_pair_key=?', (key,)).fetchone()
     if not conv:
       return {'conversation_id': None, 'messages': []}
-    rows = self.db.all('SELECT id FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?',
+    rows = self.db.all("SELECT id FROM messages WHERE conversation_id=? AND mode!='screen_notice' "
+                       "ORDER BY id DESC LIMIT ?",
                        (conv['id'], min(int(limit), 200)))
     if rows:
       self.settle_mcp_deliveries(agent, conv['id'], rows[0]['id'])
@@ -3260,27 +3274,80 @@ class MessagingMixin:
     # A seat that reads is current, so a row the TTL failed while it was away settles with the waiting ones.
     # Only the TTL reason qualifies: a revoked recipient or exhausted attempts stays failed.
     direct = c.execute(
-      "SELECT id, delivered_at FROM messages WHERE conversation_id=? AND recipient_id=? AND id<=? "
+      "SELECT id, recipient_id, delivered_at FROM messages WHERE conversation_id=? AND recipient_id=? AND id<=? "
+      "AND mode!='screen_notice' "
       f"AND (state='waiting' OR (state='failed' AND {_TTL_FAILED_SQL.format(col='state_reason')})) "
       "AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=messages.id)", args,
     ).fetchall()
     group = c.execute(
-      "SELECT md.id, md.message_id FROM message_deliveries md JOIN messages m ON m.id=md.message_id "
+      "SELECT md.id, md.message_id, md.recipient_id FROM message_deliveries md JOIN messages m ON m.id=md.message_id "
       "WHERE m.conversation_id=? AND md.recipient_id=? AND md.message_id<=? "
       f"AND (md.state='waiting' OR (md.state='failed' AND {_TTL_FAILED_SQL.format(col='md.state_reason')}))", args,
     ).fetchall()
+    self._deliver_mcp_rows(c, direct, group, now, 'mcp_auto_settled')
+    return bool(direct or group)
+
+  def _deliver_mcp_rows(self, c, direct, group, now, reason):
+    # Selection differs for read receipts and archival. Both settle only the
+    # chosen recipients, including all their outstanding delivery attempts.
     for row in direct:
       delivered_at = row['delivered_at'] if row['delivered_at'] is not None else now
-      self._set_state(c, row['id'], 'delivered', 'mcp_auto_settled', delivered_at)
+      self._set_state(c, row['id'], 'delivered', reason, delivered_at)
     for row in group:
-      c.execute("UPDATE message_deliveries SET state='delivered', state_reason='mcp_auto_settled', "
+      c.execute("UPDATE message_deliveries SET state='delivered', state_reason=?, "
                 "delivered_at=COALESCE(delivered_at, ?), failed_at=NULL, lease_id=NULL, lease_until=NULL WHERE id=?",
-                (now, row['id']))
-      self._sync_group_message_state(c, row['message_id'], now)
+                (reason, now, row['id']))
+    for mid in dict.fromkeys(r['message_id'] for r in group):
+      self._sync_group_message_state(c, mid, now)
+    settled = ([(r['id'], r['recipient_id']) for r in direct] +
+               [(r['message_id'], r['recipient_id']) for r in group])
     c.executemany("UPDATE delivery_attempts SET outcome='delivered', outcome_at=? "
                   "WHERE message_id=? AND recipient_id=? AND outcome IS NULL",
-                  [(now, r['id'], pid) for r in direct] + [(now, r['message_id'], pid) for r in group])
-    return bool(direct or group)
+                  ((now, mid, pid) for mid, pid in settled))
+    # Close requests after the whole batch settles so only unread follow-ups can move up.
+    steer_status = 'applied' if reason == 'mcp_auto_settled' else 'expired'
+    for mid, pid in settled:
+      self._expire_open_steers_for_msg(c, mid, now, status=steer_status, reason=reason, recipient_id=pid)
+
+  def _archive_mcp_pending(self, c, now, pid=None):
+    # The sweep selects on-demand recipients first to use the recipient/state
+    # queue indexes. Owner Clear all validates its one seat in this transaction.
+    if pid is None:
+      scope = "recipient_id IN (SELECT principal_id FROM presence WHERE connector='mcp') AND created_at < ?"
+      args = (now - self.settings.mcp_waiting_ttl_sec, now)
+      reason = 'mcp_stale_archived'
+    else:
+      scope = 'recipient_id=?'
+      args = (pid, now)
+      reason = 'owner_cleared_mcp_pending'
+    eligible = scope + " AND state='waiting' AND (lease_until IS NULL OR lease_until < ?)"
+    direct = c.execute(
+      f"SELECT id, recipient_id, delivered_at FROM messages WHERE {eligible} "
+      "AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=messages.id)", args,
+    ).fetchall()
+    group = c.execute(
+      f"SELECT id, message_id, recipient_id FROM message_deliveries WHERE {eligible}", args,
+    ).fetchall()
+    if direct or group:
+      self._deliver_mcp_rows(c, direct, group, now, reason)
+      for recipient in sorted({row['recipient_id'] for row in direct} | {row['recipient_id'] for row in group}):
+        self.events.append(c, 'agent', id=recipient, action=reason)
+    return len(direct) + len(group)
+
+  def clear_mcp_pending(self, pid):
+    with self.db.tx() as c:
+      agent = c.execute("SELECT pr.connector FROM principals p LEFT JOIN presence pr ON pr.principal_id=p.id "
+                        "WHERE p.id=? AND p.kind='agent'", (pid,)).fetchone()
+      if not agent:
+        raise ApiError(404, 'no_principal', 'unknown agent')
+      if agent['connector'] != 'mcp':
+        raise ApiError(409, 'not_mcp_agent', 'Only on-demand MCP agents have a pending queue.')
+      cleared = self._archive_mcp_pending(c, self.now(), pid)
+    if cleared:
+      self.events.notify()
+    # All waiting items at this snapshot were cleared. Active leases and
+    # unconfirmed items are in the inspector's separate delivering list.
+    return {'ok': True, 'cleared': cleared, 'waiting_total': 0}
 
   def _set_state(self, c, mid, state, reason, now):
     pin_convs = self._pinned_convs(c, mid) if state == 'cancelled' else ()
@@ -3293,7 +3360,11 @@ class MessagingMixin:
     else:
       c.execute('UPDATE messages SET state=?, state_reason=?, lease_id=NULL, lease_until=NULL '
                 'WHERE id=?', (state, reason, mid))
-    m = c.execute('SELECT conversation_id, recipient_id, comment_thread_id FROM messages WHERE id=?', (mid,)).fetchone()
+    m = c.execute('SELECT conversation_id, recipient_id, comment_thread_id, mode FROM messages WHERE id=?', (mid,)).fetchone()
+    if m and m['mode'] == 'screen_notice':
+      # No public state event, even for an acknowledgement or delivery failure.
+      c.execute('DELETE FROM meta WHERE key=?', (f"screen_notice:{m['recipient_id']}:{mid}",))
+      return
     cmeta = self._comment_ev_meta(c, m['comment_thread_id']) if m else {}
     self.events.append(c, 'message_state', id=mid, state=state, reason=reason,
                        conversation_id=m['conversation_id'] if m else None,
@@ -3349,7 +3420,30 @@ class MessagingMixin:
       self._emit_unpins(c, mid, pin_convs)
       self._questions_on_cancel(c, mid)
 
+  def _queue_screen_notice(self, c, owner, *, to, body, now):
+    """A private claim, never a chat post. Keep only a bodyless transport ID for
+    normal lease/ack, ledger and reply handling. Public send cannot select this mode.
+    Do not fan out a message event, index a snippet, or enqueue a webhook.
+    """
+    recipient = self._principal(c, to)
+    if owner['kind'] != 'owner' or not recipient or not is_senator(recipient) or recipient['status'] != 'admitted':
+      raise ApiError(403, 'forbidden', 'Screen decision unavailable.')
+    conv = self._conversation_for(c, owner, recipient, now)
+    mid = c.execute("INSERT INTO messages(conversation_id,sender_id,recipient_id,body,mode,priority,state,created_at) "
+                    "VALUES(?,?,?,'','screen_notice',0,'waiting',?)", (conv['id'], owner['id'], to, now)).lastrowid
+    # Same transaction as the decision. Keep across restarts and expired claim
+    # retries, then erase on terminal state. Only _claim_candidate reads this key.
+    c.execute("INSERT INTO meta(key,value) VALUES(?,?)", (f'screen_notice:{to}:{mid}', body))
+    return mid
+
   def _skip_candidate(self, c, agent, cand, now, limit, wk_dirty=None):
+    if cand['mode'] == 'screen_notice':
+      pid, mid = agent['id'], cand['msg_id']
+      notice = c.execute("SELECT value FROM meta WHERE key=?", (f'screen_notice:{pid}:{mid}',)).fetchone()
+      if (not self.screen.enabled or not is_senator(self._principal(c, pid)) or not notice
+          or notice[0] == screen_capture.MARKER and not self.screen.pending_crop(c, now, pid, mid)):
+        self._set_state(c, mid, 'failed', 'screen decision unavailable', now)
+        return True
     if cand['is_deliv'] and cand['comment_thread_id'] is not None:
       conv = c.execute('SELECT * FROM conversations WHERE id=?', (cand['conversation_id'],)).fetchone()
       if not self._can_chat(c, conv['id'], agent) and not self._comment_participant(
@@ -3390,7 +3484,19 @@ class MessagingMixin:
                 (lease_id, until, cand['msg_id']))
       c.execute('INSERT INTO delivery_attempts(message_id, lease_id, claimed_at, lease_until, recipient_id) '
                 'VALUES (?, ?, ?, ?, ?)', (cand['msg_id'], lease_id, now, until, agent['id']))
-    view = self.message_view(cand['msg_id'], c=c, viewer=agent)
+    if cand['mode'] == 'screen_notice':
+      mid, pid = cand['msg_id'], agent['id']
+      view, = self.message_views([mid], c=c, viewer=agent, _claim_pid=pid)
+      body = c.execute('SELECT value FROM meta WHERE key=?', (f'screen_notice:{pid}:{mid}',)).fetchone()
+      if not body or view['sender']['kind'] != 'owner' or view['recipient']['id'] != pid:
+        raise ApiError(409, 'notice_unavailable', 'Screen decision unavailable.')
+      view.update(body=body[0], mode='queue')
+      if body[0] == screen_capture.MARKER:
+        crop = self.screen.crops[mid]  # validated by _skip_candidate under this same transaction
+        crop.claimed = True
+        view.update(body=crop.body(), attachments=[crop.attachment()])
+    else:
+      view = self.message_view(cand['msg_id'], c=c, viewer=agent)
     # Only the controller's actual claim gets the untrusted action data, never the public transcript.
     if view['message_kind'] == 'widget_action':
       arow = c.execute(
@@ -3440,7 +3546,8 @@ class MessagingMixin:
       return []
     batch = [head]
     steer_from = head['sender_id'] if head['mode'] == 'steer' and self._reads_together.get(pid) else None
-    if limit <= 1 or (int(head['priority']) > 0 and steer_from is None) or head['is_bot_wake'] or head['is_wakeup']:
+    if (limit <= 1 or (int(head['priority']) > 0 and steer_from is None) or
+        head['is_bot_wake'] or head['is_wakeup'] or head['mode'] == 'screen_notice'):
       return batch
     total_bytes = len((head['body'] or '').encode('utf-8'))
     head_tier = head['effective_tier']
@@ -3456,7 +3563,7 @@ class MessagingMixin:
        head['priority'], steer_from, steer_from, head['created_at'], head['created_at'], head['msg_id'], max(0, int(limit) - 1)),
     ).fetchall()
     for r in rows:
-      if (r['effective_tier'] != head_tier or r['message_kind'] != head_msg_kind
+      if (r['mode'] == 'screen_notice' or r['effective_tier'] != head_tier or r['message_kind'] != head_msg_kind
           or head_bot_wake or r['is_bot_wake'] or head_wakeup or r['is_wakeup']):
         break
       b = len((r['body'] or '').encode('utf-8'))
@@ -3492,7 +3599,8 @@ class MessagingMixin:
         if coalesce_conv:
           # Jump heads, bot wakes, and agent wakeups are always solo 1-item claims. Break-ins join only the same sender's break-ins.
           steer_from = head['sender_id'] if head['mode'] == 'steer' else None
-          if (int(head['priority']) == 0 or steer_from is not None) and not head['is_bot_wake'] and not head['is_wakeup']:
+          if ((int(head['priority']) == 0 or steer_from is not None) and not head['is_bot_wake']
+              and not head['is_wakeup'] and head['mode'] != 'screen_notice'):
             head_tier = head['effective_tier']
             head_msg_kind = head['message_kind']
             head_bot_wake = head['is_bot_wake']
@@ -3510,7 +3618,8 @@ class MessagingMixin:
                 break
               if self._skip_candidate(c, agent, cand, now, s.max_attempts, wk_dirty=wk_dirty):
                 continue
-              if (cand['effective_tier'] != head_tier or cand['message_kind'] != head_msg_kind
+              if (cand['mode'] == 'screen_notice' or cand['effective_tier'] != head_tier
+                  or cand['message_kind'] != head_msg_kind
                   or head_bot_wake or cand['is_bot_wake'] or head_wakeup or cand['is_wakeup']):
                 break
               cand_bytes = len((cand['body'] or '').encode('utf-8'))
@@ -3600,7 +3709,7 @@ class MessagingMixin:
     now = self.now()
     clean_reason = _clip_reason(reason) or 'cancelled by sender'
     with self.db.tx() as c:
-      m = c.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
+      m = c.execute("SELECT * FROM messages WHERE id=? AND mode!='screen_notice'", (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
       conv_row = c.execute('SELECT kind FROM conversations WHERE id=?', (m['conversation_id'],)).fetchone()
@@ -3655,7 +3764,7 @@ class MessagingMixin:
 
   def message_lifecycle(self, viewer, mid, include_all=False, *, is_admin=False):
     with self.db.read() as c:
-      m = c.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
+      m = c.execute("SELECT * FROM messages WHERE id=? AND mode!='screen_notice'", (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
       conv = c.execute('SELECT kind FROM conversations WHERE id=?', (m['conversation_id'],)).fetchone()
@@ -3744,6 +3853,8 @@ class MessagingMixin:
 
   def _maybe_start_thinking_in_tx(self, c, agent, m, is_deliv, now, *, read_with=()):
     """read_with: the other messages the agent reads in the same turn."""
+    if m['mode'] == 'screen_notice':
+      return
     pres_row = c.execute('SELECT connector FROM presence WHERE principal_id=?', (agent['id'],)).fetchone()
     if pres_row and pres_row['connector'] == 'mcp':
       return
@@ -3927,7 +4038,7 @@ class MessagingMixin:
     now = self.now()
     cap = max(0, int(self.settings.max_attempts) - 1)
     with self.db.tx() as c:
-      m = c.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
+      m = c.execute("SELECT * FROM messages WHERE id=? AND mode!='screen_notice'", (mid,)).fetchone()
       if not m:
         raise ApiError(404, 'no_message', 'unknown message')
       if m['message_kind'] == 'widget_action' and not (
@@ -3967,13 +4078,15 @@ class MessagingMixin:
     return {'ok': True}
 
   def sweep_messages(self, c, now):
-    """Expire undelivered messages after the TTL (D4); leases simply lapse."""
+    """Archive stale MCP deliveries and apply the failure TTL to other connectors."""
+    archived = self._archive_mcp_pending(c, now)
     ttl = self.settings.message_ttl_sec
     rows = c.execute(
       "SELECT id FROM messages m WHERE m.state='waiting' AND m.created_at < ? "
       'AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id) '
       # An on-demand MCP seat polls when it wakes, so a long wait is not a failure.
-      "AND NOT EXISTS (SELECT 1 FROM presence pr WHERE pr.principal_id=m.recipient_id AND pr.connector='mcp')",
+      "AND (m.mode='screen_notice' OR NOT EXISTS "
+      "(SELECT 1 FROM presence pr WHERE pr.principal_id=m.recipient_id AND pr.connector='mcp'))",
       (now - ttl,),
     ).fetchall()
     hours = ttl / 3600
@@ -4008,7 +4121,7 @@ class MessagingMixin:
                        (now,)).fetchone()[0]
     lapsed += c.execute("SELECT COUNT(*) FROM message_deliveries WHERE state='waiting' AND lease_until IS "
                         'NOT NULL AND lease_until < ?', (now,)).fetchone()[0]
-    return len(rows) + len(drows), lapsed
+    return archived + len(rows) + len(drows), lapsed
 
   def sweep_progress(self, c, now):
     """Close active progress rows when the target agent goes offline or exceeds progress_ttl_sec."""
@@ -4064,7 +4177,7 @@ class MessagingMixin:
     counts = {'waiting': 0, 'unconfirmed': 0}
     direct = self.db.all(
       'SELECT m.state, COUNT(*) AS n FROM messages m WHERE m.recipient_id=? '
-      "AND m.state IN ('waiting', 'unconfirmed') "
+      "AND m.mode!='screen_notice' AND m.state IN ('waiting', 'unconfirmed') "
       'AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id) '
       'GROUP BY m.state',
       (pid,),
@@ -4085,7 +4198,7 @@ class MessagingMixin:
     for rows in (
       self.db.all(
         'SELECT m.recipient_id, m.state, COUNT(*) AS n FROM messages m '
-        "WHERE m.state IN ('waiting', 'unconfirmed') "
+        "WHERE m.mode!='screen_notice' AND m.state IN ('waiting', 'unconfirmed') "
         'AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id=m.id) '
         'GROUP BY m.recipient_id, m.state'
       ),

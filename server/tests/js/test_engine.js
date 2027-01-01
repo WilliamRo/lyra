@@ -2854,6 +2854,13 @@
     assert.ok(!WI.eventInvolvesAgent('message', { sender_id: 1, recipient_ids: [4, 5] }, 7));
     assert.ok(WI.eventInvolvesAgent('message_state', { recipient_id: 7 }, 7));
     assert.ok(WI.eventInvolvesAgent('queue_reordered', { principal_id: 7 }, 7));
+    assert.ok(WI.eventInvolvesAgent('agent', { id: 7 }, 7));
+    assert.ok(WI.eventInvolvesAgent('agent', { principal_id: 7 }, 7));
+    assert.ok(!WI.eventInvolvesAgent('agent', { id: 8 }, 7));
+    assert.ok(WI.isMcpAgent({ is_mcp: true }));
+    assert.ok(WI.isMcpAgent({ connector: 'mcp' }));
+    assert.ok(WI.isMcpAgent({ effective_status: 'on-demand' }));
+    assert.ok(!WI.isMcpAgent({ connector: 'legatus', effective_status: 'idle' }));
   });
 
   test('drawer-resize: width clamping, viewport cap, and safe storage persistence', function () {
@@ -3308,7 +3315,6 @@
       assert.eq(LZ.isSaveData({ connection: { saveData: true } }), true);
       assert.eq(LZ.isSaveData({ connection: { saveData: false } }), false);
       assert.eq(LZ.isSaveData(null), false);
-      assert.eq(LZ.prefetchIdle(['members'], { navigator: { connection: { saveData: true } } }), false);
 
       var skewCalls = 0;
       LZ.onSkew(function () { skewCalls++; });

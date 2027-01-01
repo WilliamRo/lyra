@@ -132,11 +132,11 @@ class WorkInspectorMixin:
       """SELECT mid, conversation_id, at FROM (
            SELECT m.id AS mid, m.conversation_id, m.created_at AS at
            FROM messages m
-           WHERE m.sender_id = ?
+           WHERE m.mode!='screen_notice' AND m.sender_id = ?
            UNION ALL
            SELECT m.id AS mid, m.conversation_id, m.delivered_at AS at
            FROM messages m
-           WHERE m.recipient_id = ? AND m.delivered_at IS NOT NULL
+           WHERE m.mode!='screen_notice' AND m.recipient_id = ? AND m.delivered_at IS NOT NULL
              AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id = m.id)
            UNION ALL
            SELECT md.message_id AS mid, m.conversation_id, md.delivered_at AS at
@@ -182,6 +182,8 @@ class WorkInspectorMixin:
         'last_activity_at, turn_started_at FROM presence WHERE principal_id=?',
         (pid,),
       ).fetchone()
+      connector = pr_row['connector'] if pr_row else None
+      is_mcp = connector == 'mcp'
       last_act = pr_row['last_activity_at'] if pr_row else None
       st_json = loads(pr_row['status'], {}) if pr_row else {}
       pres_caps = loads(pr_row['capabilities'], {}) if pr_row else {}
@@ -196,7 +198,7 @@ class WorkInspectorMixin:
                m.sender_id, m.mode, m.priority, m.attempts, m.created_at, m.body,
                m.state, m.lease_until
         FROM messages m
-        WHERE m.recipient_id = ?
+        WHERE m.mode!='screen_notice' AND m.recipient_id = ?
           AND m.state = 'waiting'
           AND (m.lease_until IS NULL OR m.lease_until < ?)
           AND m.attempts < ?
@@ -228,7 +230,7 @@ class WorkInspectorMixin:
                m.sender_id, m.mode, m.priority, m.attempts, m.created_at, m.body,
                m.state, m.lease_until
         FROM messages m
-        WHERE m.recipient_id = ?
+        WHERE m.mode!='screen_notice' AND m.recipient_id = ?
           AND ((m.state = 'waiting' AND m.lease_until IS NOT NULL AND m.lease_until >= ?)
                OR m.state = 'unconfirmed')
           AND NOT EXISTS (SELECT 1 FROM message_deliveries md WHERE md.message_id = m.id)
@@ -267,7 +269,8 @@ class WorkInspectorMixin:
         active_mid = verified_active_mid
       if active_mid is not None:
         now_msg = c.execute(
-          'SELECT id, conversation_id, sender_id, body, mode, created_at, delivered_at FROM messages WHERE id=?',
+          "SELECT id, conversation_id, sender_id, body, mode, created_at, delivered_at FROM messages "
+          "WHERE id=? AND mode!='screen_notice'",
           (active_mid,),
         ).fetchone()
         if now_msg:
@@ -505,6 +508,9 @@ class WorkInspectorMixin:
           'id': p['id'],
           'handle': p['handle'],
           'display_name': p['display_name'],
+          'connector': connector,
+          'is_mcp': is_mcp,
+          'last_activity_at': last_act,
           'effective_status': eff,
           'online': bool(pres['online']),
           'hold': p['hold_since'] is not None,
@@ -522,6 +528,7 @@ class WorkInspectorMixin:
         'next_batch': next_batch,
         'steer_events': steer_events,
         'capabilities': {
+          'can_clear_pending': is_mcp,
           'can_front': False,
           'can_priority': False,
           'can_cancel': False,

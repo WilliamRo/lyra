@@ -531,10 +531,6 @@
       return true;
     }
 
-    function promoteAgent(agentId, convId) {
-      return replace({ type: 'agent', id: agentId }, { type: 'conv', id: convId });
-    }
-
     function promoteHuman(humanId, convId) {
       return replace({ type: 'human', id: humanId }, { type: 'conv', id: convId });
     }
@@ -569,7 +565,6 @@
       close: close,
       closeOthers: closeOthers,
       replace: replace,
-      promoteAgent: promoteAgent,
       promoteHuman: promoteHuman,
       prune: prune,
       reload: reload,

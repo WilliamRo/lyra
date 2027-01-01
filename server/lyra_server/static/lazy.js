@@ -7,16 +7,16 @@
   /* LYRA_ASSET_VERSIONS_START */
   var VERSIONS = {
     "agent-details.css": "72434125",
-    "agent-details.js": "79d8c1b6",
+    "agent-details.js": "498859e4",
     "agent-memory.css": "77fedcaa",
     "agent-memory.js": "268cc770",
-    "agent-menu.js": "f8aaed63",
+    "agent-menu.js": "c45f5798",
     "alert-dialog.js": "dcfc7da9",
-    "app.css": "b539176b",
-    "app.js": "55e3ad75",
+    "app.css": "9174482f",
+    "app.js": "fce74a54",
     "atrium-runway.js": "4353c9c3",
-    "atrium.css": "e93d4ea7",
-    "atrium.js": "ffc2edd4",
+    "atrium.css": "607d1319",
+    "atrium.js": "99bf0302",
     "attachments.css": "9bc84b56",
     "attachments.js": "32ac1beb",
     "avatar-editor.css": "99322f61",
@@ -24,11 +24,11 @@
     "avatar.css": "dc1b801d",
     "avatar.js": "90051284",
     "board-extra.js": "de033898",
-    "board.js": "339b7de0",
+    "board.js": "d3ebd2d0",
     "brand.js": "fdcb0168",
-    "calendar.css": "b2f0afd6",
-    "calendar.js": "3eca3c75",
-    "chat-menus.js": "15253ea0",
+    "calendar.css": "7939c243",
+    "calendar.js": "4e942d38",
+    "chat-menus.js": "27458066",
     "chat-swipe.css": "e4d32cdb",
     "chat-swipe.js": "617f176b",
     "chat-tabs-drag.js": "885abe7f",
@@ -59,13 +59,13 @@
     "hooks-admin.js": "2c9696f9",
     "imgpop.css": "4a10a64c",
     "imgpop.js": "f78b29dc",
-    "lazy-hosts.js": "f2951ede",
+    "lazy-hosts.js": "5d233a89",
     "lifecycle.css": "9e511fdd",
     "lifecycle.js": "452c6988",
     "logo-fullscreen.js": "f6f2a83e",
     "longpress.js": "e36b67c0",
     "markdown.css": "ec7bbcdd",
-    "markdown.js": "0fe5b98b",
+    "markdown.js": "411875cf",
     "members.css": "b1a8e437",
     "members.js": "429ac23e",
     "memory-citations.js": "1d7ceb65",
@@ -78,25 +78,34 @@
     "pins.js": "011c3f21",
     "projects-ui.css": "8d888afd",
     "projects-ui.js": "f7786e4f",
-    "provider-roster.css": "92031f28",
-    "provider-roster.js": "9484ae01",
+    "provider-roster.css": "c2b8975b",
+    "provider-roster.js": "91320299",
     "quick-choices.css": "028eb126",
     "quick-choices.js": "c9907fe9",
-    "quick-refs.js": "f900161c",
+    "quick-refs.js": "78bc7ec4",
     "quick-switcher.css": "573b16fe",
     "quick-switcher.js": "6aa5dcdb",
     "reaction-picker.css": "e7874ccd",
     "reaction-picker.js": "2a233820",
     "reactions.css": "45e891cc",
     "reactions.js": "605a66ed",
-    "recent-views.js": "447f96e6",
+    "recent-views.js": "8b4f83c1",
     "ref-tips.js": "83e4e7c1",
     "roster-reorder.css": "55b77fd5",
     "roster-reorder.js": "5362b6ab",
-    "screen-composer.js": "37159d43",
-    "screen-control.css": "63bd2b00",
-    "screen-control.js": "3ba06116",
-    "screen-start.js": "823bb855",
+    "screen-capsule.js": "a2d2f51e",
+    "screen-chalk.js": "b7c964b0",
+    "screen-composer.js": "05b41c80",
+    "screen-control.css": "dbdaf315",
+    "screen-control.js": "7b2822b0",
+    "screen-interact.js": "4b3b4d86",
+    "screen-live.js": "fff0de38",
+    "screen-nav.js": "a5516298",
+    "screen-paint.js": "c6fbe20b",
+    "screen-pen.js": "e73d0c91",
+    "screen-scene.js": "e4362a53",
+    "screen-start.js": "dc889d46",
+    "screen-view.js": "8e2de932",
     "scroll-spy.js": "1151f4cb",
     "select.js": "9e5ccc42",
     "senate-panel.js": "ecaf72f1",
@@ -123,7 +132,7 @@
     "thread-nav.js": "a07caade",
     "thread-search.css": "adc7d5a4",
     "thread-search.js": "d972dca1",
-    "tooltip.js": "cc1ede96",
+    "tooltip.js": "a7c1c7c0",
     "touch-selection.js": "b4d32d35",
     "vendor/h5wasm/h5wasm.js": "e47ea4b0",
     "vendor/katex/katex.min.css": "717bc9ae",
@@ -133,7 +142,7 @@
     "wakeups-modal.css": "1d0ddf0b",
     "wakeups-modal.js": "0a7909fb",
     "webapp.css": "433d1a93",
-    "webapp.js": "840d32ff",
+    "webapp.js": "5afa8335",
     "widget-editor.js": "84864bac",
     "widget-files.js": "d5dc9863",
     "widget-hdf5-worker.js": "8d57f9b9",
@@ -146,17 +155,16 @@
     "widget-share.css": "f81d86c1",
     "widget-share.js": "5cfa5b09",
     "widgets.css": "02e23c68",
-    "widgets.js": "b119ab69",
-    "work-inspector.css": "4670a4c9",
-    "work-inspector.js": "492d1d37",
+    "widgets.js": "8608f822",
+    "work-inspector.css": "12dc6131",
+    "work-inspector.js": "2bb71308",
     "work-pop.css": "87a1bf4d",
     "work-pop.js": "1143fc0f",
     "worldmap.js": "50f87631"
   };
   /* LYRA_ASSET_VERSIONS_END */
 
-  // Task #478. Fetch needs and bundle scripts together, execute shared dependencies first.
-  // An explicit needs list (even empty) opts into per-bundle order. Others retain page-wide script order.
+  // Scripts are fetched together, needs run first. A needs list (even empty) means order per bundle, none page-wide.
   var BUNDLES = {
     'chat-menus': {
       css: [],
@@ -419,11 +427,43 @@
     },
     'screen-control': {
       css: ['screen-control.css'],
-      js: ['screen-composer.js', 'screen-control.js'],
+      needs: ['screen-nav.js', 'screen-composer.js'],
+      js: ['screen-control.js'],
       check: function () { return !!root.LyraScreen && loadedCss['screen-control.css']; },
+    },
+    'screen-live': {
+      css: ['screen-control.css'],
+      needs: ['screen-nav.js', 'screen-composer.js', 'screen-capsule.js'],
+      js: ['screen-live.js'],
+      check: function () { return !!root.LyraScreen && loadedCss['screen-control.css']; },
+    },
+    'screen-pen': {
+      css: [],
+      needs: ['screen-paint.js'],
+      js: ['screen-pen.js'],
+      check: function () { return !!root.LyraScreenPen && !!root.LyraScreenPaint; },
+    },
+    'screen-view': {
+      css: [],
+      needs: ['screen-paint.js'],
+      js: ['screen-view.js'],
+      check: function () { return !!root.LyraScreenView && !!root.LyraScreenPaint; },
+    },
+    'screen-draw': {
+      css: [],
+      needs: ['screen-scene.js'],
+      js: ['screen-chalk.js'],
+      check: function () { return !!root.LyraScreenChalk; },
+    },
+    'screen-interact': {
+      css: ['screen-control.css'],
+      needs: ['screen-scene.js'],
+      js: ['screen-interact.js'],
+      check: function () { return !!root.LyraScreenInteract && loadedCss['screen-control.css']; },
     },
     'calendar': {
       css: ['calendar.css'],
+      needs: ['select.js'],
       js: ['calendar.js'],
       check: function () { return !!root.LyraCalendar && loadedCss['calendar.css']; },
     },
@@ -916,29 +956,6 @@
     return typeof bundle.check === 'function' && !!bundle.check();
   }
 
-  function prefetchIdle(names, opts) {
-    var list = Array.isArray(names) ? names.slice() : IDLE_PREFETCH.slice();
-    if (!list.length || skewed || isSaveData(opts && opts.navigator)) return false;
-    var run = function () {
-      if (skewed || isSaveData(opts && opts.navigator)) return;
-      var chain = Promise.resolve();
-      list.forEach(function (name) {
-        chain = chain.then(function () {
-          if (skewed) return;
-          return load(name, opts).catch(function () { /* silent background prefetch */ });
-        });
-      });
-    };
-    if (typeof root.requestIdleCallback === 'function') {
-      root.requestIdleCallback(run, { timeout: 2500 });
-    } else if (typeof root.setTimeout === 'function') {
-      root.setTimeout(run, 1200);
-    } else {
-      run();
-    }
-    return true;
-  }
-
   function resetState() {
     inflightCss = {};
     inflightJs = {};
@@ -966,7 +983,6 @@
     isLoaded: isLoaded,
     load: load,
     loadCss: function (rel, opts) { return loadStyle(rel, opts && opts.document ? opts.document : root.document, opts); },
-    prefetchIdle: prefetchIdle,
     _resetForTest: resetState,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -25,7 +25,8 @@ Set `LYRA_*` environment variables or put the same keys (lowercase, without the 
 | `LYRA_HSTS_MAX_AGE` | `31536000` | Host-scoped `Strict-Transport-Security: max-age=...` emitted only on verified HTTPS non-loopback hostname responses; `0` disables. |
 | `LYRA_ALLOW_PLAINTEXT_BIND` | `0` | Only for a private container network where TLS terminates at a proxy; never between machines. |
 | `LYRA_CHECKIN_INTERVAL_SEC`, `LYRA_CHECKIN_TTL_SEC` | `15`, `45` | Presence. |
-| `LYRA_MESSAGE_TTL_SEC` | `86400` | Undelivered messages fail after 24 hours. |
+| `LYRA_MESSAGE_TTL_SEC` | `86400` | Undelivered messages for non-MCP connectors fail after this interval. |
+| `LYRA_MCP_WAITING_TTL_SEC` | `86400` | Positive seconds. Remote MCP deliveries older than this interval without an active lease settle as delivered (`mcp_stale_archived`). This includes fired reminders. |
 | `LYRA_INVITE_TTL_SEC` | `86400` | One-time invites expire after 24 hours. |
 | `LYRA_MAX_LARGE_FILE_BYTES` | `2147483648` | Largest file the Owner and agents can send; `0` turns large files off. |
 | `LYRA_UPLOAD_TTL_SEC` | `7200` | An upload nobody continues for this long is dropped. |

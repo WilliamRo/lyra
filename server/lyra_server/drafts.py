@@ -152,11 +152,14 @@ def propose(app, actor, args):
         outcome = 'replaced' if old else 'created'
       _audit(c, actor, cid, draft_id, now, outcome)
       app.events.append(c, 'screen_draft', conversation_id=cid)
+      # A later look or hand-over cannot retroactively authorize placement.
+      placement = app.screen.placement_key(actor['id'])
   if not error or retired:
     app.events.notify()
   if error:
     raise error
-  app.screen.proposal(actor['id'], cid, draft_id, version)
+  if placement is not None:
+    app.screen.proposal(actor['id'], cid, draft_id, version, placement)
   return {'id': draft_id, 'conversation_id': cid, 'version': version, 'expires_at': now + TTL}
 
 

@@ -56,6 +56,7 @@ BOT_WAKE_REASONS = frozenset(('your_turn', 'input_needed', 'state_changed'))
 BOT_DEFAULT_TTL = 4 * 3600
 BOT_AGENT_MAX_TTL = 24 * 3600
 BOT_OWNER_MAX_TTL = 7 * DAY
+BOT_REPLAY_SCAN_WINDOW = 2000
 BOT_MIN_TTL = 60
 BOT_OFFLINE_SECONDS = 60.0
 WIDGET_PUBLIC_UNAVAILABLE = 'Widget state is not available.'
@@ -365,6 +366,7 @@ class WidgetsMixin:
       max_failures=WIDGET_RENAME_RATE_PER_MIN, window_sec=60, clock=self.now,
     )
     self._widget_bot_stopping = False
+    self._bot_replay_scan_after_id = 0
 
   def _widget_bot_notify(self):
     with self._widget_bot_lock:
@@ -3246,6 +3248,8 @@ class WidgetsMixin:
         detail = json.loads(prev_ev['detail_json'])
         if detail.get('request_hash') != req_hash:
           raise ApiError(409, 'idempotency_key_conflict', 'idempotency_key reused with different payload')
+        if 'response' not in detail:
+          raise ApiError(409, 'idempotency_key_expired', 'idempotency_key replay window has expired')
         return detail['response']
     scope_reqs = (
       (('public', 'title', 'summary'), 'write_public'),
@@ -3276,6 +3280,8 @@ class WidgetsMixin:
           detail = json.loads(prev_ev['detail_json'])
           if detail.get('request_hash') != req_hash:
             raise ApiError(409, 'idempotency_key_conflict', 'idempotency_key reused with different payload')
+          if 'response' not in detail:
+            raise ApiError(409, 'idempotency_key_expired', 'idempotency_key replay window has expired')
           return detail['response']
       cur_bot, w, newly_revoked = self._check_bot_live_in_tx(c, bot['id'], mid, now)
       if cur_bot is None:
@@ -3387,16 +3393,18 @@ class WidgetsMixin:
         )
         if 'public' in data and len(public.encode('utf-8')) <= 16384:
           event['public'] = json.loads(public)
+        initial_detail = json.dumps({'rev': rev}) if idem_key is None else '{}'
         ev_cur = c.execute(
           'INSERT INTO widget_bot_events(widget_message_id,bot_token_id,bot_label,event_kind,'
           'idempotency_key,detail_json,created_at) VALUES(?,?,?,?,?,?,?)',
-          (mid, cur_bot['id'], cur_bot['label'], 'patch', idem_key, '{}', now),
+          (mid, cur_bot['id'], cur_bot['label'], 'patch', idem_key, initial_detail, now),
         )
         event['bot_event_seq'] = int(ev_cur.lastrowid)
-        c.execute(
-          'UPDATE widget_bot_events SET detail_json=? WHERE id=?',
-          (json.dumps({'rev': rev, 'request_hash': req_hash, 'response': event}), ev_cur.lastrowid),
-        )
+        if idem_key is not None:
+          c.execute(
+            'UPDATE widget_bot_events SET detail_json=? WHERE id=?',
+            (json.dumps({'rev': rev, 'request_hash': req_hash, 'response': event}), ev_cur.lastrowid),
+          )
         self.events.append(c, 'widget', **event)
     if dead:
       if newly_revoked:
@@ -3763,6 +3771,93 @@ class WidgetsMixin:
       self._widget_bot_notify()
     if delivered:
       self.delivery_cv_notify()
+
+  def prune_stale_bot_event_replays(self, now=None, *, limit=1000, scan_limit=BOT_REPLAY_SCAN_WINDOW, conn=None):
+    """Strip stale cached 'response' payloads from widget_bot_events(event_kind='patch') in bounded batches.
+
+    Keeps row ids intact so MAX(id) (bot_event_seq) never regresses, preserves active idempotency_key replays
+    for live tokens within BOT_OWNER_MAX_TTL, and never touches non-patch event kinds ('wake', 'action_provenance', etc.).
+    Scans at most `scan_limit` rows per pass via PK range on a pooled read-only connection, skipping immediately
+    without touching db.lock if all read-pool connections are occupied.
+    """
+    now = self.now() if now is None else now
+    cutoff = now - BOT_OWNER_MAX_TTL
+    limit = max(1, int(limit))
+    scan_limit = max(limit, int(scan_limit))
+    window_sql = (
+      'SELECT MAX(id) AS last_id, COUNT(*) AS n '
+      'FROM (SELECT id FROM widget_bot_events WHERE id > ? ORDER BY id ASC LIMIT ?)'
+    )
+    select_sql = (
+      'SELECT e.id, e.idempotency_key, e.detail_json '
+      'FROM widget_bot_events e '
+      'LEFT JOIN widget_bot_tokens t ON t.id = e.bot_token_id '
+      'WHERE e.id > ? AND e.id <= ? '
+      "  AND e.event_kind = 'patch' "
+      "  AND instr(e.detail_json, '\"response\":') > 0 "
+      '  AND (e.idempotency_key IS NULL OR t.id IS NULL OR t.revoked_at IS NOT NULL '
+      '       OR t.expires_at <= ? OR e.created_at < ?) '
+      'ORDER BY e.id ASC LIMIT ?'
+    )
+
+    def _scan(rc):
+      after_id = int(getattr(self, '_bot_replay_scan_after_id', 0) or 0)
+      win = rc.execute(window_sql, (after_id, scan_limit)).fetchone()
+      scanned = int(win['n'] or 0) if win is not None else 0
+      if scanned == 0 and after_id > 0:
+        after_id = 0
+        win = rc.execute(window_sql, (0, scan_limit)).fetchone()
+        scanned = int(win['n'] or 0) if win is not None else 0
+      if scanned == 0:
+        self._bot_replay_scan_after_id = 0
+        return []
+      end_id = int(win['last_id'])
+      found = rc.execute(select_sql, (after_id, end_id, now, cutoff, limit)).fetchall()
+      if len(found) >= limit:
+        self._bot_replay_scan_after_id = int(found[-1]['id'])
+      elif scanned < scan_limit:
+        self._bot_replay_scan_after_id = 0
+      else:
+        self._bot_replay_scan_after_id = end_id
+      return found
+
+    if conn is not None:
+      rows = _scan(conn)
+    else:
+      with self.db.try_read_pool() as rc:
+        if rc is None:
+          return 0
+        rows = _scan(rc)
+    if not rows:
+      return 0
+    updates = []
+    for row in rows:
+      try:
+        detail = json.loads(row['detail_json'])
+      except (TypeError, ValueError):
+        continue
+      if not isinstance(detail, dict) or 'response' not in detail:
+        continue
+      compact = {}
+      if 'rev' in detail:
+        compact['rev'] = detail['rev']
+      if row['idempotency_key'] is not None:
+        if 'request_hash' in detail:
+          compact['request_hash'] = detail['request_hash']
+        compact['replay_pruned'] = True
+      updates.append((json.dumps(compact), int(row['id'])))
+    if not updates:
+      return 0
+    update_sql = (
+      'UPDATE widget_bot_events SET detail_json=? '
+      "WHERE id=? AND event_kind='patch' AND instr(detail_json, '\"response\":') > 0"
+    )
+    if conn is not None:
+      return conn.executemany(update_sql, updates).rowcount
+    if getattr(self, '_stop', None) is not None and self._stop.is_set():
+      return 0
+    with self.db.tx() as c:
+      return c.executemany(update_sql, updates).rowcount
 
   # --- Task #381: curated unique widget names, conv list & Ctrl+K search ---
 

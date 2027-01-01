@@ -106,7 +106,7 @@ class Task422Phase1UnitTests(unittest.TestCase):
   """Fast non-browser tests for CSP/schema locks, lazy registration, bridge() & widget-files.js."""
 
   def test_csps_schema_and_frame_shell_unchanged(self):
-    self.assertEqual(lyra_db.SCHEMA_VERSION, 78)
+    self.assertEqual(lyra_db.SCHEMA_VERSION, 80)
     self.assertIn("worker-src 'none'", web.WIDGET_FRAME_CSP)
     self.assertIn("connect-src 'none'", web.WIDGET_FRAME_CSP)
     self.assertNotIn('wasm-unsafe-eval', web.WIDGET_FRAME_CSP)
@@ -136,7 +136,7 @@ class Task422Phase1UnitTests(unittest.TestCase):
     node_code = r"""
 const assert = require('assert');
 const vm = require('vm');
-const bridgeSrc = process.argv[1];
+const bridgeSrc = require('fs').readFileSync(0, 'utf8');  // an argument holds 128 KiB at most on Linux
 
 function bootBridge(feat) {
   const winListeners = new Map();
@@ -312,7 +312,7 @@ function bootBridge(feat) {
   console.log('BRIDGE_FILES_UNIT_OK');
 })().catch((e) => { console.error(e); process.exit(1); });
 """
-    res = subprocess.run(['node', '-e', node_code, bridge_src], capture_output=True, text=True, check=True)
+    res = subprocess.run(['node', '-e', node_code], input=bridge_src, capture_output=True, text=True, check=True)
     self.assertIn('BRIDGE_FILES_UNIT_OK', res.stdout)
 
   @unittest.skipUnless(shutil.which('node'), 'node is required for Node VM unit tests')

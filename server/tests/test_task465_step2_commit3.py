@@ -110,7 +110,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
         snap = Path(res['backup'])
 
         # 1) Release check DB_PROBE must PASS on ALL 30 combinations!
-        ok, summary, reason = _run_probe(snap, 78, src_dir / 'avatars')
+        ok, summary, reason = _run_probe(snap, 80, src_dir / 'avatars')
         self.assertTrue(ok, (rstate, disk_state, has_bk, summary, reason))
 
         # Verify expected bucket!
@@ -195,7 +195,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
 
         res = backup.backup(src_dir / 'lyra.db')
         snap = Path(res['backup'])
-        ok, summary, reason = _run_probe(snap, 78, src_dir / 'avatars')
+        ok, summary, reason = _run_probe(snap, 80, src_dir / 'avatars')
         self.assertTrue(ok, (rstate, d1, d2, has_bk, summary, reason))
         backup.restore(snap, dst_dir / 'lyra.db')
         # If EITHER attachment had a good live copy, BOTH restored cards MUST have intact local files!
@@ -338,7 +338,7 @@ class BackupMatrixAndRestoreTests(unittest.TestCase):
       with mock.patch.object(backup, '_snapshot', unlink_during_backup):
         res = backup.backup(src_dir / 'lyra.db')
       snap = Path(res['backup'])
-      ok, summary, reason = _run_probe(snap, 78, src_dir / 'avatars')
+      ok, summary, reason = _run_probe(snap, 80, src_dir / 'avatars')
       self.assertTrue(ok, (summary, reason))
       self.assertEqual(res['external_files'], 2)
       self.assertEqual(res['missing_files'], [])

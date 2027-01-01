@@ -150,6 +150,7 @@
     const elClassList = (desc(Element.prototype, 'classList') || {}).get;
     const docHidden = (desc(Document.prototype, 'hidden') || {}).get;
     const evPrevented = desc(Event.prototype, 'defaultPrevented').get;
+    const evInit = Event.prototype.initEvent, evNew = Document.prototype.createEvent, dispatch = EventTarget.prototype.dispatchEvent;
     const post = MessagePort.prototype.postMessage, start = MessagePort.prototype.start;
     const up = window.parent, upPost = up.postMessage.bind(up);
     const ua = navigator.userActivation || null;
@@ -177,8 +178,9 @@
     const elClosest = Element.prototype.closest;
     const docQuery = Document.prototype.querySelector;
     const docQueryAll = Document.prototype.querySelectorAll;
+    const docById = Document.prototype.getElementById, nodeHas = Node.prototype.contains;
     const getCS = typeof window.getComputedStyle === 'function' ? window.getComputedStyle.bind(window) : null;
-    const elRects = Element.prototype.getClientRects;
+    const elRects = Element.prototype.getClientRects, elRect = Element.prototype.getBoundingClientRect;
     const elGetAttr = Element.prototype.getAttribute;
     const elMatches = Element.prototype.matches;
     const docCreateEl = Document.prototype.createElement;
@@ -818,7 +820,7 @@
     const MEDIA_MAX_ENTRIES = 32, MEDIA_MAX_BYTES = 32 * 1024 * 1024, MEDIA_MAX_ITEM_BYTES = 10 * 1024 * 1024;
     const nav = navigator;
     const isMac = /mac|iphone|ipad|ipod/i.test((nav.userAgentData && nav.userAgentData.platform) || nav.platform || nav.userAgent || '');
-    const active = () => !ua || !uaGet || apply(uaGet, ua, []);
+    const active = () => !isLed() && (!ua || !uaGet || apply(uaGet, ua, []));
     const listen = (target, type, fn, opts) => apply(on, target, [type, fn, typeof opts === 'object' && opts ? opts : !!opts]);
     const unlisten = (target, type, fn, opts) => apply(off, target, [type, fn, typeof opts === 'object' && opts ? opts : !!opts]);
     const me = document.currentScript;
@@ -898,7 +900,76 @@
       open: !!(FEAT && FEAT.open), openTask: !!(FEAT && FEAT.open), storage: !!(FEAT && FEAT.storage),
       island: !!(FEAT && FEAT.island), islandMeter: !!(FEAT && FEAT.island), stackedHeaderLine: !!(FEAT && FEAT.island), headerRunway: FEAT && FEAT.island ? 5 : false, watch: !!(FEAT && FEAT.watch),
     });
-    const send = (msg) => { if (port) apply(post, port, [msg]); };
+    // Task #561: whose work runs in here, once an agent has opened a view. What its press sets off may not save, neither at
+    // once nor later, and what the viewer does may. So the cause goes along, through timers, frames and the board's answers.
+    // true: the agent's. false: the viewer's, or begun before the agent came. null: nobody can tell (a transition has ended, a
+    // place has come into view), and that may not save until the viewer has pressed in here and ten seconds have passed.
+    let led = null, ledAt = 0, locked = false, edited = false, fading = false;
+    const isLed = () => ledAt > 0 && (led === null ? locked || nowMs() - ledAt < 10000 : led);
+    // It lasts as long as one callback and the promises that go on from there. An event has more listeners to come, and what
+    // the browser does after them, so there it lasts until the next task.
+    const fade = (n) => { apply(promThen, promResolve(), [() => { if (n) fade(n - 1); else led = null; }]); };
+    const cause = (whose, event) => {
+      if (!ledAt) return;
+      led = whose;
+      if (!event) fade(100);
+      else if (!fading) { fading = true; setTimer(() => { fading = false; led = null; }, 0); }
+    };
+    const lead = () => { ledAt = nowMs(); edited = false; cause(true); };
+    // A loop that began with the agent's press would never save what the viewer then writes in that view. So it is the
+    // viewer's once they have changed something in here.
+    const carry = (fn, loop) => {
+      let whose = isLed() && !(led && edited);
+      return function () {
+        if (loop && edited) whose = false;
+        cause(whose);
+        return apply(fn, this, arguments);
+      };
+    };
+    // Many widgets save when they are left: that is the viewer's as well, once they have changed something in here.
+    const leaving = (event) => { if (led === null && edited) cause(false, event); };
+    if (FEAT && FEAT.agent) {
+      for (const name of ['setTimeout', 'setInterval', 'requestAnimationFrame', 'requestIdleCallback']) {
+        const real = window[name];
+        if (typeof real === 'function') window[name] = function (fn) {
+          if (typeof fn === 'function') arguments[0] = carry(fn, name === 'setInterval');
+          return apply(real, this, arguments);
+        };
+      }
+      const heard = (types, fn) => { for (const type of types) listen(window, type, (ev) => { if (ev && ev.isTrusted === true) fn(ev, type); }, { capture: true, passive: true }); };
+      // Only a hand brings these about.
+      let downX = 0, downY = 0;
+      heard(['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'keydown', 'keyup'], (ev, type) => {
+        cause(false, true);
+        if (type !== 'pointerdown' && type !== 'pointerup') return;
+        const x = apply(evClientX, ev, []), y = apply(evClientY, ev, []);
+        if (type === 'pointerdown') { downX = x; downY = y; } else if (abs(x - downX) + abs(y - downY) > 5) edited = true;
+      });
+      // These come with every frame, right before other work of it. So their last listener ends it.
+      const over = () => { led = null; };
+      heard(['pointermove', 'mousemove', 'touchmove', 'wheel'], (ev, type) => {
+        if (type !== 'touchmove' && type !== 'wheel' && !apply(evButtons, ev, [])) return;
+        cause(false, true);
+        listen(window, type, over, { once: true, passive: true });
+      });
+      // A script can bring these about as well: there a cause that is known stays. A hand that ticks a box has pressed first.
+      heard(['contextmenu', 'beforeinput', 'input', 'change', 'paste', 'cut', 'drop'], (ev, type) => {
+        if (led === null && !((type === 'input' || type === 'change') && is(apply(evTarget, ev, []), 'input[type="checkbox"], input[type="radio"]'))) cause(false, true);
+        if (led === false && (type === 'input' || type === 'drop')) edited = true;
+      });
+      heard(['blur', 'visibilitychange', 'pagehide'], (_ev, type) => { if (type !== 'blur' || !document.hasFocus()) leaving(true); });
+      // A fold or a dialog tells only later that it has opened or closed. Whose doing it was shows when it happens.
+      const flips = new WeakMap(), flipGet = WeakMap.prototype.get, flipSet = WeakMap.prototype.set;
+      if (MO) apply(moObserve, new MO((list) => {
+        for (let i = 0; i < list.length; i++) apply(flipSet, flips, [apply(mrTargetGet, list[i], []), isLed()]);
+      }), [document, { subtree: true, attributes: true, attributeFilter: ['open'] }]);
+      heard(['toggle', 'close'], (ev) => cause(apply(flipGet, flips, [apply(evTarget, ev, [])]) ?? null, true));
+    }
+    let unsaved = false, checkSaved = null;          // below
+    const send = (msg) => {
+      if (unsaved && !msg.led) checkSaved(msg);      // what the board refuses is not saved
+      if (port) apply(post, port, [msg]);
+    };
     const onCancelledRelease = (ev) => {
       if (!ev || ev.isTrusted !== true) return;
       const t = apply(evType, ev, []);
@@ -1067,8 +1138,8 @@
     const call = (type, data) => new Prom((resolve, reject) => {
       if (!port) { reject({ code: 'not_ready', message: 'The widget is still starting.' }); return; }
       const id = 'c' + (++cseq);
-      apply(mapSet, calls, [id, { resolve, reject }]);
-      send(objAssign({ type, id }, data));
+      apply(mapSet, calls, [id, { resolve, reject, led: isLed() }]);
+      send(objAssign({ type, id }, data, isLed() && { led: true }));
     });
     const clearPreMedia = (message) => {
       const err = { code: 'not_ready', message: message || 'The widget is closing.' };
@@ -1483,6 +1554,336 @@
       }
       return cur;
     };
+    // Task #561: while an agent may control this tab, the board hears that its viewer typed, pressed or scrolled in
+    // here (at most once a second each) and never what. Ctrl+Shift+. ends that control from inside a widget too.
+    let watched = false;
+    const told = Object.create(null);
+    const tell = (via) => {
+      if (via !== 'move') locked = false;            // the board lets go of it as well
+      const t = nowMs();
+      if (told[via] && t - told[via] < 1000) return;
+      told[via] = t;
+      send({ type: 'lw:input', via });
+    };
+    listen(window, 'keydown', (ev) => {
+      if (!watched || !ev || ev.isTrusted !== true) return;
+      const code = apply(evCode, ev, []), ctrl = apply(evCtrl, ev, []), meta = apply(evMeta, ev, []), shift = apply(evShift, ev, []), alt = apply(evAlt, ev, []);
+      if (code === 'Period' && ctrl && shift) {
+        apply(prevent, ev, []);
+        apply(stopNow, ev, []);
+        send({ type: 'lw:agent-stop' });
+      } else if ((meta || ctrl) && !shift && !alt && !apply(evComp, ev, []) && (code === 'KeyZ' || apply(evKey, ev, []) === 'z' || apply(evKey, ev, []) === 'Z')) {
+        const n = deepActiveElement();
+        if (!n || (!apply(elMatches, n, ['input, textarea']) && !isEditable(n))) send({ type: 'lw:input', via: 'undo' });
+        else tell('key');
+      } else tell('key');
+    }, true);
+    // Text typed in here is gone once the board opens another chat, so the board is told that there is some. A field
+    // counts until the widget has saved that very text or its viewer has emptied it. A few characters in a one-line
+    // field don't count: they are soon typed again.
+    const ONE_LINE = 'input:not([type]), input[type="text"], input[type="email"], input[type="url"], input[type="tel"]';
+    const SAVES = new SetCtor(['lw:act', 'lw:local', 'lw:records', 'lw:storage', 'lw:chat-send']);
+    const fields = new SetCtor(), plain = (n) => apply(elMatches, n, ['input, textarea']);
+    // Boxes ticked and choices made count from the third on: fewer are a filter, or soon made again. What is as the widget
+    // gave it and an earlier choice in the same group don't count, and any save covers them all.
+    const TICKS = 'input[type="checkbox"], input[type="radio"], input[type="number"], input[type="date"], input[type="time"], select';
+    const ticks = new SetCtor();
+    let acted = false, lastOwn = 0;                  // the viewer has done something in here, and when last
+    let gone = null;                                 // sees when the widget takes such a field away, after "Cancel" say
+    const tellUnsaved = (again) => {
+      for (const all of [fields, ticks]) apply(setForEach, all, [(n) => { if (!apply(nodeConnGet, n, [])) apply(setDel, all, [n]); }]);
+      const next = apply(setSize, fields, []) > 0 || apply(setSize, ticks, []) > 2;
+      if (next === unsaved && again !== true) return;
+      if (next !== unsaved && MO) {
+        if (next) apply(moObserve, gone = new MO(tellUnsaved), [document, { childList: true, subtree: true }]);
+        else apply(moDisconnect, gone, []);
+      }
+      if (next && !unsaved && setTimer) setTimer(recount, 1000);
+      unsaved = next;
+      if (watched) send({ type: 'lw:input', via: next ? 'unsaved' : 'saved' });
+    };
+    const textOf = (n) => apply(strTrim, String((plain(n) ? n.value : apply(nodeTextGet, n, [])) || ''), []);
+    const begun = (n) => textOf(n).length > (apply(elMatches, n, [ONE_LINE]) ? 9 : 0);
+    const asGiven = (n) => (n.type === 'checkbox' ? n.checked === n.defaultChecked : n.type === 'radio' ? !n.checked
+      : n.selectedIndex === 0 || !n.value || n.value === n.defaultValue);
+    // The widget's own "Clear" empties a field, and nothing tells us. So what is left is counted again while there is some.
+    const recount = () => {
+      if (!unsaved) return;
+      apply(setForEach, fields, [(n) => { if (!begun(n)) apply(setDel, fields, [n]); }]);
+      apply(setForEach, ticks, [(n) => { if (asGiven(n)) apply(setDel, ticks, [n]); }]);
+      tellUnsaved();
+      if (unsaved) setTimer(recount, 1000);
+    };
+    listen(window, 'reset', (ev) => {                // comes before the form is as it was given
+      if (!ev || ev.isTrusted !== true || !setTimer) return;
+      const form = apply(evTarget, ev, []);
+      setTimer(() => {
+        if (apply(evPrevented, ev, [])) return;
+        for (const all of [fields, ticks]) apply(setForEach, all, [(n) => { if (n.form === form) apply(setDel, all, [n]); }]);
+        tellUnsaved();
+      }, 0);
+    }, true);
+    checkSaved = (msg) => {
+      if (!apply(setHas, SAVES, [msg.type])) return;
+      let json;
+      try { json = stringify(msg, (_k, v) => (ArrayBuffer.isView(v) ? undefined : v)); } catch (_e) { return; }
+      apply(setForEach, fields, [(n) => {
+        let at = 0;                                  // piece by piece: JSON and HTML write some characters differently
+        apply(strReplace, String((plain(n) ? n.value : n.innerText) || ''), [/[^"\\<>&\n\r\t\u00a0]+/g, (part) => {
+          if (at >= 0) at = apply(strIdxOf, json, [apply(strTrim, part, []), at]);
+          return '';
+        }]);
+        if (at >= 0) apply(setDel, fields, [n]);
+      }]);
+      apply(setClear, ticks, []);
+      tellUnsaved();
+    };
+    listen(window, 'input', (ev) => {
+      if (!ev || ev.isTrusted !== true) return;
+      const tick = cmtElOf(apply(evTarget, ev, []));
+      if (tick && apply(elMatches, tick, [TICKS])) {
+        const { type, name, form } = tick;
+        if (type === 'radio') apply(setForEach, ticks, [(x) => { if (x.type === type && x.name === name && x.form === form) apply(setDel, ticks, [x]); }]);
+        apply(asGiven(tick) ? setDel : setAdd, ticks, [tick]);
+        tellUnsaved();
+        return;
+      }
+      if (watched) tell('key');
+      const n = deepActiveElement();
+      if (!n || !(apply(elMatches, n, [ONE_LINE + ', textarea']) || (!plain(n) && isEditable(n)))) return;
+      apply(begun(n) ? setAdd : setDel, fields, [n]);
+      tellUnsaved();
+    }, true);
+    // A finger that goes down may only be about to scroll: it counts as a press once it is lifted.
+    let lastHover = 0, hoverTimer = 0, hoverPos = null, tapAt = null;
+    const onPress = (ev) => {
+      if (!watched || !ev || ev.isTrusted !== true) return;
+      const type = apply(evType, ev, []), touch = !!evPointerType && apply(evPointerType, ev, []) === 'touch';
+      if (type === 'pointermove' && !touch) {
+        const t = nowMs(), x = apply(evClientX, ev, []), y = apply(evClientY, ev, []);
+        if (t - lastHover >= 40) {
+          lastHover = t; hoverPos = null;
+          if (hoverTimer && clearTimer) { clearTimer(hoverTimer); hoverTimer = 0; }
+          send({ type: 'lw:input', via: 'hover', x, y });
+        } else if (setTimer) {
+          hoverPos = [x, y];
+          if (!hoverTimer) hoverTimer = setTimer(() => {
+            hoverTimer = 0;
+            if (watched && hoverPos) { lastHover = nowMs(); const p = hoverPos; hoverPos = null; send({ type: 'lw:input', via: 'hover', x: p[0], y: p[1] }); }
+          }, 45);
+        }
+      } else if (touch && type === 'pointerdown') {
+        tapAt = [evPointerId ? apply(evPointerId, ev, []) : 0, apply(evClientX, ev, []), apply(evClientY, ev, [])];
+      } else if (touch && type === 'pointerup' && tapAt) {
+        const pid = evPointerId ? apply(evPointerId, ev, []) : 0, x = apply(evClientX, ev, []), y = apply(evClientY, ev, []);
+        if (pid === tapAt[0] && abs(x - tapAt[1]) + abs(y - tapAt[2]) <= 16) send({ type: 'lw:input', via: 'tap', x, y });
+        tapAt = null;
+      }
+      if (type === 'pointermove' ? apply(evButtons, ev, []) && !touch : touch === (type === 'pointerup')) tell('press');
+    };
+    for (const type of ['pointerdown', 'pointermove', 'pointerup']) listen(window, type, onPress, { capture: true, passive: true });
+    listen(document, 'mouseleave', () => {
+      hoverPos = null;
+      if (hoverTimer && clearTimer) { clearTimer(hoverTimer); hoverTimer = 0; }
+      if (watched) send({ type: 'lw:input', via: 'leave' });
+    }, { passive: true });
+    for (const type of ['pointerdown', 'pointerup', 'keydown']) listen(window, type, (ev) => {
+      if (ev && ev.isTrusted === true) { acted = true; lastOwn = nowMs(); }
+    }, { capture: true, passive: true });
+    // Only the widget knows of other work in here, a drawing say. When an agent is about to lead its viewer away it is asked
+    // as any web page is, by "beforeunload".
+    const stays = () => {
+      if (!acted) return false;
+      leaving();
+      try {
+        const ev = apply(evNew, document, ['BeforeUnloadEvent']);
+        apply(evInit, ev, ['beforeunload', false, true]);
+        apply(dispatch, window, [ev]);
+        return apply(evPrevented, ev, []) || !!ev.returnValue;
+      } catch (_e) { return false; }
+    };
+    for (const type of ['wheel', 'touchmove']) listen(window, type, (ev) => {
+      if (watched && ev && ev.isTrusted === true) tell('move');
+    }, { capture: true, passive: true });
+    // What an agent may open in here: a deck's slides (S2), their tabs (S2T1), other tabs and folds (v1), and figures
+    // (fig-1). Only these numbers leave the frame, never a name or a text, and once a local file has been read all are
+    // plain v1, v2. No other control is ever pressed.
+    const QUIET = 5000, SLIDE = '.hpt-viewer .hpt-slide', KINDS = SLIDE + ', [role="tab"][aria-controls], details, figure, input[type="password"]';
+    const seen = (n) => apply(elRects, n, []).length > 0;
+    const is = (n, sel) => apply(elMatches, n, [sel]);
+    const nextFrame = () => new Prom((done) => { raf(done); setTimer(done, 60); });     // frames stand still off screen
+    const listViews = (plainIds) => {
+      const nodes = apply(docQueryAll, document, [KINDS]), all = [];
+      let deck = null, at = 0, slides = 0, v = 0, figs = 0, secret = false;
+      for (let i = 0; i < nodes.length && i < 4000; i++) {
+        const n = nodes[i], x = { el: n, tab: null, slide: 0, on: false, kind: '', id: '' };
+        if (is(n, 'input')) { secret = secret || seen(n); continue; }
+        if (is(n, SLIDE)) { x.kind = 'slide'; deck = { el: n, n: ++slides, tabs: 0 }; }
+        else if (is(n, 'figure')) x.kind = 'figure';
+        else if (is(n, 'details')) x.kind = 'fold';
+        else {
+          x.kind = 'tab';
+          x.tab = n;
+          x.el = apply(docById, document, [apply(elGetAttr, n, ['aria-controls'])]);
+          if (!x.el || apply(nodeHas, x.el, [n]) || !apply(isProtoOf, htmlProto, [n]) || is(n, ':disabled')) continue;
+        }
+        if (deck && apply(nodeHas, deck.el, [n])) x.slide = deck.n;
+        x.on = x.kind === 'fold' ? apply(elGetAttr, n, ['open']) != null : seen(x.el);
+        if (x.kind === 'slide' && x.on && !at) at = deck.n;
+        const no = plainIds || (x.kind === 'fold') || (x.kind === 'tab' && !x.slide) ? ++v : x.kind === 'figure' ? ++figs : x.kind === 'tab' ? ++deck.tabs : deck.n;
+        if (no > 999 || slides > 999) continue;
+        x.id = plainIds || x.kind === 'fold' || (x.kind === 'tab' && !x.slide) ? 'v' + no : x.kind === 'figure' ? 'fig-' + no
+          : 'S' + deck.n + (x.kind === 'tab' ? 'T' + no : '');
+        apply(arrPush, all, [x]);
+      }
+      return { all, at: at || 1, secret };
+    };
+    // The nearest ones, if there are more than the board takes: all tabs of the open slide, slides before the tabs in them.
+    const nearViews = ({ all, at }) => {
+      const far = (x) => { const d = x.slide ? abs(x.slide - at) : x.on ? 0 : 1; return x.kind === 'slide' ? d * 0.34 : d + (x.kind === 'tab' ? 0 : x.kind === 'figure' ? 0.2 : 0.4); };
+      const list = [];
+      for (let i = 0; i < all.length; i++) apply(arrPush, list, [{ x: all[i], d: far(all[i]), i }]);
+      apply(arrSort, list, [(a, b) => a.d - b.d || a.i - b.i]);
+      const out = [];
+      for (let i = 0; i < list.length && i < 24; i++) {
+        const { x } = list[i], r = seen(x.el) ? apply(elRect, x.el, []) : null;
+        apply(arrPush, out, [[x.id, x.kind === 'fold' ? (x.on ? 'open' : 'closed') : !x.on ? 'closed' : x.kind === 'tab' ? 'selected' : x.kind === 'slide' ? 'active' : 'visible',
+          r && [r.left, r.top, r.right, r.bottom]]]);
+      }
+      return out;
+    };
+    // A link would lead the whole widget away: it is never pressed, nor anything in one.
+    const LINK = ':any-link:not([href^="#"])';
+    const press = (n) => { if (n && apply(isProtoOf, htmlProto, [n]) && !is(n, LINK + ', ' + LINK + ' *')) { lead(); apply(htmlClick, n, []); } };
+    const until = async (ok) => { for (let i = 0; i < 12 && !ok(); i++) await nextFrame(); return ok(); };
+    // From the outside in: a slide, the tab on it, a fold in that.
+    const openView = async (id, plainIds, end) => {
+      const { all } = listViews(plainIds), since = nowMs();
+      locked = true;                                 // as the board has it
+      let want = null;
+      for (let i = 0; i < all.length; i++) if (all[i].id === id) want = all[i];
+      if (!want) return false;
+      for (let i = 0; i < all.length; i++) {
+        const x = all[i];
+        if (x.kind === 'figure' || !(x === want || apply(nodeHas, x.el, [want.tab || want.el]))) continue;
+        if (x.kind === 'fold') { lead(); apply(elSetAttr, x.el, ['open', '']); }
+        else if (x.kind === 'tab') { if (!seen(x.el)) press(x.tab); }
+        else for (let d = x.slide - listViews(false).at; d; ) {
+          press(apply(elQuery, apply(elClosest, x.el, ['.hpt-viewer']), [d > 0 ? '[data-hpt="next"]' : '[data-hpt="previous"]']));
+          let now = d;
+          await until(() => (now = x.slide - listViews(false).at) !== d);
+          if (abs(now) >= abs(d) || nowMs() > end || lastOwn >= since) return false;      // the viewer has the widget again
+          d = now;
+        }
+        if (!await until(() => seen(x.el))) return false;
+      }
+      lead();
+      try { apply(elIntoView, want.el, [{ block: want.kind === 'figure' ? 'center' : 'nearest', inline: 'nearest', behavior: 'instant' }]); } catch (_e) { /* an old browser */ }
+      await nextFrame();
+      return seen(want.el);
+    };
+    // Ink lies on some of them, or ("*") somewhere in here: while they move, the board hears where they are, once a frame.
+    let followed = [], inked = false, stirring = 0, told2 = '', followMO = null;
+    const stir = () => { if (followed.length && !stirring) { stirring = 1; raf(whereNow); } };
+    // A place that scrolls inside itself does not move. So the board hears what has scrolled, and which places hold it.
+    const slid = (ev) => {
+      stir();
+      if (!inked) return;
+      try {
+        const at = apply(evTarget, ev, []), r = at === document ? null : apply(elRect, at, []), inside = [];
+        for (let i = 0; r && i < followed.length; i++) if (apply(nodeHas, followed[i].el, [at])) apply(arrPush, inside, [followed[i].id]);
+        send({ type: 'lw:moved', slid: r ? [r.left, r.top, r.right, r.bottom] : [0, 0, window.innerWidth, window.innerHeight], inside });
+      } catch (_e) { /* an event of the widget's own making */ }
+    };
+    const whereNow = () => {
+      const boxes = [];
+      for (let i = 0; i < followed.length; i++) {
+        const { id, el } = followed[i], r = cmtIsConn(el) && seen(el) ? apply(elRect, el, []) : null;
+        apply(arrPush, boxes, [[id, r && [r.left, r.top, r.right, r.bottom]]]);
+      }
+      const now = stringify(boxes);
+      if (now !== told2) { told2 = now; stirring = 1; send({ type: 'lw:moved', boxes }); }
+      if (followed.length && stirring++ < 9) raf(whereNow); else stirring = 0;
+    };
+    const follow = (ids, plainIds) => {
+      inked = ids.length > 0;
+      if (inked && !followMO && MO) {
+        followMO = new MO(stir);
+        for (const type of ['scroll', 'resize', 'load', 'transitionend', 'animationend']) listen(window, type, type === 'scroll' ? slid : stir, { capture: true, passive: true });
+      }
+      if (followMO) apply(moDisconnect, followMO, []);
+      const next = [], { all } = ids.length ? listViews(plainIds) : { all: [] };
+      for (let i = 0; i < all.length; i++) if (apply(arrIndexOf, ids, [all[i].id]) >= 0) apply(arrPush, next, [all[i]]);
+      followed = next;
+      told2 = '';
+      if (next.length) apply(moObserve, followMO, [document, { childList: true, subtree: true, attributes: true, characterData: true }]);
+      stir();
+    };
+    const onViews = async (m) => {
+      const say = (ok) => {
+        const list = listViews(m.plain);
+        send({ type: 'lw:views', id: m.id, ok, busy: nowMs() - lastOwn < QUIET, secret: list.secret, size: [window.innerWidth, window.innerHeight], views: nearViews(list) });
+      };
+      try {                                          // no answer is one too: the board waits only so long
+        if (arrIsArray(m.follow)) follow(m.follow, m.plain);
+        if (typeof m.open !== 'string') say(true);
+        else say(nowMs() - lastOwn >= QUIET && await openView(m.open, m.plain, nowMs() + 3500));
+      } catch (_e) { /* the widget is in the middle of something */ }
+    };
+    // Wave A allowlisted widget navigation/game keys (Task #567). Strictly keeps c6bb8a4a causal isolation intact.
+    const AGENT_KEY_CODES = {
+      ArrowUp: 'ArrowUp', ArrowDown: 'ArrowDown', ArrowLeft: 'ArrowLeft', ArrowRight: 'ArrowRight',
+      Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
+      ' ': 'Space', Escape: 'Escape',
+      a: 'KeyA', A: 'KeyA', d: 'KeyD', D: 'KeyD',
+      '0': 'Digit0', '1': 'Digit1', '2': 'Digit2', '3': 'Digit3', '4': 'Digit4',
+      '5': 'Digit5', '6': 'Digit6', '7': 'Digit7', '8': 'Digit8', '9': 'Digit9',
+    };
+    const onAgentKey = (m) => {
+      const out = { type: 'lw:key-result', id: m.id, ok: false, busy: false, secret: false };
+      try {
+        const k = typeof m.key === 'string' ? m.key : '';
+        const code = Object.prototype.hasOwnProperty.call(AGENT_KEY_CODES, k) ? AGENT_KEY_CODES[k] : '';
+        if (!code || m.ctrlKey || m.metaKey || m.altKey || m.shiftKey) { send(out); return; }
+        if (listViews(true).secret) { out.secret = true; send(out); return; }
+        if (nowMs() - lastOwn < QUIET) { out.busy = true; send(out); return; }
+        const ae = deepActiveElement();
+        if (k !== 'Escape' && ae && (isEditable(ae) || (elMatches && apply(elMatches, ae, ['input,textarea,select'])))) {
+          out.busy = true;
+          send(out);
+          return;
+        }
+        locked = true;
+        lead();
+        const target = (ae && ae !== document.body && ae !== document.documentElement && cmtIsConn(ae))
+          ? ae : (document.body || document.documentElement || window);
+        const dispatchKey = k === 'A' ? 'a' : k === 'D' ? 'd' : k === 'Space' ? ' ' : k;
+        const init = { key: dispatchKey, code, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, bubbles: true, cancelable: true, composed: true };
+        apply(dispatch, target, [new KeyboardEvent('keydown', init)]);
+        apply(dispatch, target, [new KeyboardEvent('keyup', init)]);
+        out.ok = true;
+      } catch (_e) { /* leave ok=false */ }
+      send(out);
+    };
+    // The part the viewer has circled for an agent, painted out of this page. The painter comes with the question
+    // (screen-paint.js), and what goes back are plain pixels and the words in the circle.
+    const onPaint = async (m) => {
+      const out = { type: 'lw:picture', id: m.id, ok: false }, moves = [], s = apply(docCreateEl, document, ['script']);
+      try {
+        const root = apply(docQuery, document, [':root']);
+        apply(nodeTextSet, s, ['document.currentScript.paint=' + m.source]);
+        apply(nodeAppend, root, [s]);
+        apply(elRemove, s, []);
+        if (!listViews(true).secret) {
+          const { canvas, quote } = await s.paint(objAssign({}, m.what, { roots: [{ el: root }] }));
+          out.pixels = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data.buffer;
+          out.quote = quote;
+          out.ok = true;
+          apply(arrPush, moves, [out.pixels]);
+        }
+      } catch (_e) { /* the board says that there is no picture */ }
+      if (port) apply(post, port, [out, moves]);
+    };
     listen(window, 'keydown', (ev) => {
       const k = apply(evKey, ev, []);
       if (k === 'Escape' && !apply(evPrevented, ev, [])) {
@@ -1734,7 +2135,7 @@
         }
       },
       expand() { if (active()) send({ type: 'lw:expand' }); },
-      saveLocal(obj) { send({ type: 'lw:local', data: obj }); },
+      saveLocal(obj) { send({ type: 'lw:local', data: obj, led: isLed() }); },
       announce(text) { send({ type: 'lw:announce', text: String(text).slice(0, 200) }); },
       captureKeys(keys) { return setCapturedDigits(keys); },
       features: feat,
@@ -2284,6 +2685,7 @@
     function onPort(ev) {
       const m = apply(evData, ev, []);
       if (!m || typeof m !== 'object') return;
+      led = null;
       if (m.type === 'lw:state') { ctx.state = m.state; emit('state', m.state); if (isPreview) reconcilePreviewLocks(); }
       else if (m.type === 'lw:theme') { ctx.theme = m.theme; applyTheme(m.theme); emit('theme', m.theme); }
       else if (m.type === 'lw:viewport') {
@@ -2299,17 +2701,29 @@
         applyZoomed(m.zoomed, m.zoomScale);
       } else if (m.type === 'lw:pan-cancel') {
         stopPan(true, true);
-      }
+      } else if (m.type === 'lw:watched') {
+        watched = m.on === true;
+        if (!watched) {
+          hoverPos = null;
+          if (hoverTimer && clearTimer) { clearTimer(hoverTimer); hoverTimer = 0; }
+        }
+        tellUnsaved(true);
+      } else if (m.type === 'lw:leaving') send({ type: 'lw:input', via: stays() ? 'stays' : 'goes' });
+      else if (m.type === 'lw:views') onViews(m);
+      else if (m.type === 'lw:paint') onPaint(m);
+      else if (m.type === 'lw:key') onAgentKey(m);
       else if (m.type === 'lw:act-result') {
         const p = pending.get(m.id);
         if (!p) return;
         pending.delete(m.id);
+        cause(false);                                // only the viewer can act
         if (p.el && p.el.isConnected) { p.el.removeAttribute('aria-busy'); p.el.disabled = false; }
         if (m.ok) p.resolve(m.result); else p.reject(m.error);
       } else if (m.type === 'lw:call-result') {
         const c = apply(mapGet, calls, [m.id]);
         if (!c) return;
         apply(mapDel, calls, [m.id]);
+        cause(c.led);
         if (m.ok) c.resolve(m.result); else c.reject(m.error);
       } else if (m.type === 'lw:chat') {
         if (feat.chat && m.message) emit('chat', m.message);
@@ -5774,10 +6188,12 @@
       document.body.append(f);
     }
     let bootHead = null;                           // the kit and the bridge are the same for every widget
+    let frameGen = 0;                              // counts every frame of every widget: no number comes twice in a page
 
     function frame(W, html, sha, state) {
       if (isInlineCard(W) && isNarrowPhone()) { dropShell(W); return; }
       W.frameSha = sha || W.sha;
+      W.frameGen = ++frameGen;
       W.frameState = state || W.state;
       W.nonce = nonce();
       W.booted = false;
@@ -5790,6 +6206,7 @@
       W.storageOffered = offered.storage;
       W.islandOffered = offered.island;
       W.watchOffered = offered.watch;
+      W.knowsWhose = offered.agent;
       W.html = bootHead + JSON.stringify(W.nonce) + ',' + JSON.stringify(offered) + ');</' + 'script></head>' + html;
       W.body.classList.remove('is-msg');
       if (!W.shell || W.shell.frame.parentNode !== W.body) mountShell(W);      // a hot swap, or the body was rebuilt meanwhile
@@ -5925,7 +6342,7 @@
       const nextH = bar.hidden ? 0 : bar.offsetHeight;
       if ((W.expanded || W.floating) && nextH !== prevH) fit(W);
     }
-    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: !host.standalone, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W), records: recordsOn(W), open: openOn(W), storage: storageOn(W), island: islandOn(W), watch: watchOn(W) }; }
+    function features(W) { return { avatars: faceSource(W), chat: chatOn(W), float: !host.standalone, audio: audioEligible(W), media: mediaEligible(W), files: filesEligible(W), hdf5: filesEligible(W), records: recordsOn(W), open: openOn(W), storage: storageOn(W), island: islandOn(W), watch: watchOn(W), agent: !!host.agentMay?.() }; }
     // A frame only ever hears state for the bundle it runs: the newest such state, else the state it booted with.
     function frameState(W) {
       const s = W.state;
@@ -5980,7 +6397,207 @@
       const queued = W.chatQueue || [];
       W.chatQueue = null;
       for (const line of queued) pushChat(W, line);
+      if (typeof host.agentWatch === 'function' && host.agentWatch()) port.postMessage({ type: 'lw:watched', on: true });
     }
+    function watchInput(on) {
+      for (const W of cards.values()) {
+        if (!on) W.unsaved = false;
+        if (W.port) W.port.postMessage({ type: 'lw:watched', on: !!on || !!W.locked });
+      }
+    }
+    // An agent opens a view in a widget by pressing its tab. Nothing that sets off may change data: until the viewer's next own
+    // press or key in that frame it can only read. (A frame says its own presses in "lw:input"; the widget cannot.) Later on
+    // the frame marks what still comes from the agent's press ("led"), and that is refused for good.
+    const READS = new Set(['ready', 'resize', 'error', 'input', 'agent-stop', 'views', 'moved', 'picture', 'key-result', 'escape', 'tab-out', 'activate', 'avatars', 'chat-list',
+      'media-get', 'media-list', 'watch-read', 'watch-sub', 'watch-unsub', 'comments-at', 'files-list', 'files-stat', 'files-read-text',
+      'files-read-slice', 'files-close', 'hdf5-list', 'hdf5-meta', 'hdf5-slice', 'hdf5-close', 'pan-end'].map((t) => 'lw:' + t));
+    const READ_OPS = new Set(['get', 'keys', 'list', 'search', 'inbox']);
+    function refused(W, m, port) {
+      if (!(W.locked || m.led === true) || READS.has(m.type) || (READ_OPS.has(m.op) && ['lw:records', 'lw:storage'].includes(m.type))) return false;
+      if (m.id != null && W.port === port) port.postMessage({ type: m.type === 'lw:act' ? 'lw:act-result' : 'lw:call-result', id: m.id, ok: false,
+        error: { code: 'no_gesture', message: 'An agent opened a view in here, so this was not done. Press again to do it yourself.' } });
+      return true;
+    }
+    function unlock(W) {
+      if (!W.locked) return;
+      W.locked = false;
+      if (W.port && !host.agentWatch?.()) W.port.postMessage({ type: 'lw:watched', on: false });
+    }
+    // The code really running in a frame, and which life of it. Names of local files stay in here.
+    function agentFrame(card) {
+      const W = card && card._lw;
+      if (!W || !W.port || !W.ready || !W.frame || W.remote || W.minimized || W.m.sender?.kind === 'guest') return null;
+      const files = filesMod && filesMod.getBarState(W), b = visibleFrameBounds(W), r = W.frame.getBoundingClientRect();
+      return { conv_id: convOf(W), msg_id: W.mid, bundle_sha256: W.frameSha, frame_gen: W.frameGen,
+        local_files: !!(files && (files.localRead || files.openCount)), left: r.left, top: r.top, scale: r.width / (W.frame.offsetWidth || 1),
+        clip: b && { left: b.left, top: b.top, right: b.right, bottom: b.bottom } };
+    }
+    // What can be opened in it. ask.open goes to one of them, ask.follow lists those whose place moved() hears about.
+    const VIEW_ID = /^(?:v|fig-|S(?:[1-9]\d{0,2}T)?)[1-9]\d{0,2}$/, VIEW_STATES = ['open', 'closed', 'active', 'selected', 'visible'];
+    const rectOf = (r) => (Array.isArray(r) && r.length === 4 && r.every(Number.isFinite) ? r : null);
+    let viewAsk = 0;
+    function agentViews(card, ask) {
+      const now = agentFrame(card), W = card && card._lw;
+      if (!now || (ask.open && !W.knowsWhose)) return Promise.resolve(null);       // a frame from before this could be turned on
+      const id = ++viewAsk, asks = W.viewAsks || (W.viewAsks = new Map());
+      if (ask.moved) W.moved = ask.moved;
+      if (ask.open) W.locked = true;
+      return new Promise((done) => {
+        const timer = setTimeout(done, ask.wait, null);
+        asks.set(id, (m) => {
+          clearTimeout(timer);
+          const list = Array.isArray(m.views) ? m.views.slice(0, 24) : [];
+          // A frame that has just been given another size may still tell the places of before.
+          const size = [W.frame.clientWidth, W.frame.clientHeight, ...(Array.isArray(m.size) ? m.size : [])], fits = Math.abs(size[2] - size[0]) < 2 && Math.abs(size[3] - size[1]) < 2;
+          done({ ok: m.ok === true, busy: m.busy === true, secret: m.secret !== false, fits, size: size.join(), views: list.filter((v) => Array.isArray(v) && VIEW_ID.test(v[0])
+            && (!now.local_files || v[0][0] === 'v') && VIEW_STATES.includes(v[1])).map(([view, state, box]) => ({ id: view, state, box: rectOf(box) })) });
+        });
+        W.port.postMessage({ type: 'lw:views', id, plain: now.local_files, open: ask.open, follow: ask.follow });
+      }).finally(() => asks.delete(id));
+    }
+    // What the viewer has circled in it for an agent, painted in there. Names of local files stay private.
+    function agentPicture(card, source, what, wait = 5000) {
+      const now = agentFrame(card), W = card && card._lw;
+      if (!now || now.local_files) return Promise.resolve(null);
+      const id = ++viewAsk, asks = W.viewAsks || (W.viewAsks = new Map());
+      return new Promise((done) => {
+        const timer = setTimeout(done, wait, null);
+        asks.set(id, (m) => {
+          clearTimeout(timer);
+          const { pixels, quote } = m, right = m.ok === true && pixels instanceof ArrayBuffer && pixels.byteLength === 4 * what.width * what.height;
+          done(right ? { pixels, quote: String(quote || '').slice(0, 600) } : null);
+        });
+        W.port.postMessage({ type: 'lw:paint', id, source, what });
+      }).finally(() => asks.delete(id));
+    }
+    // Task #567 Wave A: allowlisted navigation/game keys inside a verified visible local widget (c6bb8a4a stays intact).
+    function agentKey(card, spec) {
+      const now = agentFrame(card), W = card && card._lw;
+      if (!now || now.local_files || !W.knowsWhose) return Promise.resolve(null);
+      const key = typeof spec?.key === 'string' ? spec.key : '';
+      if (!key) return Promise.resolve(null);
+      const id = ++viewAsk, asks = W.viewAsks || (W.viewAsks = new Map());
+      W.locked = true;
+      return new Promise((done) => {
+        const timer = setTimeout(done, 2000, null);
+        asks.set(id, (m) => {
+          clearTimeout(timer);
+          done({ ok: m.ok === true, busy: m.busy === true, secret: m.secret === true });
+        });
+        W.port.postMessage({ type: 'lw:key', id, key });
+      }).finally(() => asks.delete(id));
+    }
+    // Task #567 Wave A: floating window geometry control (move / resize / center / maximize / restore).
+    // Strictly clamps below top bar & Stop capsule (including under board magnification) and returns unsupported on phones.
+    function clampAgentFloatRect(r, resizing, minY) {
+      const box = clampBox();
+      const topFloor = Math.max(8, Math.min(Math.round(minY || 8), Math.max(8, box.ih - FLOAT_MIN.h - 8)));
+      const maxH = Math.max(FLOAT_MIN.h, box.ih - topFloor - 8);
+      let { x, y, w, h } = r;
+      if (resizing) w = Math.min(w, box.iw - 8 - x);
+      w = Math.max(box.minW, Math.min(w, box.iw - 16));
+      x = Math.min(Math.max(8, x), Math.max(8, box.iw - w - 8));
+      if (resizing) h = Math.min(h, box.ih - 8 - y);
+      h = Math.max(FLOAT_MIN.h, Math.min(h, maxH));
+      y = Math.min(Math.max(topFloor, y), Math.max(topFloor, box.ih - h - 8));
+      return { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) };
+    }
+    function windowStateOf(W) {
+      if (W.expanded) return 'maximized';
+      if (W.minimized) return 'minimized';
+      if (W.floating) return W.dockMode ? 'docked' : 'floating';
+      return 'inline';
+    }
+    function normWindowRect(W) {
+      const r = W.card && W.card.getClientRects().length ? W.card.getBoundingClientRect() : null;
+      if (!r || !innerWidth || !innerHeight) return null;
+      const x1 = Math.max(0, Math.min(innerWidth, r.left)), y1 = Math.max(0, Math.min(innerHeight, r.top));
+      const x2 = Math.max(x1, Math.min(innerWidth, r.right)), y2 = Math.max(y1, Math.min(innerHeight, r.bottom));
+      const w = (x2 - x1) / innerWidth, h = (y2 - y1) / innerHeight;
+      if (w <= 0 || h <= 0) return null;
+      return [x1 / innerWidth, y1 / innerHeight, w, h].map((v) => Math.floor(1e5 * v) / 1e5);
+    }
+    function agentWindow(card, spec) {
+      const W = card && card._lw;
+      if (!W || W.remote || W.m.sender?.kind === 'guest' || isCancelled(W)) return { ok: false, reason: 'unavailable' };
+      const verb = spec && typeof spec.verb === 'string' ? spec.verb : '';
+      if (!['move', 'resize', 'center', 'maximize', 'restore'].includes(verb)) return { ok: false, reason: 'unsupported' };
+      const phone = host.isPhone() || isNarrowPhone();
+      if (verb === 'maximize') {
+        if (W.minimized) restoreRuntime(W.key, { focus: false });
+        if (!W.expanded) expand(W, { focus: false });
+        resyncHigherTopLayerOverlays();
+        const rect = normWindowRect(W);
+        return rect ? { ok: true, state: windowStateOf(W), rect } : { ok: false, reason: 'unavailable' };
+      }
+      if (verb === 'restore') {
+        if (phone) return { ok: false, reason: 'unsupported' };
+        if (W.expanded) {
+          if (W.staged) W.returnToStage = true;
+          collapseFull(W, false);
+        } else if (W.minimized) restoreRuntime(W.key, { focus: false });
+        else if (W.floating && snapKey === W.key) { dropSnap(W); placeFloat(W); }
+        else if (!W.floating) {
+          if (isEnded(W)) return { ok: false, reason: 'unavailable' };
+          float(W, { focus: false });
+        }
+        resyncHigherTopLayerOverlays();
+        const rect = normWindowRect(W);
+        return rect ? { ok: true, state: windowStateOf(W), rect } : { ok: false, reason: 'unavailable' };
+      }
+      if (phone) return { ok: false, reason: 'unsupported' };
+      if (W.expanded) collapseFull(W, false);
+      else if (W.minimized) {
+        restoreRuntime(W.key, { focus: false });
+        if (W.expanded) collapseFull(W, false);
+      }
+      if (!W.floating) {
+        if (isEnded(W)) return { ok: false, reason: 'unavailable' };
+        float(W, { focus: false });
+      }
+      if (!W.floating || W.dockMode) return { ok: false, reason: 'unsupported' };
+      dropSnap(W);
+      const vs = typeof host.viewportState === 'function' ? host.viewportState() : null;
+      const sc = vs && vs.scale > 1 ? vs.scale : 1;
+      const cap = document.getElementById('screen-capsule')?.getBoundingClientRect();
+      const capBottom = cap && cap.height && cap.top < innerHeight / 2 ? Math.ceil(cap.bottom + 8) : 0;
+      const safeTopScreen = Math.max(8, Number(spec.safeTop) || 0, capBottom);
+      const minBoardY = Math.max(8, Math.ceil(boardPoint(0, safeTopScreen).y));
+      const cur = W.placedRect || W.floatRect || initialFloatRect(W);
+      let next;
+      if (verb === 'center') {
+        const tl = boardPoint(8, safeTopScreen), br = boardPoint(innerWidth - 8, innerHeight - 8);
+        const cx = (tl.x + br.x) / 2, cy = (tl.y + br.y) / 2;
+        next = clampAgentFloatRect({ x: cx - cur.w / 2, y: cy - cur.h / 2, w: cur.w, h: cur.h }, false, minBoardY);
+      } else {
+        const nr = Array.isArray(spec.rect) && spec.rect.length === 4 && spec.rect.every(Number.isFinite) ? spec.rect : null;
+        if (!nr) return { ok: false, reason: 'unavailable' };
+        const pt = boardPoint(nr[0] * innerWidth, nr[1] * innerHeight);
+        if (verb === 'move') {
+          next = clampAgentFloatRect({ x: pt.x, y: pt.y, w: cur.w, h: cur.h }, false, minBoardY);
+        } else {
+          const w = nr[2] > 0 ? (nr[2] * innerWidth) / sc : cur.w;
+          const h = nr[3] > 0 ? (nr[3] * innerHeight) / sc : cur.h;
+          const x = nr[0] >= 0 ? pt.x : cur.x;
+          const y = nr[1] >= 0 ? pt.y : cur.y;
+          next = clampAgentFloatRect({ x, y, w, h }, true, minBoardY);
+        }
+      }
+      W.floatRect = next;
+      focusRuntime(W, { focus: false });
+      placeFloat(W);
+      writeFloatRect(W.key, W.placedRect || W.floatRect);
+      resyncHigherTopLayerOverlays();
+      const rect = normWindowRect(W);
+      return rect ? { ok: true, state: windowStateOf(W), rect } : { ok: false, reason: 'unavailable' };
+    }
+    // Would the viewer lose text if everything in this box went? And does any widget in it say that it holds other work?
+    const holdsText = (box) => [...cards.values()].some((W) => W.unsaved && box.contains(W.card));
+    const mayLeave = (box) => Promise.all([...cards.values()].filter((W) => W.port && box.contains(W.card)).map((W) => new Promise((done) => {
+      W.leaving = done;
+      setTimeout(done, 300, true);
+      W.port.postMessage({ type: 'lw:leaving' });
+    }))).then((all) => all.every(Boolean));
 
     // ---- Task #356: silent chat and avatars through the port ----
     function deliverChatLine(W, line) {
@@ -7163,7 +7780,7 @@
     }
 
     function onPort(W, m, port) {
-      if (!m || typeof m.type !== 'string') return;
+      if (!m || typeof m.type !== 'string' || refused(W, m, port)) return;
       if (m.type === 'lw:ready') {
         W.ready = true;
         clearTimeout(W.readyTimer);
@@ -7230,6 +7847,35 @@
             && typeof host.atrium === 'function') {
           host.atrium('hotkey', m.key);
         }
+      } else if (m.type === 'lw:input' || m.type === 'lw:agent-stop') {
+        // Task #561: a key or a press in a frame activates the board as well. Stop is never questioned.
+        const via = m.type === 'lw:input' ? m.via : 'stop';
+        if (via === 'unsaved' || via === 'saved') W.unsaved = via === 'unsaved';
+        else if (via === 'stays' || via === 'goes') W.leaving?.(via === 'goes');
+        else if (via === 'hover' || via === 'tap' || via === 'leave') {
+          if (typeof host.agentChalk === 'function' && host.agentWatch?.() && W.frame && !W.minimized) {
+            if (via === 'leave') host.agentChalk('leave');
+            else if (Number.isFinite(m.x) && Number.isFinite(m.y)) {
+              const r = W.frame.getBoundingClientRect(), s = r.width / (W.frame.offsetWidth || 1);
+              host.agentChalk(via, { x: r.left + s * m.x, y: r.top + s * m.y });
+            }
+          }
+        } else if (via === 'undo') {
+          if (gesture()) {
+            if (typeof host.agentChalk === 'function' && host.agentWatch?.()) host.agentChalk('undo');
+            if (typeof host.agentInput === 'function') host.agentInput('key', W.card);
+            unlock(W);
+          }
+        } else if (typeof host.agentInput === 'function' && (via === 'stop' || via === 'move'
+            || ((via === 'key' || via === 'press') && gesture()))) {
+          host.agentInput(via, W.card);
+          if (via === 'key' || via === 'press') unlock(W);
+        }
+      } else if (m.type === 'lw:views' || m.type === 'lw:picture' || m.type === 'lw:key-result') {
+        W.viewAsks?.get(m.id)?.(m);
+      } else if (m.type === 'lw:moved') {
+        if (Array.isArray(m.boxes)) W.moved?.(m.boxes.filter((b) => Array.isArray(b) && VIEW_ID.test(b[0])).map(([id, box]) => [id, rectOf(box)]));
+        else if (rectOf(m.slid) && Array.isArray(m.inside)) W.moved?.([], m.slid, m.inside.slice(0, 40));
       } else if (m.type === 'lw:capture-keys') {
         const next = new Set();
         if (Array.isArray(m.keys)) {
@@ -7609,6 +8255,7 @@
 
     function unload(W) {
       if (!W.frame && !W.loading) return;            // R6: a load still out counts against the cap, so it can be cancelled
+      if (W.unsaved) return;                         // Task #561: an agent led to another view, and the viewer's text waits here
       if (W.frame) W.body.style.height = W.body.offsetHeight + 'px';    // hold the space in unscaled layout px
       teardownFrame(W);
       W.card.dataset.state = 'unmounted';
@@ -7632,6 +8279,9 @@
       dismissSelUI(W);
       W.commentStates = null;
       W.captureKeys = null;
+      W.unsaved = W.locked = false;
+      W.moved?.(null);
+      W.moved = null;
       W.pendingFrameFocus = false;
       W.frameFocused = false;
       W.sendGatePending = false;
@@ -12829,7 +13479,10 @@
     }
     return { mount, resizeStandalone, onEvent, connection, dropScope, leave, resume, focusFirst, retheme, avatarsChanged, syncZoomable,
       syncAudioChrome: (W) => { if (W && (W.expanded || W.floating)) fit(W); },
-      openRuntime, floatById, minimizeRuntime, restoreRuntime, closeRuntime, focusRuntime, isRuntimeTopmost,
+      openRuntime, floatById, minimizeRuntime, restoreRuntime, closeRuntime, focusRuntime, isRuntimeTopmost, watchInput, holdsText, mayLeave,
+      agentFrame, agentViews, agentPicture, agentKey, agentWindow,
+      // Back to where the card was before its full view, without taking the focus.
+      leaveFullView: () => { for (const W of cards.values()) if (W.expanded) collapseFull(W, false); },
       capturesKey, getFocusedKey: () => (focusedWidget && isDesktopWindowCard(focusedWidget) ? focusedWidget.key : null),
       openLiveListMenu, closeLiveListMenu, closeMenus,
       isLiveListOpen: () => !!(liveMenu && liveMenu.el && liveMenu.el.isConnected),

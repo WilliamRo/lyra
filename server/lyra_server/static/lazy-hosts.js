@@ -122,6 +122,10 @@
       composer: function () { return document.querySelector('#ext-thread-view:not([hidden]) .ext-composer') || $('composer'); },
       zoomEligible: function () { return mqViewportZoom.matches; },
       canViewportZoom: function () { return mqViewportZoom.matches && !zoomBlocked(); },
+      agentMay: function () { return S.role === 'owner' && !!(S.board && S.board.settings && S.board.settings.screen_live); },
+      agentWatch: function () { return !!(window.LyraScreen && window.LyraScreen.watching && window.LyraScreen.watching()); },
+      agentInput: function (via, card) { if (window.LyraScreen && window.LyraScreen.widgetInput) window.LyraScreen.widgetInput(via, card); },
+      agentChalk: function (via, info) { if (window.LyraScreen && window.LyraScreen.widgetChalk) window.LyraScreen.widgetChalk(via, info); },
       viewportScale: viewportScale,
       viewportState: function () { return viewportZoomUI ? viewportZoomUI.getState() : { scale: 1, tx: 0, ty: 0 }; },
       beginExternalPan: function (onEnd) { return !!(viewportZoomUI && viewportZoomUI.beginExternalPan(onEnd)); },
@@ -261,22 +265,35 @@
       anyDialogOpen: function () { return anyDialogOpen(); },
       renderAvatar: function (a) {
         var existing = agentById(a.id);
+        var exP = existing && existing.presence ? existing.presence : {};
         var wrapped = Object.assign({}, a, {
           status: a.status || (existing && existing.status) || 'admitted',
-          presence: { online: a.online, effective_status: a.effective_status },
+          presence: {
+            online: a.online,
+            effective_status: a.effective_status,
+            connector: a.connector != null ? a.connector : (a.is_mcp ? 'mcp' : exP.connector),
+            last_activity_at: a.last_activity_at != null ? a.last_activity_at : exP.last_activity_at,
+          },
         });
         return avatar(wrapped, 'sm', { status: presenceDot(wrapped) });
       },
       renderStatusPill: function (a) {
         var existing = agentById(a.id);
+        var exP = existing && existing.presence ? existing.presence : {};
         return statusPill(Object.assign({}, a, {
           status: a.status || (existing && existing.status) || 'admitted',
-          presence: { online: a.online, effective_status: a.effective_status },
+          presence: {
+            online: a.online,
+            effective_status: a.effective_status,
+            connector: a.connector != null ? a.connector : (a.is_mcp ? 'mcp' : exP.connector),
+            last_activity_at: a.last_activity_at != null ? a.last_activity_at : exP.last_activity_at,
+          },
         }));
       },
       jumpToMessage: function (mid, opts) { return jumpToMessage(mid, opts); },
       staleSec: function () { return (S.board && S.board.settings && S.board.settings.progress_stale_sec) || 120; },
       onStateChange: function () { return syncWorkDrawerTriggers(); },
+      onPendingCleared: function () { invalidate({ activity: true }); },
       onCloseFocusFallback: function (aid, trigger) { return drawerCloseFallback('work-drawer', aid, trigger); },
     });
   }

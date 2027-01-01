@@ -278,3 +278,246 @@ html:has(#main > .full-strip) { --screen-top: 0px; }
   .screen-point { animation: screen-pulse .8s ease-out 2; }
   @keyframes screen-pulse { 50% { outline-offset: -6px; } }
 }
+
+/* The capsule beside the tabs and its details (Task #561, layout B1): dark in both themes, amber for what waits.
+   Roof and floor are what can be seen and pressed of the screen: below the island, above the keyboard. The script reads them. */
+@property --sc-roof { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --sc-floor { syntax: "<length>"; inherits: false; initial-value: 0px; }
+:root, .screen-capsule {
+  --sc-roof: calc(var(--app-top, 0px) + env(safe-area-inset-top, 0px));
+  --sc-floor: calc(var(--app-top, 0px) + var(--app-h, 100dvh) - var(--sc-home, env(safe-area-inset-bottom, 0px)));
+}
+.screen-capsule {
+  --sc-ink: #f6f3ec; --sc-soft: #b9b5ab; --sc-line: #ffffff24; --sc-raise: #2b2d33; --sc-amber: #f59e0b;
+  color-scheme: dark; color: var(--sc-ink); background: #181a1e; font: 13px/1.35 system-ui, sans-serif;
+}
+html[data-kb="1"], html[data-kb="1"] .screen-capsule { --sc-home: 0px; }
+#screen-capsule {
+  position: fixed; inset: auto; translate: 0 -50%; margin: 0;
+  align-items: center; gap: 4px; height: 36px; padding: 0 5px; box-sizing: border-box; white-space: nowrap;
+  border: 1px solid color-mix(in srgb, var(--sc-amber) 62%, #181a1e); border-radius: 18px; overflow: visible;
+}
+#screen-capsule:popover-open { display: flex; }
+#screen-capsule.is-low { height: 30px; }
+#screen-capsule.is-low button { height: 24px; }
+#screen-capsule:not([data-size="full"]) .sc-pen span, #screen-capsule[data-size="tiny"] .sc-pen,
+#screen-capsule:not([data-size="full"], [data-size="mid"]) :is(.sc-name, small, .sc-clear, .sc-line),
+#screen-capsule:is([data-size="small"], [data-size="slim"], [data-size="tiny"]) :is(time, .sc-dot),
+#screen-capsule:is([data-size="slim"], [data-size="tiny"]) .sc-stop span, #screen-capsule:not([data-size="slim"], [data-size="tiny"]) .sc-stop i { display: none; }
+#screen-capsule:is([data-size="small"], [data-size="slim"], [data-size="tiny"]) { gap: 2px; padding: 0 4px; }
+#screen-capsule button {
+  display: flex; align-items: center; justify-content: center; gap: 7px; height: 26px; min-height: 0; margin: 0; padding: 0 10px;
+  color: inherit; background: none; border: 0; border-radius: 13px; box-shadow: none; font: inherit; font-weight: 600; cursor: pointer;
+  position: relative; white-space: nowrap;
+}
+#screen-capsule button::after { content: ''; position: absolute; inset: -9px -2px; }
+#screen-capsule .sc-who { padding-inline: 4px 8px; gap: 6px; }
+/* The small forms: the face in an amber ring and Stop, in the smallest only its square. A finger has 44 px for each, a mouse
+   no more than it sees: the last tab can be close. */
+#screen-capsule:is([data-size="small"], [data-size="slim"], [data-size="tiny"]) .sc-who { padding-inline: 3px; }
+@media (pointer: coarse) {
+  #screen-capsule:is([data-size="small"], [data-size="slim"], [data-size="tiny"]) .sc-who::after { left: -16px; }
+  #screen-capsule:is([data-size="slim"], [data-size="tiny"]) .sc-stop::after { right: -16px; }
+  #screen-capsule:not([data-size="tiny"]) .sc-pen { width: 42px; }
+}
+#screen-capsule:is([data-size="small"], [data-size="slim"], [data-size="tiny"]) .avatar { outline: 2px solid var(--sc-amber); outline-offset: 1px; border-radius: 50%; }
+#screen-capsule[data-size="small"] .sc-stop { padding-inline: 7px; }
+#screen-capsule:is([data-size="slim"], [data-size="tiny"]) .sc-stop { width: 26px; padding: 0; }
+#screen-capsule .sc-stop i { width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
+#screen-capsule .sc-who b { font-weight: 650; max-width: 11ch; overflow: hidden; text-overflow: ellipsis; }
+#screen-capsule :is(time, small) { color: var(--sc-soft); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+#screen-capsule .avatar { width: 22px; height: 22px; flex: none; pointer-events: none; }
+#screen-capsule .sc-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--sc-amber); }
+#screen-capsule[data-state="ask"] .sc-dot { order: 9; }
+#screen-capsule[data-state="elsewhere"] .sc-dot { background: none; box-shadow: inset 0 0 0 1.5px var(--sc-soft); }
+#screen-capsule .sc-who:hover { background: var(--sc-raise); }
+#screen-capsule .sc-stop { color: #fff; background: #d92d20; }
+#screen-capsule .sc-stop:hover { background: #b42318; }
+#screen-capsule .sc-line { flex: none; width: 1px; height: 18px; margin-inline: -1px 3px; background: var(--sc-line); }
+#screen-capsule .sc-pen { padding-inline: 8px; gap: 5px; border-radius: 9px; }
+.sc-pen svg { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linejoin: round; pointer-events: none; }
+:is(#screen-capsule, .screen-details) .sc-pen { color: #fcc66b; background: #f59e0b2e; }
+:is(#screen-capsule, .screen-details) .sc-pen:hover { background: #f59e0b47; }
+:is(#screen-capsule, .screen-details) .sc-pen[aria-pressed="true"] { color: #231500; background: var(--sc-amber); }
+/* Under a mouse it can be narrower, so the pencil fits into most full headers as well. */
+@media (pointer: fine) {
+  #screen-capsule[data-size="slim"] { gap: 1px; padding: 0 3px; }
+  #screen-capsule[data-size="slim"] .sc-who { padding-inline: 1px; }
+  #screen-capsule[data-size="slim"] .avatar { outline-offset: 0; }
+  #screen-capsule[data-size="slim"] .sc-pen { padding-inline: 5px; }
+  #screen-capsule[data-size="slim"] .sc-stop { width: 24px; }
+}
+#screen-capsule .sc-clear:not(:disabled):hover { background: var(--sc-raise); }
+#screen-capsule .sc-clear:disabled { color: var(--sc-soft); opacity: .6; cursor: default; }
+@media (max-width: 640px) { #screen-capsule :is(.sc-clear, .sc-pen span) { display: none; } }
+/* Phone chat-header inline docking (Task #561): sits left of trailing controls so the chat title flexes cleanly. */
+#screen-capsule.is-docked {
+  position: relative; inset: auto; translate: none; flex: none; display: flex; margin: 0;
+}
+#screen-capsule.is-docked.is-asked::before {
+  box-shadow: 0 0 0 2px #f59e0b73, 0 0 10px 2px #f59e0b66;
+}
+#screen-capsule.is-docked[data-state="ask"] { padding: 0 3px; }
+#screen-capsule.is-docked[data-state="ask"] .sc-who { width: 28px; padding: 0; justify-content: center; }
+@media (pointer: coarse) {
+  #screen-capsule.is-docked, #screen-capsule.is-docked[data-state="ask"] { gap: 0; padding: 0; }
+  #screen-capsule.is-docked button { flex: none; }
+  #screen-capsule.is-docked .sc-who { width: 28px; padding: 0; margin: 0 8px; }
+  #screen-capsule.is-docked:is([data-size="small"], [data-size="slim"], [data-size="tiny"]) .sc-who::after,
+  #screen-capsule.is-docked .sc-who::after { inset: -9px -8px; }
+  #screen-capsule.is-docked:not([data-size="tiny"]) .sc-pen { width: 32px; padding: 0; margin: 0 6px; }
+  #screen-capsule.is-docked:not([data-size="tiny"]) .sc-pen::after { inset: -9px -6px; }
+  #screen-capsule.is-docked:is([data-size="slim"], [data-size="tiny"]) .sc-stop { width: 32px; padding: 0; margin: 0 6px; }
+  #screen-capsule.is-docked:is([data-size="slim"], [data-size="tiny"]) .sc-stop::after { inset: -9px -6px; }
+  #screen-capsule.is-docked[data-size="small"] .sc-stop { min-width: 44px; padding-inline: 8px; margin: 0 2px; }
+  #screen-capsule.is-docked[data-size="small"] .sc-stop::after { inset: -9px -2px; }
+}
+.conv-header:has(#screen-capsule.is-docked) { overflow: visible; }
+.conv-header:has(#screen-capsule.is-docked) :is(.conv-who, .gs-mobile, .gs-mobile .conv-who, .gs-mobile .who-sub) { min-width: 0; }
+.conv-header:has(#screen-capsule.is-docked) .gs-mobile { overflow: hidden; }
+.conv-header:has(#screen-capsule.is-docked) .who-name .pill { display: none; }
+.conv-header:has(#screen-capsule.is-docked):has(.conv-overflow-btn) :is(.is-hdr-overflow, .conv-work-btn) { display: none; }
+.conv-header:has(#screen-capsule.is-docked) .conv-overflow-btn { display: inline-flex; }
+.conv-header.is-group:has(#screen-capsule.is-docked) #screen-capsule.is-docked ~ :is(.conv-overflow-btn, .conv-search-btn, .conv-mem-btn, .conv-widgets-btn) {
+  margin-inline-start: 0;
+}
+html[data-kb-fit="compact"] .conv-header:has(#screen-capsule.is-docked) { gap: 2px; padding-inline: 4px; }
+.screen-capsule :focus-visible { outline: 2px solid var(--sc-amber); outline-offset: 2px; }
+/* A request can wait for 15 minutes. It breathes for one, then the ring only glows. Opacity alone moves, so the page draws nothing. */
+#screen-capsule.is-asked::before { content: ''; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none;
+  box-shadow: 0 0 0 3px #f59e0b66, 0 0 16px 3px #f59e0b73; animation: sc-breathe 3.6s ease-in-out 17; }
+@keyframes sc-breathe { 50% { opacity: .25; } }
+@media (prefers-reduced-motion: reduce) { #screen-capsule.is-asked::before { animation: none; } }
+/* What lies under it: the name beside the logo would look torn, and a figure is dimmed. Both keep their place. */
+html[data-capsule~="name"] .topbar .wordmark { visibility: hidden; }
+html[data-capsule~="figure"] .atrium-runway { opacity: .35; }
+
+.screen-details {
+  position: fixed; inset: auto; width: min(360px, calc(100vw - 16px)); max-height: calc(var(--sc-floor) - var(--sc-roof) - 64px); overflow: visible;
+  flex-direction: column; margin: 0; padding: 0; box-sizing: border-box;
+  background: #181a1ef0; -webkit-backdrop-filter: blur(18px) saturate(1.5); backdrop-filter: blur(18px) saturate(1.5);
+  border: 1px solid var(--sc-line); border-radius: 14px; box-shadow: 0 14px 40px #0006;
+}
+.screen-details::before { content: ''; position: absolute; left: calc(var(--sc-arrow, 40px) - 7px); width: 12px; height: 12px;
+  background: #181a1ef0; border: 1px solid var(--sc-line); clip-path: polygon(0 0, 100% 0, 0 100%); }
+.screen-details[data-side="below"]::before { top: -7px; rotate: 45deg; }
+.screen-details[data-side="above"]::before { bottom: -7px; rotate: 225deg; }
+.screen-details:not([data-side="below"], [data-side="above"])::before { display: none; }
+.screen-details:popover-open { display: flex; }
+.sc-body { min-height: 0; overflow: auto; padding: 14px; border-radius: inherit; }
+@media (prefers-reduced-transparency: reduce) { .screen-details, .screen-details::before { background: #181a1e; } }
+.screen-details:focus { outline: none; }
+.screen-details header { display: flex; align-items: center; gap: 10px; }
+.screen-details header small { display: flex; align-items: center; gap: 6px; margin-top: 3px; }
+.sc-role { padding: 1px 7px; border-radius: 9px; background: #f59e0b2e; color: #fcc66b; font-weight: 600; }
+.screen-details h2 { margin: 0; font: 650 15px/1.3 system-ui, sans-serif; color: inherit; }
+.screen-details small { color: var(--sc-soft); font-size: 12px; }
+.screen-details p { margin: 10px 0 0; }
+.screen-details blockquote { margin: 11px 0 0; padding: 7px 10px; background: var(--sc-raise); border-left: 3px solid var(--sc-amber);
+  border-radius: 4px 9px 9px 4px; overflow-wrap: anywhere; }
+.screen-details blockquote p { margin: 1px 0 0; }
+.screen-details .sc-scope { color: var(--sc-soft); }
+.screen-details .sc-scope b { color: var(--sc-ink); }
+.screen-details .sc-over { color: var(--sc-amber); }
+.sc-times { display: flex; align-items: center; gap: 6px; margin-top: 12px; }
+.sc-times span { margin-right: auto; color: var(--sc-soft); }
+.screen-details .sc-times button { padding: 0 10px; }
+/* On a very narrow phone the four have a row of their own. Beside the words some fonts would push the last one out. */
+@media (max-width: 345px) { .sc-times { flex-wrap: wrap; } .sc-times span { flex: 1 0 100%; } .screen-details .sc-times button { flex: 1; } }
+.screen-details button { position: relative; min-width: 44px; min-height: 34px; padding: 0 13px; border: 1px solid var(--sc-line); border-radius: 9px; box-shadow: none;
+  background: var(--sc-raise); color: inherit; font: 600 13px/1 system-ui, sans-serif; cursor: pointer; }
+.screen-details button::after { content: ''; position: absolute; inset: -6px 0; }  /* 44 px to the finger, inside the border */
+.sc-agents { display: flex; flex-wrap: wrap; gap: 10px 6px; margin-top: 12px; }
+.screen-details .sc-agents button { display: flex; align-items: center; gap: 6px; max-width: 100%; padding: 0 11px 0 6px; }
+.sc-agents .avatar { width: 22px; height: 22px; flex: none; pointer-events: none; }
+.screen-details button:is([aria-checked="true"], .sc-yes) { background: var(--sc-amber); border-color: var(--sc-amber); color: #231500; }
+.screen-details .sc-end { background: #d92d20; border-color: #d92d20; color: #fff; }
+.screen-details button:disabled { opacity: .45; cursor: default; }
+.sc-tools { display: flex; gap: 8px; margin-top: 12px; }
+.screen-details .sc-tools button { display: flex; align-items: center; justify-content: center; gap: 6px; flex: 1; }
+.screen-details footer { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
+.screen-details footer small { flex: 1; min-width: 0; }
+.fa-change .fa-guests { display: flex; align-items: center; gap: 4px; font-weight: 600; color: light-dark(#9b350e, #ffab8f); }
+/* Chalk (Stage 3). The script draws the lines and cuts the layer out around what no ink may cover. */
+#screen-chalk { position: fixed; inset: 0; width: auto; height: auto; max-width: none; max-height: none; margin: 0; padding: 0; border: 0;
+  background: none; color: inherit; overflow: hidden; pointer-events: none; font: 13px/1.4 system-ui, sans-serif; }
+#screen-chalk.is-pen { pointer-events: auto; touch-action: none; cursor: crosshair; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+#screen-chalk { --sc-floor: calc(var(--app-top, 0px) + var(--app-h, 100dvh) - var(--sc-home, env(safe-area-inset-bottom, 0px))); }
+html[data-kb="1"] #screen-chalk { --sc-home: 0px; }
+/* What the Owner has circled, and the one thing to do with it. */
+.sc-chip { position: absolute; left: 0; top: 0; z-index: 5; box-sizing: border-box; display: flex; align-items: center; gap: 8px; height: 36px; max-width: calc(100vw - 24px);
+  padding: 0 6px 0 9px; border-radius: 18px; color: #fff; background: #0b6b63; box-shadow: 0 6px 22px #0005; pointer-events: auto; cursor: default; white-space: nowrap; }
+.sc-chip[hidden] { display: none; }
+.sc-chip[data-state="hint"] { pointer-events: none; }                        /* a circle can begin on it */
+.sc-chip i { padding: 2px 9px; border-radius: 11px; background: #ffffff30; font-size: 12px; font-style: normal; font-weight: 600; }
+.sc-chip span { padding-inline: 4px; overflow: hidden; text-overflow: ellipsis; }
+#screen-chalk .sc-chip button { position: relative; height: 28px; margin: 0; padding: 0 6px; color: inherit; background: none; border: 0; border-radius: 14px; font-weight: 650; white-space: nowrap; }
+#screen-chalk .sc-chip .sc-undo { font-weight: 560; opacity: .92; }
+#screen-chalk .sc-chip .sc-undo:disabled { opacity: .42; cursor: default; }
+#screen-chalk .sc-chip button:not(:disabled):hover { background: #ffffff24; }
+#screen-chalk .sc-chip .sc-x { width: 28px; padding: 0; font-size: 17px; }
+#screen-chalk .sc-chip button::after { content: ''; position: absolute; inset: -8px 0; }
+@media (max-width: 640px) {
+  .sc-chip { width: calc(100vw - 24px); height: 46px; gap: 4px; padding-inline: 10px 6px; border-radius: 23px; font-size: 14px; }
+  .sc-chip :is(.sc-ask, span) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  #screen-chalk .sc-chip button { height: 44px; padding-inline: 7px; }
+  #screen-chalk .sc-chip .sc-undo { margin-left: auto; min-width: 44px; font-weight: 550; }
+  #screen-chalk .sc-chip :is(.sc-x, .sc-wipe) { min-width: 44px; font-weight: 550; }
+  #screen-chalk .sc-chip:not(:has(.sc-undo)) :is(.sc-x, .sc-wipe) { margin-left: auto; }
+}
+@media (max-width: 360px) { .sc-chip i { display: none; } }
+#screen-chalk :focus-visible { outline: 2px solid var(--sc-amber, #f59e0b); outline-offset: 2px; }
+:is(.sc-mark, .sc-note) { position: absolute; left: 0; top: 0; transition: opacity .12s; }
+.sc-mark { z-index: 1; }
+.sc-note { z-index: 2; }
+:is(.sc-mark, .sc-note)[hidden] { display: none; }
+:is(.sc-mark, .sc-note, .sc-group-x).is-moving { opacity: 0; transition: opacity .04s; }
+.sc-mark canvas { display: block; }
+#screen-chalk button { font: inherit; box-shadow: none; min-height: 0; cursor: pointer; pointer-events: auto; }
+#screen-chalk .sc-x { position: relative; display: grid; place-items: center; flex: none; width: 20px; height: 20px; padding: 0; border-radius: 50%;
+  font: 700 14px/1 system-ui, sans-serif; }
+#screen-chalk .sc-x::after { content: ''; position: absolute; inset: -4px; }
+@media (pointer: coarse) { #screen-chalk .sc-x::after { inset: -13px; } #screen-chalk .sc-chip .sc-x::after { inset: -8px; } }
+#screen-chalk .sc-group-x { position: absolute; left: 0; top: 0; z-index: 4; width: 22px; height: 22px; border-radius: 999px;
+  color: #5b6472; background: rgba(255, 255, 255, .86); border: 1px solid rgba(15, 23, 42, .14);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, .10); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  font: 500 14px/1 system-ui, sans-serif; opacity: 0; pointer-events: none;
+  transition: opacity .14s ease, background-color .14s ease, color .14s ease, border-color .14s ease; }
+#screen-chalk .sc-group-x::after { content: ''; position: absolute; inset: -6px; }
+@media (pointer: coarse) { #screen-chalk .sc-group-x::after { inset: -12px; } }
+#screen-chalk .sc-group-x.is-shown, #screen-chalk .sc-group-x:focus-visible { opacity: 1; pointer-events: auto; }
+#screen-chalk .sc-group-x[hidden] { display: none; }
+#screen-chalk .sc-group-x:hover { color: var(--sc-chalk); background: rgba(255, 255, 255, .96);
+  border-color: color-mix(in srgb, var(--sc-chalk) 42%, transparent); box-shadow: 0 2px 8px rgba(15, 23, 42, .14); }
+.sc-mark, .sc-note, .sc-group-x { --sc-chalk: #c9481b; }
+:is(.sc-mark, .sc-group-x)[data-by="owner"] { --sc-chalk: #0b7f75; }
+.sc-note { box-sizing: border-box; width: max-content; max-width: min(300px, calc(100vw - 24px)); padding: 9px 11px 10px; color: #f6f3ec; background: #181a1e;
+  border: 1.5px solid #e05a2b; border-radius: 12px; box-shadow: 0 8px 26px #0005; }
+.sc-note { transition: opacity .16s, scale .16s; }
+.sc-note.is-new { opacity: 0; scale: .96; transition: none; }
+.sc-note header { display: flex; align-items: center; gap: 7px; }
+.sc-note header b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #ffb494; font-weight: 650; }
+.sc-note .avatar { width: 20px; height: 20px; flex: none; }
+.sc-note p { margin: 5px 0 0; overflow-wrap: anywhere; text-wrap: pretty; }
+#screen-chalk .sc-note .sc-x { color: #f6f3ec; background: #ffffff26; border: 0; }
+@media (max-width: 640px) { .sc-note { max-width: min(220px, calc(100vw - 24px)); font-size: 12.5px; } }
+@media (prefers-reduced-motion: reduce) { .sc-mark, .sc-note, #screen-chalk .sc-group-x { transition: none; } }
+
+@media (forced-colors: active) {
+  #screen-capsule, .screen-details { border: 2px solid Highlight; }
+  #screen-capsule :is(.sc-dot, .sc-stop i) { background: ButtonText; }
+  .screen-details button[aria-checked="true"] { forced-color-adjust: none; border-color: Highlight; background: Highlight; color: HighlightText; }
+  #screen-chalk .sc-group-x { border: 1px solid ButtonText; background: Canvas; color: ButtonText; }
+}
+/* Task #567 Wave A: visible attribution + 1-click Undo for agent-staged .md-q answers (Submit/Defer/Withdraw stay Owner-only). */
+.md-q[data-agent-staged="1"] { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.md-q-opt[data-agent-staged="1"], .md-q-input[data-agent-staged="1"] { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 55%, transparent); }
+.md-q-staged-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; padding: 6px 10px;
+  border-radius: 8px; background: color-mix(in srgb, var(--accent) 9%, var(--raised)); border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
+  font-size: 12px; color: var(--muted); }
+.md-q-staged-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.md-q-staged-undo { flex: none; font-weight: 600; color: var(--accent); background: transparent; border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  border-radius: var(--r-ctl, 8px); padding: 2px 10px; cursor: pointer; }
+@media (max-width: 640px), (pointer: coarse) {
+  .md-q-staged-undo { min-height: 44px; padding: 0 12px; }
+}

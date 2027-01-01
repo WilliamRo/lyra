@@ -57,6 +57,13 @@ RETENTION_DAYS = 30
 SWEEP_FULL_INTERVAL_SEC = 60.0
 SCHEDULE_LIMIT = 20
 ON_TIME_TOLERANCE_SEC = 60
+# On-demand deliveries, including fired reminders, expire in sweep_messages
+# under the separate MCP archive policy. Keep the timer and its scan in sync.
+_FIRED_WAITING_SQL = (
+  "FROM agent_wakeups w JOIN messages m ON m.id=w.message_id "
+  "WHERE w.state='fired' AND m.state='waiting' "
+  "AND NOT EXISTS (SELECT 1 FROM presence pr WHERE pr.principal_id=w.principal_id AND pr.connector='mcp')"
+)
 # A lease means the agent already woke, even before the delivery acknowledgement.
 _QUEUED = ("m.state='waiting' AND (m.lease_until IS NULL OR m.lease_until < ?) "
            "AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.message_id=m.id AND d.lease_until>=?)")
@@ -266,9 +273,7 @@ class WakeupsMixin:
       "FROM agent_wakeups WHERE state='armed'"
     ).fetchone()
     fired = c.execute(
-      "SELECT COUNT(*) AS n, MIN(w.fired_at) AS min_fired "
-      "FROM agent_wakeups w JOIN messages m ON m.id=w.message_id "
-      "WHERE w.state='fired' AND m.state='waiting'"
+      f"SELECT COUNT(*) AS n, MIN(w.fired_at) AS min_fired {_FIRED_WAITING_SQL}"
     ).fetchone()
     scheduled = c.execute("SELECT min(next_due_at) FROM agent_wakeup_schedules WHERE status='active'").fetchone()[0]
     ttl = float(self.settings.message_ttl_sec)
@@ -1295,8 +1300,7 @@ class WakeupsMixin:
         label = f'{hours:g} hours' if hours >= 1 else f'{ttl:g} seconds'
         reason = f'not delivered within {label}'
         expired = c.execute(
-          "SELECT w.id, w.message_id FROM agent_wakeups w JOIN messages m ON m.id=w.message_id "
-          "WHERE w.state='fired' AND m.state='waiting' AND w.fired_at <= ?",
+          f"SELECT w.id, w.message_id {_FIRED_WAITING_SQL} AND w.fired_at <= ?",
           (now - ttl,),
         ).fetchall()
         for row in expired:

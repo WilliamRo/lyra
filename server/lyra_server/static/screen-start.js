@@ -29,6 +29,7 @@
 window.LyraScreenStart.access = async function (view, preferred, current, start, check, settled) {
   if (S.role !== 'owner' || $('access-drawer')) return;
   const path = '/api/v1/screen/';
+  const unified = !!S.board.settings?.screen_live;  // Task #561: one grant for a tab, so only the history is left here.
   const dialog = h('dialog', { id: 'access-drawer', class: 'drawer-sheet', 'aria-labelledby': 'access-title' });
   const title = h('h2', { id: 'access-title' }), sub = h('small');
   const privacy = h('div', { class: 'fa-privacy' }, icon('info', 16),
@@ -70,7 +71,7 @@ window.LyraScreenStart.access = async function (view, preferred, current, start,
   }
   function render() {
     const history = view === 'history';
-    title.textContent = history ? 'Access history' : 'Full access';
+    title.textContent = history ? unified ? 'Control history' : 'Access history' : 'Full access';
     sub.textContent = history ? 'Last 30 days · Owner only' : 'Owner only · This tab';
     privacy.hidden = !history;
     body.replaceChildren();
@@ -167,10 +168,18 @@ window.LyraScreenStart.access = async function (view, preferred, current, start,
 
   const actions = { start: 'Session started', stop: 'Session ended', allow: 'Access allowed', revoke: 'Access revoked',
     share: 'Shared draft', unshare: 'Sharing off', composer_read: 'Read draft', composer_edit: 'Edited draft',
-    resume: 'Resumed', pause: 'Paused', send: 'Message sent', undo: 'Edit undone', look: 'Viewed page', show: 'Opened page' };
+    resume: 'Resumed', pause: 'Paused', send: 'Message sent', undo: 'Edit undone', look: 'Viewed page', show: 'Opened page',
+    go: 'Opened page', point: 'Pointed at something', arrange: 'Moved a panel', find: 'Filled in a search', run: 'Took several steps',
+    discover: 'Checked what is possible', ask: 'Asked for control', decline: 'Declined', handover: 'Took over', attach: 'Tab loaded again',
+    detach: 'Tab left', interrupt: 'Interrupted by you', draw: 'Drew on the page', clear_mark: 'Removed a mark',
+    clear_all: 'Removed all marks', capture: 'You drew for the agent' };
   const reasons = { owner: 'Stopped by you', revoked: 'Access stopped', idle: '5 min idle', expired: '2 h limit',
     hidden: 'Tab hidden', private: 'Private view', replaced: 'Replaced', reload: 'Reloaded', closed: 'Tab closed',
-    ownership_lost: 'Tab lost', restart: 'Server restarted', logout: 'Signed out' };
+    ownership_lost: 'Tab lost', restart: 'Server restarted', logout: 'Signed out',
+    ...(unified && { idle: 'You were away', expired: 'Time was up', agent: 'Ended by the agent' }) };
+  const refused = { owner_active: 'You were active', owner_writing: 'You were writing', owner_dialog: 'A dialog was open',
+    protected: 'Private view', hidden: 'Tab in the background', chat_not_open: 'Chat not open', view_not_found: 'Not found',
+    target_changed: 'Draft had changed', unknown: 'No answer', unavailable: 'Not available' };
   function timeline() {
     const groups = new Map();
     for (const e of events) {
@@ -197,30 +206,32 @@ window.LyraScreenStart.access = async function (view, preferred, current, start,
       const state = isActive ? active.paused ? 'Paused' : 'Active' : reasons[ended?.reason] || ended?.reason || 'Ended';
       const list = h('details', { class: 'fa-session', open: isActive },
         h('summary', {}, h('div', { class: 'fa-person-row' }, face(a), who(a, range), h('b', { text: state })),
-          h('div', { class: 'fa-counts' }, icon('eye', 15), count(n('composer_read'), 'read'),
-            icon('edit', 15), count(n('composer_edit'), 'edit'), h('span', { text: count(chats.size, 'chat') })),
+          h('div', { class: 'fa-counts' }, icon('eye', 15), unified
+          ? count(['look', 'show', 'go', 'point', 'arrange', 'find', 'run', 'composer_read'].reduce((sum, kind) => sum + n(kind), 0), 'step')
+          : count(n('composer_read'), 'read'),
+            icon('edit', 15), count(n('composer_edit'), 'edit'), !unified && h('span', { text: count(chats.size, 'chat') })),
           clipped && h('small', { text: 'Counts cover loaded events only.' })));
       for (const e of items) {
-        const event = e.event_kind;
-        const extra = e.outcome !== 'ok' ? e.outcome : e.conversation_id ? chatName(e.conversation_id) : reasons[e.reason] || e.reason;
+        const event = e.event_kind, picture = e.reason === 'picture' && (event === 'look' ? 'Took a picture' : 'Took several steps and a picture');
+        const extra = e.outcome !== 'ok' ? unified && refused[e.outcome] || e.outcome : e.conversation_id ? chatName(e.conversation_id) : picture ? '' : reasons[e.reason] || e.reason;
         list.append(h('div', { class: 'fa-event' }, h('time', { text: time(e.created_at), title: day(e.created_at) }),
           icon(event === 'composer_edit' ? 'edit' : event === 'composer_read' ? 'eye' : 'clock', 15),
-          e.outcome === 'ok' ? actions[event] || event : event === 'composer_edit' ? 'Edit blocked' : 'Request blocked',
+          e.outcome === 'ok' ? picture || actions[event] || event : event === 'composer_edit' ? 'Edit blocked' : 'Request blocked',
           h('small', { text: extra })));
       }
       body.append(list);
     }
     if (!events.length) body.append(h('p', { text: 'No activity in the last 30 days.' }));
     if (next) body.append(button('ctl-face', 'Load older activity', () => load(null, null, true)));
-    body.append(button('quiet access-link', 'Full access settings', () => changeView('access')));
+    if (!unified) body.append(button('quiet access-link', 'Full access settings', () => changeView('access')));
     if (active) foot.append(
       button('ctl-face fa-stop-session', 'Stop session', () => load('revoke', { session_ref: active.session_ref })),
-      button('ctl-face', 'Revoke access', () => permit(person(active.agent_id), false)));
+      ...(unified ? [] : [button('ctl-face', 'Revoke access', () => permit(person(active.agent_id), false))]));
   }
   try {
     await ensureDrawerResize(dialog);
     if (!valid() || !current()) { dialog.remove(); return; }
-    title.textContent = view === 'history' ? 'Access history' : 'Full access';
+    title.textContent = view === 'history' ? unified ? 'Control history' : 'Access history' : 'Full access';
     privacy.hidden = view !== 'history';
     dialog.showModal();
     // Opening a private drawer pauses this tab. Show confirmed state in the timeline.

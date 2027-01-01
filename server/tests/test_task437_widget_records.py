@@ -879,6 +879,8 @@ class SchemaTests(_RecordsBase):
 
   def to_v65(self, path):
     with redirect_stdout(io.StringIO()):
+      self.assertEqual(load_script('downgrade_v79').main([str(path), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v78').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v77').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v76').main([str(path), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v75').main([str(path), '--yes']), 0)
@@ -915,7 +917,7 @@ class SchemaTests(_RecordsBase):
         c.execute(sql, args)
 
   def test_v65_backup_and_downgrade_v64(self):
-    self.assertEqual(SCHEMA_VERSION, 78)
+    self.assertEqual(SCHEMA_VERSION, 80)
     self.assertEqual(backup.TABLES[-7:], TABLES)
     script = REPO / 'scripts/downgrade_v64.py'
     if os.name == 'posix':
@@ -946,7 +948,7 @@ class SchemaTests(_RecordsBase):
           self.assertEqual(raw.execute('PRAGMA user_version').fetchone()[0], 64)
         self.assertEqual(self.script(empty, '--yes')[0], 2)                                  # already v64
         with closing(Database(empty)) as db:
-          self.assertEqual((db._version(), self.schema(db.conn), db.one('SELECT COUNT(*) FROM idle_policy')[0]), (78, current, 1))
+          self.assertEqual((db._version(), self.schema(db.conn), db.one('SELECT COUNT(*) FROM idle_policy')[0]), (80, current, 1))
         self.assertEqual(self.to_v65(empty), v65)
       with closing(Database(empty)):
         pass
@@ -956,7 +958,9 @@ class SchemaTests(_RecordsBase):
         db._migrate_v75()
         db._migrate_v76()
         db._migrate_v77()
-        db._migrate_v78()         # safe to run again
+        db._migrate_v78()
+        db._migrate_v79()         # safe to run again
+        db._migrate_v80()
         self.assertEqual((self.schema(db.conn), db.one('SELECT COUNT(*) FROM idle_policy')[0]), (current, 1))
       self.to_v65(empty)
       with closing(sqlite3.connect(empty)) as raw, raw:
@@ -979,7 +983,7 @@ class SchemaTests(_RecordsBase):
         self.assertEqual((raw.execute('PRAGMA foreign_key_check').fetchall(), raw.execute('PRAGMA integrity_check').fetchone()[0]), ([], 'ok'))
         self.assertEqual(raw.execute('SELECT title FROM widget_states WHERE message_id=?', (self.mid,)).fetchone(), ('Board',))
       with closing(Database(copy)) as db:
-        self.assertEqual((db._version(), self.schema(db.conn), db.one('SELECT COUNT(*) FROM widget_records')[0]), (78, current, 0))
+        self.assertEqual((db._version(), self.schema(db.conn), db.one('SELECT COUNT(*) FROM widget_records')[0]), (80, current, 0))
       backup.restore(snap, tmp / 'again.sqlite')
       self.to_v65(tmp / 'again.sqlite')
       self.assertEqual(self.script(tmp / 'again.sqlite', '--yes', '--force', '--export', export)[0], 2)   # never overwrites

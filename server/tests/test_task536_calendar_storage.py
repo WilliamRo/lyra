@@ -49,7 +49,7 @@ class CalendarStorageTests(unittest.TestCase):
     self.assertNotIn('Private fixture', buf.getvalue())
 
   def test_migration_fresh_parity_idempotence_and_offline_empty_round_trip(self):
-    self.assertEqual(db.SCHEMA_VERSION, 78)
+    self.assertEqual(db.SCHEMA_VERSION, 80)
     as_v73(self.path)
     with closing(sqlite3.connect(self.path)) as c:
       before = self.shape(c)
@@ -58,13 +58,15 @@ class CalendarStorageTests(unittest.TestCase):
     for _ in range(2):
       with closing(db.Database(self.path)) as store:
         self.assertEqual(store.one('PRAGMA temp_store')[0], 2)
-        self.assert_version(store.conn, 78)
+        self.assert_version(store.conn, 80)
         self.assertEqual(self.shape(store.conn), self.current)
         store._migrate_v74()
         store._migrate_v75()
         store._migrate_v76()
         store._migrate_v77()
         store._migrate_v78()
+        store._migrate_v79()
+        store._migrate_v80()
         self.assertEqual(self.shape(store.conn), self.current)
       as_v74(self.path)
       p = subprocess.run([sys.executable, '-B', str(SCRIPTS / 'downgrade_v73.py'), str(self.path), '--yes'],
@@ -154,7 +156,8 @@ class CalendarStorageTests(unittest.TestCase):
         self.assertEqual([dict(r) for r in store.all(f'SELECT * FROM {table} ORDER BY id')], rows)
     as_v74(self.path)
     for entry in expected["calendar_entries"]:
-      for k in ("important", "important_owner_vetoed", "parent_id", "parent_review"):
+      for k in ("important", "important_owner_vetoed", "parent_id", "parent_review",
+                "critical", "location", "due_minute", "last_move_from_due_minute"):
         entry.pop(k)
     self.command(0, '--dry-run', '--force', '--export', str(self.out))
     for opts in ([], ['--force'], ['--export', str(self.out)]):

@@ -31,11 +31,13 @@
     { cmd: 'storage', alias: ['disk', 'cleanup', 'backups'], label: 'Lyra Server Storage', sub: 'Disk use, backups and cleanup',
       to: 'storage-title' },
     { cmd: 'show', alias: [], label: 'Share this tab', ownerOnly: true,
-      sub: 'Let a Senator show you pages for 30 minutes', run: () => screenEvent('manual') },
+      sub: 'Let a Senator show you pages for 30 minutes', run: () => screenEvent('manual'),
+      live: { label: 'Agent control', sub: 'Let an agent control this tab, for as long as you choose' } },
     { cmd: 'access', alias: ['full-access'], label: 'Full access', ownerOnly: true,
-      sub: 'Manage senators and start a session in this tab', run: () => screenEvent('access') },
+      sub: 'Manage senators and start a session in this tab', run: () => screenEvent('access'), live: false },
     { cmd: 'access-history', alias: [], label: 'Access history', ownerOnly: true,
-      sub: 'Review the last 30 days or stop access', run: () => screenEvent('history') },
+      sub: 'Review the last 30 days or stop access', run: () => screenEvent('history'),
+      live: { label: 'Control history', sub: 'What agents did in your tabs in the last 30 days' } },
     { cmd: 'wakeups', alias: ['timers', 'alarms'], label: 'Wakeups',
       sub: 'Scheduled timers and task, release or CI wakeups', ownerOnly: true, run: openWakeupsDialog },
     { cmd: 'calendar', alias: ['schedule'], label: 'Calendar',
@@ -56,7 +58,9 @@
   function commands(q) {
     if (isGuest()) return [];
     const typed = q.slice(1).trim().toLowerCase();
-    return COMMANDS.filter((c) => (!c.ownerOnly || isOwner())
+    const live = !!S.board?.settings?.screen_live;  // Task #561: one grant, so there is no list of who may ask for one
+    return COMMANDS.map((c) => (live && c.live ? { ...c, ...c.live } : c)).filter((c) => (!c.ownerOnly || isOwner())
+      && !(live && c.live === false)
       && (!typed || [c.cmd, ...c.alias].some((n) => n.startsWith(typed))
         || c.label.toLowerCase().includes(typed)))
       .map((c) => ({ key: 'cmd:' + c.cmd, sec: 'commands', glyph: '/', kind: '/' + c.cmd, code: true, label: c.label,

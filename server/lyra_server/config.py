@@ -449,6 +449,7 @@ class Settings:
   quota_hard_pct: float = 95.0
   storage_quota_gb: float = 10.0
   message_ttl_sec: int = 86400
+  mcp_waiting_ttl_sec: int = 86400
   lease_sec: int = 30
   max_attempts: int = 5
   invite_ttl_sec: int = 86400
@@ -545,6 +546,7 @@ class Settings:
   # Task #255: opt-in. Off (the default) a webhook carries ids only. On, it also carries the sender, the message text
   # cut to mcp_events_body_max_bytes (kept within 256..16384) and attachment metadata, for chats the seat belongs to.
   mcp_events_include_body: bool = False
+  screen_control_v2: bool = False  # Task #561, enable only with the matching page
   mcp_events_body_max_bytes: int = 4096
   # Task #253: attachments over MCP. Sizes are decoded bytes; the request body cap must hold the base64 of an upload.
   mcp_upload_max_bytes: int = 2 * 1024 * 1024
@@ -815,6 +817,8 @@ def validate(s):
     problems.append('LYRA_EXTERNAL_STORE_LOOPBACK_PORT must be between 0 and 65535')
   elif s.external_store_loopback_port and s.external_store_loopback_port == s.port:
     problems.append('LYRA_EXTERNAL_STORE_LOOPBACK_PORT must not equal LYRA_PORT')
+  if s.mcp_waiting_ttl_sec < 1:
+    problems.append('LYRA_MCP_WAITING_TTL_SEC must be positive')
   if s.upload_ttl_sec < 60:
     problems.append('LYRA_UPLOAD_TTL_SEC must be at least 60')
   if s.event_retention_days < 1:
@@ -939,6 +943,7 @@ def describe(s):
     'checkin_ttl_sec': s.checkin_ttl_sec,
     'checkin_busy_grace_sec': s.checkin_busy_grace_sec,
     'message_ttl_sec': s.message_ttl_sec,
+    'mcp_waiting_ttl_sec': s.mcp_waiting_ttl_sec,
     'invite_ttl_sec': s.invite_ttl_sec,
     'remember_me_days': s.remember_me_days,
     'guest_shell_remember_days': s.guest_shell_remember_days,

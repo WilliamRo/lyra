@@ -172,14 +172,33 @@
 
 .wi-queue-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: .45rem;
+  min-height: 28px;
 }
 .wi-queue-caption {
   font-size: .78rem;
 }
 .wi-queue-caption::before {
   content: '· ';
+}
+.wi-clear-btn {
+  margin-left: auto;
+  flex: none;
+  min-height: 28px;
+  padding: .24rem .62rem;
+  font-size: .8rem;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.wi-clear-error {
+  margin: 0;
+  font-size: .82rem;
+}
+.wi-queue-caption[hidden],
+.wi-clear-btn[hidden],
+.wi-clear-error[hidden] {
+  display: none;
 }
 
 .wi-queue-list {
@@ -440,6 +459,10 @@
     min-height: 36px;
     padding: .2rem .55rem;
   }
+  .wi-clear-btn {
+    min-height: 44px;
+    padding: .35rem .75rem;
+  }
 }
 @media (width < 640px) {
   .wi-batch-link.ctl-face,
@@ -448,8 +471,19 @@
     height: auto;
     border: 0 solid transparent;
   }
+  .wi-clear-btn.ctl-face {
+    min-height: var(--ctl-hit);
+    height: var(--ctl-hit);
+    padding: var(--ctl-inset-y, 5px) .7rem;
+    font-size: .84rem;
+    border: 0 solid transparent;
+  }
+  .wi-clear-btn.ctl-face[hidden] {
+    display: none;
+  }
   .wi-batch-link.ctl-face:focus-visible,
-  .wi-open-btn.ctl-face:focus-visible {
+  .wi-open-btn.ctl-face:focus-visible,
+  .wi-clear-btn.ctl-face:focus-visible {
     outline: none;
   }
 }

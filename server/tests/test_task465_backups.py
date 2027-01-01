@@ -384,6 +384,8 @@ class SchemaTests(BackupCase):
 
   def to_v67(self, path):
     with redirect_stdout(io.StringIO()):
+      self.assertEqual(load('downgrade_v79', ROOT / 'scripts' / 'downgrade_v79.py').main([str(path), '--yes']), 0)
+      self.assertEqual(load('downgrade_v78', ROOT / 'scripts' / 'downgrade_v78.py').main([str(path), '--yes']), 0)
       self.assertEqual(load('downgrade_v77', ROOT / 'scripts' / 'downgrade_v77.py').main([str(path), '--yes']), 0)
       self.assertEqual(load('downgrade_v76', ROOT / 'scripts' / 'downgrade_v76.py').main([str(path), '--yes']), 0)
       self.assertEqual(load('downgrade_v75', ROOT / 'scripts' / 'downgrade_v75.py').main([str(path), '--yes']), 0)
@@ -427,8 +429,10 @@ class SchemaTests(BackupCase):
         db._migrate_v75()
         db._migrate_v76()
         db._migrate_v77()
-        db._migrate_v78()  # safe to run again
-        self.assertEqual((db._version(), self.shape(db.conn)), (78, current))
+        db._migrate_v78()
+        db._migrate_v79()  # safe to run again
+        db._migrate_v80()
+        self.assertEqual((db._version(), self.shape(db.conn)), (80, current))
     as_v66(copy)
     with closing(Database(copy)) as db:
       self.assertEqual(self.shape(db.conn), current)
@@ -446,8 +450,9 @@ class SchemaTests(BackupCase):
     counts = backup.row_counts(copy)
     self.assertEqual({**counts, 'atrium_bar': 0, 'guest_atrium_items': 0, 'guest_atrium_state': 0,
                       'calendar_entries': 0, 'calendar_entry_history': 0, 'calendar_entry_attachments': 0,
+                      'calendar_reminders': 0, 'calendar_reminder_deliveries': 0,
                       'screen_drafts': 0, 'screen_draft_audit': 0,
-                      'screen_access_eligibility': 0, 'screen_access_audit': 0,
+                      'screen_access_eligibility': 0, 'screen_access_audit': 0, 'screen_leases': 0,
                       'widget_shares': 0, 'widget_share_media': 0,
                       'agent_wakeups': 0, 'agent_wakeup_audit': 0,
                       'external_store': 0, 'remote_files': 0, 'store_deletes': 0, 'widget_code_revisions': 0,
@@ -474,7 +479,7 @@ class SchemaTests(BackupCase):
       self.assertEqual(c.execute('PRAGMA foreign_key_check').fetchall(), [])
     self.assertTrue(list((self.tmp / 'attachments').glob('??/*.bin')))     # the files themselves stay
     with closing(Database(copy)) as db:
-      self.assertEqual(db._version(), 78)
+      self.assertEqual(db._version(), 80)
 
 
 if __name__ == '__main__':

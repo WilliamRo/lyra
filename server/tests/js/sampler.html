@@ -1,0 +1,102 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Sampler</title>
+<style>
+  /* One tile for each thing a style sheet can do that the painter of screen-paint.js has to draw by itself (Task #565). */
+  :root { color-scheme: light dark; --ink: light-dark(#1f2937, #e5e7eb); --paper: light-dark(#fdfcf8, #1b1d21); --line: light-dark(#c9cdd4, #4b5059); --leaf: #2f7d5b; --clay: #b5532c; --sky: #3b6fb5; }
+  body { margin: 0; padding: 16px; background: var(--paper); color: var(--ink); font: 14px/1.45 system-ui, sans-serif; }
+  main { display: grid; grid-template-columns: repeat(6, 1fr); gap: 14px; }
+  section { position: relative; height: 128px; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  .b { position: absolute; width: 70px; height: 60px; border-radius: 6px; color: #fff; padding: 4px 6px; }
+  .cut { overflow: hidden; height: 50px; border: 1px solid var(--line); }
+  .cut i { position: absolute; width: 60px; height: 30px; background: var(--clay); right: 8px; bottom: 6px; }
+  .cut.at { position: relative; margin-top: 6px; height: 30px; } .cut.at i { bottom: -12px; background: var(--leaf); }
+  .tag { display: inline-block; position: relative; padding: 4px 10px; background: light-dark(#e8efe9, #26352d); }
+  .tag::before { content: ''; position: absolute; inset: 0 auto 0 0; width: 4px; background: var(--leaf); }
+  .tag::after { content: '7'; position: absolute; top: -8px; right: -10px; min-width: 18px; text-align: center; border-radius: 9px; background: var(--clay); color: #fff; font-size: 11px; line-height: 18px; }
+  .dot::before { content: ''; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--sky); margin-right: 7px; }
+  .row { display: flex; align-items: center; gap: 8px; margin-top: 10px; } .row::before { content: ''; width: 12px; height: 12px; background: var(--leaf); } .row::after { content: '→'; margin-left: auto; }
+  .icon { display: inline-grid; place-items: center; width: 34px; height: 34px; } .icon::before { content: ''; grid-area: 1 / 1; width: 26px; height: 26px; border-radius: 50%; background: light-dark(#f0d9c8, #5a3a28); } .icon b { grid-area: 1 / 1; position: relative; }
+  .roll { height: 108px; overflow: auto; margin: -2px; } .roll h4 { position: sticky; top: 0; margin: 0; background: light-dark(#eef1f5, #2a2e35); padding: 3px 6px; } .roll p { margin: 4px 6px; }
+  .tilt { width: 110px; padding: 6px; margin: 24px 0 0 20px; background: light-dark(#f3e6b8, #57501f); transform: rotate(-9deg) scale(.95); border: 1px solid var(--line); }
+  .up { position: absolute; right: 12px; bottom: 12px; transform: rotate(-90deg); transform-origin: right bottom; translate: 0 -60px; font-size: 12px; }
+  .fade { height: 46px; background: var(--sky); mask-image: linear-gradient(to right, #000 20%, transparent); } .half { position: relative; opacity: .45; height: 50px; } .half .b { height: 34px; }
+  .stripes { height: 24px; background: linear-gradient(90deg, var(--leaf) 30%, var(--clay) 0 60%, var(--sky) 0); margin-bottom: 6px; } .thin { height: 24px; background: repeating-linear-gradient(45deg, var(--line) 0 4px, transparent 4px 12px); margin-bottom: 6px; } .soft { height: 34px; background: radial-gradient(circle at 30% 50%, var(--clay), transparent 60%), light-dark(#eee, #333); }
+  .pie { width: 92px; height: 92px; border-radius: 50%; background: conic-gradient(var(--leaf) 0 35%, var(--clay) 0 62%, var(--sky) 0); float: left; } .hole { width: 60px; height: 60px; margin: 16px 0 0 112px; border: 9px solid var(--leaf); border-right-color: var(--clay); border-radius: 50%; }
+  .lines div { height: 20px; margin-bottom: 7px; border: 2px dashed var(--clay); } .lines div + div { border: 3px dotted var(--sky); } .lines div + div + div { border: 0; border-left: 5px solid var(--leaf); border-bottom: 1px solid var(--ink); border-radius: 0 12px 12px 0; }
+  .lines hr { border: 0; border-top: 8px solid var(--leaf); width: 70px; margin: 0 0 6px; } .lines .both { border-top: 14px solid var(--sky); border-bottom: 4px solid var(--clay); } .lines i { position: absolute; top: 82px; } .tip { left: 92px; border: 20px solid transparent; border-bottom-color: var(--leaf); } .post { left: 142px; height: 38px; border-left: 12px solid var(--clay); }
+  .deep { width: 90px; height: 44px; margin: 10px 14px; border-radius: 10px; background: light-dark(#fff, #2b2f36); box-shadow: 0 6px 16px rgba(20, 40, 80, .35), 0 0 0 3px var(--sky); } .in { width: 110px; height: 20px; margin: 18px 4px; border: 4px solid var(--leaf); border-radius: 8px; box-shadow: inset 0 0 0 2px var(--clay), inset 0 -6px 0 light-dark(#f2d9cd, #55331f); }
+  ul, ol { margin: 0; padding-left: 24px; } .sq { list-style: square; }
+  .wide { letter-spacing: .14em; text-transform: uppercase; font-size: 12px; } .long { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 150px; } .two { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .shine { font: 700 30px/1.2 Georgia, serif; background: linear-gradient(90deg, var(--leaf), var(--sky)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .thread { position: absolute; right: 8px; top: 8px; width: 66px; line-height: 24px; } .thread i { display: block; height: 18px; margin-top: 5px; border: 1px dashed var(--ink); border-radius: 9px 2px; } .thread i + i { border: 2px dotted var(--clay); border-radius: 99px; } .thread u { text-decoration: underline dashed 4px var(--clay); } .thread s { font-size: 20px; text-decoration-thickness: 5px; }
+  .snip { width: 120px; height: 44px; background: var(--leaf); clip-path: inset(6px 20px 10px 0); } .leaf { width: 80px; height: 50px; background: var(--clay); clip-path: path("M0 25 Q40 -20 80 25 Q40 70 0 25"); }
+  table { border-collapse: collapse; } td, th { border: 1px solid var(--line); padding: 2px 9px; text-align: right; } tr:nth-child(even) { background: light-dark(#eef4f0, #223029); } th { background: light-dark(#dfe8e2, #2c3d34); }
+  .num { font-variant-numeric: tabular-nums; } mark { background: #ffe08a; color: #222; } kbd { border: 1px solid var(--line); border-bottom-width: 3px; border-radius: 4px; padding: 0 5px; }
+  img { width: 84px; height: 84px; object-fit: cover; border-radius: 50%; } .news { columns: 2; column-gap: 14px; font-size: 11px; }
+  .spin { display: inline-block; width: 40px; height: 40px; margin-right: 8px; border: 6px solid var(--line); border-top-color: var(--clay); border-radius: 50%; box-sizing: border-box; } .spin.half { border-color: var(--leaf) var(--leaf) transparent transparent; opacity: 1; position: static; }
+  .twice { height: 18px; margin-top: 8px; border: 6px double var(--leaf); } .beads { height: 22px; margin-top: 8px; border: 4px dotted var(--sky); border-radius: 12px; }
+  .back { display: inline-block; transform: scaleX(-1); font-size: 26px; margin-right: 16px; } .slant { display: inline-block; transform: skewX(-18deg); padding: 4px 12px; background: var(--sky); color: #fff; }
+  .card { width: 130px; margin: 12px 0 0 12px; padding: 6px 8px; transform: rotate(6deg); background: light-dark(#fff, #30343b); border: 1px solid var(--line); border-radius: 6px; box-shadow: 4px 8px 12px rgba(20, 30, 60, .4); font-size: 12px; }
+  .pair { display: flex; gap: 12px; perspective: 600px; } .flip { position: relative; width: 84px; height: 96px; transform-style: preserve-3d; } .flip.over { transform: rotateY(180deg); } .flip div { position: absolute; inset: 0; border-radius: 8px; backface-visibility: hidden; display: grid; place-items: center; color: #fff; background: var(--leaf); } .flip div + div { background: var(--clay); transform: rotateY(180deg); }
+  .hung { display: inline-block; width: 46px; height: 46px; background: var(--leaf); clip-path: polygon(50% 0, 100% 100%, 0 100%); } .cast { display: inline-block; margin: 8px 12px; filter: drop-shadow(3px 5px 4px light-dark(#557, #000)); } .grey { filter: grayscale(1); width: 46px; height: 46px; } .mist { filter: blur(3px); } .pale { filter: brightness(1.3) saturate(.5); background: var(--clay); color: #fff; padding: 2px 8px; display: inline-block; }
+  .mix { position: relative; isolation: isolate; height: 100px; } .mix i { position: absolute; width: 70px; height: 70px; border-radius: 50%; mix-blend-mode: light-dark(multiply, screen); } @media (prefers-color-scheme: light) { .mix i { mix-blend-mode: multiply; } } @media (prefers-color-scheme: dark) { .mix i { mix-blend-mode: screen; } }
+  .glass { position: absolute; left: 8px; right: 8px; top: 48px; height: 44px; border-radius: 10px; backdrop-filter: blur(12px); background: light-dark(rgba(255, 255, 255, .2), rgba(40, 44, 52, .2)); border: 1px solid var(--line); text-align: center; line-height: 44px; }
+  .tall { writing-mode: vertical-rl; height: 106px; font-size: 16px; line-height: 1.5; float: right; } .side { writing-mode: vertical-rl; float: left; font-size: 12px; height: 106px; }
+  .steps { list-style: none; counter-reset: step 20; padding: 0; } .steps li { counter-increment: step; margin-bottom: 8px; } .steps li::before { content: counter(step); display: inline-block; width: 20px; height: 20px; margin-right: 8px; border-radius: 50%; background: var(--leaf); color: #fff; text-align: center; line-height: 20px; font-size: 12px; } .steps li::after { content: " (" attr(data-of) ")"; color: var(--sky); }
+  .ticks li::marker { content: "✓ "; color: var(--leaf); } .ticks { padding-left: 20px; } .two-up { display: flex; gap: 6px; }
+  .glow { font-size: 24px; font-weight: 800; line-height: 1; height: 46px; text-shadow: 6px 22px 2px var(--clay); } .hollow { font: 700 26px/1.2 Georgia, serif; color: transparent; -webkit-text-stroke: 1px var(--clay); } .under { text-decoration: underline; text-underline-offset: 12px; text-decoration-thickness: 4px; text-decoration-color: var(--clay); font-size: 18px; }
+  progress, meter { width: 150px; display: block; margin-bottom: 7px; } .own { appearance: none; width: 140px; height: 6px; margin: 8px 0; border-radius: 3px; background: var(--line); accent-color: #2f7d5b; }
+  .wall { height: 46px; margin-bottom: 8px; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Ccircle cx='10' cy='10' r='6' fill='%23b5532c'/%3E%3C/svg%3E") 4px 3px / 24px 24px; } .once { height: 48px; border: 1px solid var(--line); background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20' fill='%233b6fb5'/%3E%3C/svg%3E") no-repeat right 10px center / 60px auto; }
+  .cuts i { display: inline-block; width: 52px; height: 48px; margin: 0 4px 4px 0; background: linear-gradient(135deg, var(--leaf), var(--sky)); } .pit { width: 130px; height: 50px; border-radius: 10px; background: light-dark(#f4f1ea, #2a2d33); box-shadow: inset 0 3px 10px rgba(30, 20, 0, .45); } .lean { width: 90px; height: 24px; margin: 14px 20px; background: var(--leaf); transform: rotate(-5deg); box-shadow: 0 6px 8px rgba(0, 0, 0, .4); }
+  .large { zoom: 1.4; } .small { transform: scale(.8); transform-origin: left top; width: 180px; border: 2px solid var(--leaf); padding: 4px 8px; } .hang { width: 74px; height: 74px; border-radius: 12px; transform: rotate(12deg); margin: 14px 14px 0 12px; border: 7px solid var(--leaf); box-sizing: border-box; }
+</style>
+<main>
+  <section aria-label="Levels"><div style="isolation: isolate"><div class="b" style="left: 12px; top: 10px; background: var(--leaf); z-index: 3">three</div><div class="b" style="left: 52px; top: 30px; background: var(--clay); z-index: 1">one</div><div class="b" style="left: 92px; top: 48px; background: var(--sky); z-index: 2">two</div><div class="b" style="left: 130px; top: 8px; background: #888; z-index: -1">below</div><p style="margin: 24px 0 0 150px; height: 26px; background: #f2c14e; color: #222">plain</p></div></section>
+  <section aria-label="Cut or not"><div class="cut">static parent<i></i></div><div class="cut at">placed parent<i></i></div></section>
+  <section aria-label="Before and after"><span class="tag">Marked</span><p class="dot" style="margin: 10px 0 0">measured</p><div class="row"><span>in a row</span></div><div class="icon" style="position: absolute; right: 10px; top: 8px"><b>i</b></div></section>
+  <section aria-label="Sticky"><div class="roll"><h4>North</h4><p>first line</p><p>second line</p><p>third line</p><p>fourth line</p><p>fifth line</p><p>sixth line</p></div></section>
+  <section aria-label="Turned"><div class="tilt">Turned a little</div><span class="up">upwards</span></section>
+  <section aria-label="Fading"><div class="fade"></div><div class="half"><div class="b" style="left: 0; top: 8px; background: var(--leaf)">as a</div><div class="b" style="left: 50px; top: 14px; background: var(--clay)">whole</div></div></section>
+  <section aria-label="Gradients"><div class="stripes"></div><div class="thin"></div><div class="soft"></div></section>
+  <section aria-label="Around"><div class="pie"></div><div class="hole"></div></section>
+  <section aria-label="Borders" class="lines"><div></div><div></div><div></div><hr><hr class="both"><i class="tip"></i><i class="post"></i></section>
+  <section aria-label="Shadows"><div class="deep"></div><div class="in"></div></section>
+  <section aria-label="Lists"><ul><li>leaf<ol><li>north<li>south</ol><li>stem</ul><ul class="sq"><li>root</ul></section>
+  <section aria-label="Words"><div class="wide">Wide letters</div><div><u>under</u> <s>through</s> <mark>marked</mark> <kbd>K</kbd> H<sub>2</sub>O</div><div class="long">A line that is much too long for its box</div><div class="two" style="font-size: 12px">Two lines of a text that goes on and on for quite a while, and then some more of it after that, so that it has to be cut.</div></section>
+  <section aria-label="Fields"><label><input type="checkbox" checked> a</label> <label><input type="checkbox"> b</label> <label><input type="radio" checked> c</label> <label><input type="radio"> d</label><br><input placeholder="A meadow" size="14"> <button>Save</button><br><select style="margin-top: 6px"><option>Clay<option>Sand</select> <input type="range" value="30" style="width: 90px"></section>
+  <section aria-label="Drawing"><svg viewBox="0 0 160 100" width="176" height="110"><defs><linearGradient id="g"><stop stop-color="#2f7d5b"/><stop offset="1" stop-color="#3b6fb5"/></linearGradient></defs><path d="M10 90 C40 10 70 10 90 60 S140 90 150 20" fill="none" stroke="url(#g)" stroke-width="5"/><circle cx="90" cy="60" r="7" fill="#b5532c"/><text x="12" y="20" font-size="13" fill="currentColor">Growth</text></svg></section>
+  <section aria-label="Pictures"><canvas id="k" width="84" height="84"></canvas> <img id="i" alt=""></section>
+  <section aria-label="Table"><table class="num"><tr><th>m<th>mm<th>n<tr><td>1<td>71.5<td>30<tr><td>2<td>42.1<td>28<tr><td>3<td>9.0<td>7</table></section>
+  <section aria-label="Shine"><div class="shine">Meadow</div><details open><summary>Open</summary>inside</details><details><summary>Closed</summary>hidden</details></section>
+  <section aria-label="Clipped"><div class="snip"></div><div class="leaf"></div><div class="thread"><u>dashed</u><br><s>struck</s><i></i><i></i></div></section>
+  <section aria-label="Columns"><div class="news">Each plant was measured twice, by the ditch and on the hill. The leaves by the ditch grew the most of all, about nine millimetres since Monday, and those on the hill only two.</div></section>
+  <section aria-label="Rings"><span class="spin"></span><span class="spin half"></span><span class="spin" style="border: 5px dashed var(--sky)"></span><div class="twice"></div><div class="beads"></div></section>
+  <section aria-label="Mirrored"><span class="back">R→</span><span class="slant">slanted</span><div class="card">A note that is turned, on <b>three lines</b>, with a shadow of its own</div></section>
+  <section aria-label="Two sides"><div class="pair"><div class="flip"><div>front</div><div>wrong</div></div><div class="flip over"><div>wrong</div><div>back</div></div></div></section>
+  <section aria-label="Filters"><span class="cast"><i class="hung"></i></span><img class="grey" id="j" alt=""> <b class="mist">misty</b><br><span class="pale">pale</span></section>
+  <section aria-label="Blending"><div class="mix"><i style="left: 10px; top: 4px; background: #d8a13c"></i><i style="left: 50px; top: 4px; background: #4f8fc0"></i><i style="left: 30px; top: 32px; background: #b55a7a"></i></div></section>
+  <section aria-label="Glass"><b style="font-size: 22px">Behind glass</b><div style="height: 76px; background: repeating-linear-gradient(90deg, #222 0 20px, #f2c14e 0 40px)"></div><div class="glass">In front</div></section>
+  <section aria-label="Upright"><div class="tall">春天的草地，二〇二七年。AB 12 号</div><div class="side">Leaves per week</div></section>
+  <section aria-label="Counted"><ol class="steps"><li data-of="3">sow<li data-of="3">water<li data-of="3">wait</ol><q>quoted</q></section>
+  <section aria-label="Marks"><div class="two-up"><ul class="ticks"><li>one<li>two</ul><ol style="list-style: lower-roman"><li>a<li>b<li>c<li>d</ol><ol style="list-style: upper-alpha" start="3"><li>x<li>y</ol></div><ul style="list-style: circle inside; padding: 0"><li>inside</ul></section>
+  <section aria-label="Glow"><div class="glow">Glowing</div><div class="hollow">Hollow</div><span class="under">Underlined</span></section>
+  <section aria-label="Bars"><progress value=".4"></progress><meter value="6" max="10"></meter><input type="range" class="own" value="70"><hr></section>
+  <section aria-label="Behind"><div class="wall"></div><div class="once"></div></section>
+  <section aria-label="Cuts" class="cuts"><i style="clip-path: circle(40%)"></i><i style="clip-path: ellipse(50% 30% at 50% 40%)"></i><i style="clip-path: polygon(0 0, 70% 0, 100% 50%, 70% 100%, 0 100%, 30% 50%)"></i><i style="clip-path: inset(4px 2px round 12px)"></i></section>
+  <section aria-label="Pits"><div class="pit"></div><div class="lean"></div></section>
+  <section aria-label="Sizes"><div class="large">larger <b>text</b></div><div class="small">smaller, in a box with a border</div></section>
+  <section aria-label="Hung"><img class="hang" id="m" alt=""><canvas class="hang" id="n" width="74" height="74"></canvas></section>
+  <section aria-label="Windows"><div popover="manual" class="pane" style="background: #f2c14e">opened last</div><div popover="manual" class="pane" style="background: #3b6fb5">opened first</div></section>
+</main>
+<script>
+  const panes = [...document.querySelectorAll('.pane')], seat = () => { const r = panes[0].parentNode.getBoundingClientRect(); panes.forEach((x, i) => { x.style.left = r.left + 20 + 34 * i + 'px'; x.style.top = r.top + 26 + 22 * i + 'px'; }); };
+  for (const x of [...panes].reverse()) x.showPopover();
+  seat();
+  addEventListener('resize', seat);
+  document.querySelector('.roll').scrollTop = 38;
+  const k = document.querySelector('#k'), c = k.getContext('2d'), ray = c.createLinearGradient(0, 0, 84, 84);
+  ray.addColorStop(0, '#f2c14e'); ray.addColorStop(1, '#b5532c'); c.fillStyle = ray; c.fillRect(0, 0, 84, 84); c.fillStyle = '#fff'; c.beginPath(); c.arc(42, 42, 20, 0, 7); c.fill();
+  const p = document.createElement('canvas'); p.width = 120; p.height = 60; const d = p.getContext('2d'); d.fillStyle = '#3b6fb5'; d.fillRect(0, 0, 120, 60); d.fillStyle = '#f2c14e'; d.fillRect(40, 10, 40, 40); for (const id of 'ijm') document.getElementById(id).src = p.toDataURL();
+  const n = document.querySelector('#n').getContext('2d'); n.fillStyle = '#f2c14e'; n.fillRect(0, 0, 74, 74); n.fillStyle = '#b5532c'; n.fillRect(10, 10, 30, 20);
+</script>

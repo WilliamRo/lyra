@@ -2644,14 +2644,14 @@
         var ch = tb.children[i];
         if (ch.hidden) continue;
         var cs = css(ch);
-        if (ch === barEl) { used += cs ? px(cs.marginLeft) : 0; continue; }  // beside a narrow Search: that room is for the lines
+        if (ch === barEl) { used += cs ? px(cs.marginLeft) : 0; continue; }
         if (cs && (cs.display === 'none' || cs.position === 'absolute' || cs.position === 'fixed')) continue;
         var isTabs = !!(ch.classList && ch.classList.contains('tabs'));
         if (isTabs && phone) continue;                                      // a row of their own
         var r = ch.getBoundingClientRect();
         if (!isTabs && !(r.width > 0)) continue;
         if (phone && r.top > tRect.top + 48) continue;
-        used += (isTabs ? tabsSpan(ch, r, zoom) : r.width / zoom) + gap + (cs ? px(cs.marginLeft) + px(cs.marginRight) : 0);
+        used += (isTabs ? tabsSpan(ch, r, zoom) : ch.id === 'qs-open' && !phone ? SEARCH_ROOM : r.width / zoom) + gap + (cs ? px(cs.marginLeft) + px(cs.marginRight) : 0);
       }
       return Math.floor(tRect.width / zoom - used);
     }
@@ -2664,6 +2664,12 @@
         if (r.width > 0) right = Math.max(right, r.right);
       });
       return (right - navRect.left) / zoom + (nav.scrollLeft || 0) + unreadSpare(nav, zoom);
+    }
+
+    // Safari can call the width of something new "auto". Once offsetWidth is read, it has laid it out and knows.
+    function newWidth(n) {
+      var w = n.offsetWidth;
+      return root.getComputedStyle ? parseFloat(root.getComputedStyle(n).width) || 0 : w;
     }
 
     // Room kept for an everyday unread count, so reading a message or getting one never moves the icons: what the badge
@@ -2680,7 +2686,7 @@
         probe.style.position = 'absolute';
         probe.style.visibility = 'hidden';
         nav.parentNode.appendChild(probe);
-        unread99 = { size: size, px: parseFloat(root.getComputedStyle(probe).width) || 0 };
+        unread99 = { size: size, px: newWidth(probe) };
         probe.remove();
       }
       if (badge.hidden) return unread99.px + (parseFloat(root.getComputedStyle(tab).columnGap) || 0);
@@ -6712,6 +6718,10 @@
     // Widgets the Owner has turned on, drawn over the empty part of the header. The line is not part of the row's layout, so
     // it never takes an app's place. What it says comes from the server, or from an open widget in this tab.
     var LINE_ROOMY = 170;                                  // with less room than this, Search becomes an icon
+    // Search and the strip beside the tabs count as one, however wide Search is (Task #561). The strip stays free for the
+    // agent capsule and for a figure. As an icon Search leaves its width to the lines.
+    var SEARCH_ROOM = 180;
+    var lineKeep = [], lineSpared = 0;                     // what the forms of a capsule need there, from the last tab on, and what the lines gave up for it
     var LINE_SAVE_MS = 5000, LINE_SAVE_MAX_MS = 300000, LINE_GAP = 9;
     var bar = { rev: -1, items: [] };
     var barWanted = -1, barFetching = false, barAgain = false;
@@ -6720,7 +6730,7 @@
     var lineSaves = new Map();                             // mid -> { want, busy, out, mixed, at, fails, timer }
     var lineBox = null, lineProbe = null, lineCard = null, lineTimer = 0, lineHeld = 0;
     var lineBtns = new Map();                              // mid -> { btn, sig, spans }
-    var lineFree = -1, lineShape = '', lineTight = { key: '', on: false }, lineSeq = 0;
+    var lineFree = -1, lineRoom = -1, lineShape = '', lineTight = { key: '', on: false }, lineSeq = 0;
     var lineFonts = false, lineAlone = false;
     // Task #526: a window of 1024 px or more shows every widget of the bar, a narrower one those the Owner wants there as
     // well. For the others nothing is fetched, timed or drawn in it.
@@ -7218,23 +7228,27 @@
     function lineFirstRow(tb) {
       var box = tb.getBoundingClientRect(), zoom = box.width / tb.offsetWidth, search = doc.getElementById('qs-open');
       var next = barEl && barEl.isConnected ? barEl : search, at = next.getBoundingClientRect(), mid = search.getBoundingClientRect();
-      var row = { start: 0, end: (at.left - box.left) / zoom, top: (mid.top - box.top) / zoom, height: mid.height / zoom, two: false }, past = false;
+      var row = { start: 0, tab: 0, end: (at.left - box.left) / zoom, top: (mid.top - box.top) / zoom, height: mid.height / zoom, two: false }, past = false;
       for (var n = tb.firstElementChild; n && n !== next; n = n.nextElementSibling) {
         if (n === lineBox || (runFig && n === runFig.box)) continue;
         var r = n.getBoundingClientRect(), tabs = n.classList.contains('tabs');
         if (!(r.width > 0)) continue;
         if (r.top >= at.bottom || r.bottom <= at.top) row.two = row.two || tabs;
         else if (past) row.start += r.width / zoom + TABS_GAP;
-        else { row.start = Math.max(row.start, (r.left - box.left) / zoom + (tabs ? tabsSpan(n, r, zoom) : r.width / zoom)); past = tabs; }
+        else {
+          row.start = Math.max(row.start, (r.left - box.left) / zoom + (tabs ? tabsSpan(n, r, zoom) : r.width / zoom));
+          if (tabs) row.tab = row.start - unreadSpare(n, zoom);
+          past = tabs;
+        }
       }
       return row;
     }
 
     // The search box gives way only to the window, the pinned apps and the list of widgets, never to text or badges, so
-    // nothing moves while time passes or messages arrive. Open widgets do not count either. With the tabs in a row of their
-    // own atrium.css says how wide it is.
+    // nothing moves while time passes or messages arrive. Open widgets and an agent's capsule do not count either. Without
+    // lines it is enough that the capsule has room.
     function lineTightNow(tb) {
-      if (root.innerWidth < 960) return false;
+      if (root.innerWidth < 960 || !(tb.offsetWidth > 0)) return false;
       var curated = visibleCuratedEntries();
       var nav = tb.querySelector('.tabs');
       var tabs = nav ? Array.from(nav.querySelectorAll('.tab')).filter(function (t) { return t.getClientRects().length; }) : [];
@@ -7242,7 +7256,7 @@
       var lines = lineItems().filter(function (it) { var line = lineDoc(it); return !(line && line.runway && !line.frames.length); });      // not for a figure alone
       var key = [root.innerWidth, curated.length, lines.map(function (it) { return it.message_id; }).join(), tabs.length, lineFonts].join('/');
       if (key === lineTight.key) return lineTight.on;
-      if (!lines.length) { lineTight = { key: key, on: false }; return false; }
+      if (!lines.length && !curated.length) { lineTight = { key: key, on: false }; return false; }
       var zoom = tb.offsetWidth > 0 ? tb.getBoundingClientRect().width / tb.offsetWidth : 1;
       var room = rowRoom() || 0;
       tabs.forEach(function (t) {
@@ -7254,7 +7268,7 @@
       });
       var plan = computeStripLayout(curated, [], root.innerWidth, Math.max(cellPx(), room), false, cellPx());
       var cells = plan.curated.length + (plan.showOverflow ? 1 : 0);
-      lineTight = { key: key, on: room - (cells ? cells * cellPx() + 8 : 0) < LINE_ROOMY };
+      lineTight = { key: key, on: room - (cells ? cells * cellPx() + 8 : 0) < (lines.length ? LINE_ROOMY : LINE_ROOMY - 45) };
       return lineTight.on;
     }
 
@@ -7273,7 +7287,7 @@
       root.clearTimeout(lineTimer);
       lineTimer = 0;
       var tb = lineTopbar();
-      if (tb && tb.classList) lineSearchIcon(tb, false);
+      if (tb && tb.classList) lineSearchIcon(tb, lineTightNow(tb));
       if (!lineBox) return;
       var held = lineBox.contains(doc.activeElement);
       lineBox.remove();
@@ -7304,11 +7318,19 @@
         lineFree = -1;
       }
       if (!ro && !rowMo) watchRow(tb);
-      lineSearchIcon(tb, lineTightNow(tb));
+      var tight = lineTightNow(tb);
+      lineSearchIcon(tb, tight);
       var row = lineFirstRow(tb), free = Math.round(row.end - row.start) - (row.two ? 2 : 3) * TABS_GAP;      // tabs beside it get one more
+      if (!tight && root.innerWidth >= 640) free -= Math.max(0, SEARCH_ROOM - doc.getElementById('qs-open').offsetWidth);
+      var room = lineKeep.length && !row.two ? Math.round(row.end - row.tab) - TABS_GAP : Infinity;
       lineBox.style.right = Math.round(tb.clientWidth - row.end + TABS_GAP) + 'px';
       lineBox.style.top = row.top + row.height / 2 - 20 + 'px';
-      if (redraw || back || free !== lineFree || ids !== lineIds || lineAlone !== !barEl) { lineFree = free; lineIds = ids; lineDraw(); }
+      if (redraw || back || free !== lineFree || room !== lineRoom || ids !== lineIds || lineAlone !== !barEl) {
+        lineFree = free;
+        lineRoom = room;
+        lineIds = ids;
+        lineDraw();
+      }
       else {
         runSync();
         linePlaceCard();
@@ -7489,7 +7511,7 @@
       var btn = makeNode(doc, 'span', { class: 'atrium-line-item' });
       lineProbe.replaceChildren(btn);
       var spans = lineFace(btn, view, size, now).spans;
-      var wide = function (n) { return Math.ceil(root.getComputedStyle ? parseFloat(root.getComputedStyle(n).width) || 0 : n.offsetWidth); };
+      var wide = function (n) { return Math.ceil(newWidth(n)); };
       var flex = -1, natural = 0;
       spans.forEach(function (s, i) {
         if (s.timed || (flex >= 0 && spans[flex].main && !s.main)) return;
@@ -7512,19 +7534,38 @@
         if (!lineHeld) lineHeld = root.setTimeout(function () { lineHeld = 0; lineDraw(); }, 150);
         return;
       }
-      var now = Date.now(), views = lineViews(now), n, i;
+      var now = Date.now(), views = lineViews(now), i;
       lineShape = lineShapeOf(views, now);
       var sizes = views.map(function (v) { return [0, 1, 2].map(function (s) { return lineMeasure(v, s, now); }); });
       lineProbe.replaceChildren();
-      var tier = [], left = -1;
       // Richest first. The last widget gives way first, and the one that cannot fit even at its smallest is left out.
-      for (n = views.length; n > 0 && left < 0; n--) {
-        for (var step = 0; step <= 2 * n && left < 0; step++) {
-          tier = views.slice(0, n).map(function (_v, at) { return Math.floor((step + at) / n); });
-          left = lineFree - LINE_GAP * (n - 1) - tier.reduce(function (sum, s, at) { return sum + sizes[at][s].min; }, 0);
+      var fit = function (free, was, pin) {                                  // no line gets longer than it was, and the first may have to stay
+        var tier = [], left = -1;
+        for (var n = was ? was.tier.length : views.length; n > 0 && left < 0; n--) {
+          for (var step = 0; step <= 2 * n && left < 0; step++) {
+            tier = views.slice(0, n).map(function (_v, at) { return Math.max(was ? was.tier[at] : 0, pin && !at ? 0 : Math.floor((step + at) / n)); });
+            left = free - LINE_GAP * (n - 1) - tier.reduce(function (sum, s, at) { return sum + sizes[at][s].min; }, 0);
+          }
         }
-      }
-      if (left < 0) tier = [];
+        return left < 0 ? { tier: [], left: left } : { tier: tier, left: was ? Math.min(left, was.left) : left };
+      };
+      var wide = function (p) {
+        var rest = p.left;
+        return p.tier.reduce(function (sum, s, at) {
+          var m = sizes[at][s], more = Math.min(m.want - m.least, rest);
+          rest -= more;
+          return sum + m.min + more;
+        }, LINE_GAP * (p.tier.length - 1));
+      };
+      // For an agent's capsule those after the first get shorter, so that it can be longer. If that leaves no room for its
+      // smallest form, all give way in the same order as above, but not the only one, and none whose card is open.
+      var plan = fit(lineFree), less = plan;
+      var gives = function (keep, pin) { less = fit(Math.min(lineFree, lineRoom - keep), plan, pin); return less.tier.length === plan.tier.length; };
+      if (lineKeep.length && !lineKeep.some(function (keep) { return gives(keep, true); })) gives(lineKeep[lineKeep.length - 1]);
+      var stays = less.tier.length > 0 && !views.slice(less.tier.length, plan.tier.length).some(function (v) { return lineCard && lineCard.mid === v.it.message_id; });
+      lineSpared = stays ? wide(plan) - wide(less) : 0;
+      if (stays) plan = less;
+      var tier = plan.tier, left = plan.left;
       var had = lineBtns, next = new Map(), order = [];
       for (i = 0; i < tier.length; i++) {
         var v = views[i], mid = v.it.message_id, m = sizes[i][tier[i]], full = lineSayAll(v.frame, now, false, mid);
@@ -7735,7 +7776,7 @@
         if (cell && cell.btn.isConnected) cell.btn.focus({ preventScroll: true });
         else lineFocusAway();
       }
-      runHold();
+      if (lineKeep.length) lineDraw(); else runHold();                       // its line may have to give way now
     }
 
     function lineOutside(ev) {
@@ -7916,7 +7957,7 @@
       if (pack && !lineAway) {                                               // a header that is not on show has no room
         var box = tb.getBoundingClientRect(), zoom = box.width / tb.offsetWidth, words = lineBox.firstElementChild;
         row = lineFirstRow(tb);
-        var gap = row.two ? RUN.near : RUN.gap, end = words ? (words.getBoundingClientRect().left - box.left) / zoom : row.end;
+        var gap = row.two ? RUN.near : RUN.gap, end = words ? (words.getBoundingClientRect().left - box.left) / zoom - lineSpared : row.end;
         left = Math.ceil(row.start) + gap;
         width = Math.max(0, Math.floor(end) - gap - left);
       }
@@ -8704,6 +8745,7 @@
       if (k === 'line') return lineFromWidget(a);
       if (k === 'pin') return a && a.line ? !!barItem(a.line) : a && a.mobile ? lineMobile(Number(a.mobile)) : isPinned(a);
       if (k === 'iconFor') return iconFor(a);
+      if (k === 'keep') { if (String(a) !== String(lineKeep)) { lineKeep = a; lineSync(true); } return undefined; }
       if (k === 'open') return isOverlayOpen();
       if (k === 'esc') return handleEscape();
       if (k === 'close') { lineClose(a); return closePopovers(a); }

@@ -17,6 +17,7 @@ import ssl
 import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from . import screen_capture, screen_picture
 from .attachments import (
   FILE_TYPES, WIDGET_GUEST_MAX_BYTES, WIDGET_GUEST_MAX_FILES, _SHA256_RE, file_upload, is_large_row,
   shell_attachment_limits, shell_upload_limit, thumbnail_filename,
@@ -134,6 +135,8 @@ def personal_layer_audience(ev, principal):
   payload = ev.get('payload') or {}
   if kind == 'calendar':
     return calendar_allowed(principal)
+  if kind in ('calendar_reminder', 'calendar_preferences'):
+    return calendar_allowed(principal) and principal['kind'] == 'owner'
   if kind in ('skill', 'skill_read', 'atrium', 'wakeup', 'screen_draft'):
     return bool(principal and principal['kind'] == 'owner')
   if kind == 'guest_atrium':
@@ -1081,6 +1084,12 @@ def h_principal_work(ctx, pid):
   return ctx.app.principal_work(int(pid), limit=ctx.query().get('limit'))
 
 
+@route('POST', r'/api/v1/admin/principals/(\d+)/work/clear-pending', ADMIN_API)
+def h_clear_mcp_pending(ctx, pid):
+  _require_owner(ctx)
+  return ctx.app.clear_mcp_pending(int(pid))
+
+
 @route('POST', r'/api/v1/admin/principals/(\d+)/steer', ADMIN_API)
 def h_admin_steer(ctx, pid):
   return ctx.app.admin_steer(ctx.principal, int(pid), ctx.body())
@@ -1250,6 +1259,26 @@ def h_calendar(ctx):
   if q.get('next') == '1':
     return ctx.app.calendar_next(ctx.principal)
   return ctx.app.calendar_list(ctx.principal, start=q.get('from'), end=q.get('to'), tz=q.get('tz'))
+
+
+@route('GET', r'/api/v1/calendar/reminders', ADMIN_API)
+def h_calendar_reminders(ctx):
+  _require_owner(ctx)
+  return ctx.app.calendar_reminders(ctx.principal)
+
+
+@route('POST', r'/api/v1/calendar/reminders/([0-9]{1,19})/ack', ADMIN_API)
+def h_calendar_ack(ctx, rid):
+  _require_owner(ctx)
+  if _calendar_body(ctx):
+    raise ApiError(422, 'bad_calendar', 'Expected an empty acknowledgment')
+  return ctx.app.calendar_ack(ctx.principal, int(rid))
+
+
+@route('PATCH', r'/api/v1/calendar/preferences', ADMIN_API)
+def h_calendar_preferences(ctx):
+  _require_owner(ctx)
+  return ctx.app.calendar_preferences(ctx.principal, _calendar_body(ctx))
 
 
 @route('GET', r'/api/v1/calendar/free-busy', EITHER)
@@ -2050,6 +2079,18 @@ def _send_large_file(ctx, row, name, scope):
 
 @route('GET', r'/api/v1/attachments/(\d+)', SHARED)
 def h_image(ctx, aid):
+  # Temporary, recipient-bound media have no persistent attachment or preview URL.
+  if (len(aid) == 16 and screen_capture.MEDIA_BASE <= int(aid) < 2*screen_capture.MEDIA_BASE
+      and ctx.app.screen.enabled):
+    if ctx.principal['kind'] != 'agent' or ctx.query():
+      raise ApiError(404, 'no_attachment', 'unknown attachment')
+    with ctx.app.db.lock:
+      _refresh_agent(ctx)
+      raw = ctx.app.screen.crop_bytes(ctx.principal['id'], int(aid))
+    ctx.h._headers(200, 'image/png', len(raw), {'Content-Disposition': 'inline; filename="region.png"'},
+                   cache='private, no-store')
+    ctx.h.wfile.write(raw)
+    return
   # Only a whole file reaches the model: details, thumbnails and previews are something else.
   if ctx.principal['kind'] != 'agent' or any(ctx.query().get(k) == '1' for k in ('metadata', 'thumb', 'view')):
     return _send_image(ctx, aid)
@@ -2926,6 +2967,18 @@ def h_atrium_audit(ctx):
   return ctx.app.atrium_audit_list(ctx.principal, before=before, limit=limit)
 
 
+@route('POST', r'/api/v1/screen/tool', AGENT)
+def h_screen_tool(ctx):
+  if not ctx.app.screen.enabled:
+    raise ApiError(404, 'not_found', 'Screen control is off.')
+  # Apply the same post-wait credential recheck to CLI requests as to MCP calls.
+  binding = read_scope.mcp_digest.set(token_hash(ctx.h.headers['Authorization'][7:].strip()))
+  try:
+    return screen_picture.rest(ctx.app.screen.tool(ctx.principal, ctx.body()))
+  finally:
+    read_scope.mcp_digest.reset(binding)
+
+
 @route('GET', r'/api/v1/screen', ADMIN)
 def h_screen_status(ctx):
   _require_owner(ctx)
@@ -2941,9 +2994,13 @@ def h_screen_access(ctx, op):
   return ctx.app.screen.manage(token_hash(ctx.cookie()), op, ctx.query() if op in ('access','history') else ctx.body())
 
 
-@route('POST', r'/api/v1/screen/(start|allow|decline|extend|claim|ack|pause|resume|share|unshare|activity|stop)', ADMIN)
+@route('POST', r'/api/v1/screen/(start|allow|decline|extend|claim|ack|pause|resume|share|unshare|activity|stop|capture|visible|picture)', ADMIN)
 def h_screen(ctx, op):
   _require_owner(ctx)
+  if op in ('capture', 'visible', 'picture'):
+    if not ctx.app.screen.enabled:
+      raise ApiError(404, 'not_found', 'Screen control is off.')
+    return getattr(ctx.app.screen, op)(token_hash(ctx.cookie()), ctx.body(limit=720*1024, unique_fields=True))
   return ctx.app.screen.browser(token_hash(ctx.cookie()), op, ctx.body())
 
 
@@ -4042,7 +4099,8 @@ class Handler(BaseHTTPRequestHandler):
         elif auth == WIDGET_BOT:
           raise ApiError(403, 'bot_token_required', 'endpoint requires a widget bot credential')
         elif auth != PUBLIC:
-          passive = method == 'GET' and ctx.query().get('passive') == '1'
+          passive = method == 'GET' and (ctx.query().get('passive') == '1' or
+                                         fn == h_screen_status and ctx.app.screen.enabled)
           ctx.authenticate(auth, method, touch=not passive, revoked_as_403=(fn in AUDIO_BROWSER_ROUTES))
         # Keep the grant check and the JSON read in one snapshot. Image and avatar reads manage locking internally.
         guard = (
@@ -4119,6 +4177,7 @@ class Handler(BaseHTTPRequestHandler):
                         h_widget_audio_relay_mint,
                         h_widget_audio_claim, h_widget_audio_signal_get, h_widget_audio_signal_post,
                         h_calendar, h_calendar_free_busy, h_calendar_conflicts, h_calendar_create,
+                        h_calendar_reminders, h_calendar_ack, h_calendar_preferences,
                         h_calendar_entry, h_calendar_update, h_calendar_put_back, h_calendar_history,
                         h_atrium_get, h_atrium_ops, h_atrium_audit,
                         h_atrium_bar_order, h_atrium_bar_on, h_atrium_bar_refresh, h_atrium_bar_mobile, h_atrium_bar_off,
@@ -4127,7 +4186,7 @@ class Handler(BaseHTTPRequestHandler):
                         h_record_remove, h_record_moderate, h_record_react, h_record_read,
                         h_idle_policy, h_idle_policy_put,
                         h_schedule_set, h_schedule_list, h_schedule_runs, h_schedule_control,
-                        h_screen_status, h_screen, h_screen_stop, h_screen_access,
+                        h_screen_tool, h_screen_status, h_screen, h_screen_stop, h_screen_access,
                         h_draft, h_draft_dismiss, h_wakeup_set, h_wakeup_list, h_wakeup_cancel):
             self._json(ctx.response_status, out, ctx.cookie_out, cache='private, no-store')
           else:

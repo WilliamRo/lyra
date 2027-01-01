@@ -7,17 +7,18 @@ import unicodedata
 from .db import dumps, loads
 from .events import ApiError
 from .attachments import attachment_view
-from . import read_scope, wakeup_schedule
+from . import calendar_fields as fields, calendar_reminders as reminders, read_scope, wakeup_schedule
 
 
 _SOURCE = ('source_conversation_id', 'source_message_id', 'source_task_id')
-_WHEN = ('day_date', 'start_minute', 'end_minute', 'timezone')
+_WHEN = ('day_date', 'start_minute', 'end_minute', 'timezone', 'due_minute')
 _EDIT = frozenset((*_SOURCE, *_WHEN, 'scope', 'locked', 'title', 'notes', 'parent_id',
-                   'important', 'attachment_ids'))
+                   'important', 'importance', 'location', 'attachment_ids'))
 _BUSY = ('day_date', 'start_minute', 'end_minute')
 _WEEK = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')
 _NO_MOVE = dict(last_move_by=None, last_move_from_day=None, last_move_from_start=None,
-                last_move_from_end=None, last_move_from_timezone=None, last_move_reason='', last_move_at=None)
+                last_move_from_end=None, last_move_from_timezone=None, last_move_from_due_minute=None,
+                last_move_reason='', last_move_at=None)
 _TRANSITIONS = {'complete': 'done', 'cancel': 'cancelled', 'reopen': 'open'}
 
 
@@ -91,6 +92,11 @@ def _times(data):
   d = _day(data.get('day_date'))
   zone = wakeup_schedule.zone(data['timezone'])
   start, end = data.get('start_minute'), data.get('end_minute')
+  due = data.get('due_minute')
+  if due is not None:
+    if data['kind'] != 'errand' or type(due) is not int or not 0 <= due < 1440:
+      _invalid('Only errands have a deadline in minutes 0 to 1439')
+    _wall(d, due, zone)
   if data['kind'] in ('errand', 'birthday'):
     if start is not None or end is not None:
       _invalid('Date-only entries have no start or end time')
@@ -115,12 +121,8 @@ def _fields(c, data, actor, supplied):
   data['locked'] = int(locked)
   data['title'] = _text(data.get('title'), 'title', 160, True)
   data['notes'] = _text(data['notes'], 'notes', 16384)
-  flag = data.get('important', 0)
-  if type(flag) not in (bool, int) or flag not in (0, 1):
-    _invalid('important must be 0 or 1')
-  if flag and data.get('important_owner_vetoed') and not owner:
-    raise ApiError(403, 'important_vetoed', 'Only the Owner can mark this entry again')
-  data['important'] = int(flag)
+  data['location'] = fields.location(_text(data.get('location', ''), 'location', 512))
+  fields.set_importance(data, supplied, owner)
   _times(data)
   # Linking a new source is a write. Remote MCP's read-all opt-in must
   # not grant the ability to cite an unjoined chat or project. Unrelated
@@ -168,11 +170,12 @@ def _project(row, owner, *, conflict=False):
       return None
     keys = _BUSY if conflict else (*_BUSY, 'kind', 'timezone', 'start_at', 'end_at')
     return dict(busy_only=True, **{key: row[key] for key in keys})
-  entry = dict(row, weekday=_WEEK[_day(row['day_date']).weekday()])
+  entry = dict(row, importance=fields.importance(row), weekday=_WEEK[_day(row['day_date']).weekday()])
   if not owner:
     entry.pop('parent_review', None)
   if conflict:
-    entry.pop('notes', None)
+    for key in ('notes', 'location', 'reminder_minutes'):
+      entry.pop(key, None)
   return entry
 
 
@@ -193,6 +196,7 @@ _SUMMARY = '''
     e.source_message_id, e.source_task_id, e.last_move_by, e.last_move_from_day,
     e.last_move_from_start, e.last_move_from_end, e.last_move_from_timezone,
     e.last_move_reason, e.last_move_at, e.version, e.created_at, e.updated_at,
+    e.critical, e.location, e.due_minute, e.last_move_from_due_minute,
     e.important, e.important_owner_vetoed, e.parent_id, e.parent_review, u.kind AS editor_kind,
     (SELECT COUNT(*) FROM calendar_entry_attachments a WHERE a.entry_id=e.id) AS attachment_count,
     (SELECT COUNT(*) FROM calendar_entries ch WHERE ch.parent_id=e.id
@@ -297,6 +301,9 @@ def _history(c, eid, owner):
     # An unlock must not expose old titles, references or reasons from a private interval.
     if not owner and any(snapshot and snapshot['locked'] for snapshot in (before, after)):
       continue
+    for snapshot in (before, after):
+      if snapshot is not None:
+        snapshot['importance'] = fields.importance({'important': snapshot.get('important'), 'critical': snapshot.get('critical')})
     if not owner:
       for snapshot in (before, after):
         if snapshot:
@@ -312,6 +319,32 @@ def _history(c, eid, owner):
 
 
 class CalendarMixin:
+
+  def calendar_reminders(self, principal):
+    with self.db.read() as c:
+      if _actor(self, c, principal)['kind'] != 'owner':
+        _forbidden()
+      return reminders.pending(c, self.now())
+
+  def calendar_ack(self, principal, rid):
+    with self.db.tx() as c:
+      if _actor(self, c, principal)['kind'] != 'owner':
+        _forbidden()
+      return reminders.acknowledge(c, _positive(rid, 'reminder_id'), self.now())
+
+  def calendar_preferences(self, principal, body):
+    with self.db.tx() as c:
+      if _actor(self, c, principal)['kind'] != 'owner':
+        _forbidden()
+      if (not isinstance(body, dict) or set(body) != {'show_cn_holidays'}
+          or type(body['show_cn_holidays']) is not bool):
+        _invalid('Expected show_cn_holidays as a boolean')
+      c.execute("INSERT INTO owner_prefs(key,value,updated_at) VALUES('show_cn_holidays',?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                (dumps(body['show_cn_holidays']), self.now()))
+      self.events.append(c, 'calendar_preferences')
+    self.events.notify()
+    return body
 
   @staticmethod
   def _calendar_next(c, now, owner):
@@ -349,7 +382,7 @@ class CalendarMixin:
                     OR (:owner AND e.parent_review=1 AND e.status='open')
                     OR (p.status='open' AND (:owner OR (p.locked=0 AND e.locked=0)))))
            OR (e.kind='errand' AND (e.locked=0 OR :owner)
-               AND (e.day_date BETWEEN :first AND :last OR (:carry AND e.status='open' AND e.day_date<:today)))
+               AND (e.day_date BETWEEN :first AND :last OR (:carry AND e.due_minute IS NULL AND e.status='open' AND e.day_date<:today)))
            OR (e.kind='birthday' AND e.status='open' AND (e.locked=0 OR :owner))
         ORDER BY e.start_at,e.day_date,e.id""",
         dict(hi=hi, lo=lo, owner=owner, first=first.isoformat(), last=last.isoformat(),
@@ -368,14 +401,16 @@ class CalendarMixin:
                                   weekday=_WEEK[birthday.weekday()]))
           continue
         if (row['kind'] == 'errand' and row['status'] == 'open' and has_today
-            and row['day_date'] <= today.isoformat()):
+            and (row['day_date'] == today.isoformat() or row['due_minute'] is None and row['day_date'] < today.isoformat())):
           if row['day_date'] != today.isoformat():
             entry.update(origin_day=row['day_date'], day_date=today.isoformat(), weekday=_WEEK[today.weekday()])
           errands.append(entry)
         entries.append(entry)
       result = {'entries': entries, 'errands_today': errands, 'timezone': zone.key, 'today': today.isoformat(),
                 'next_event': self._calendar_next(c, now, owner)}
+      result['holidays'] = fields.holidays(first, last)
       if owner:
+        result['show_cn_holidays'] = fields.show_holidays(c)
         result['review_parts'] = [r[0] for r in c.execute(
           "SELECT id FROM calendar_entries WHERE parent_review=1 AND status='open' ORDER BY id")]
       return result
@@ -398,6 +433,12 @@ class CalendarMixin:
       entry['children'] = [_preview(r, owner) for r in c.execute(
         _SUMMARY + "WHERE e.parent_id=:id AND e.status='open' AND (:owner OR e.locked=0) ORDER BY e.start_at,e.id",
         dict(id=entry_id, owner=owner))]
+      if owner:
+        entry['reminder_minutes'] = reminders.minutes(c, entry_id)
+      if not entry['locked'] and not (entry['parent_id'] and c.execute(
+          'SELECT locked FROM calendar_entries WHERE id=?', (entry['parent_id'],)).fetchone()[0]):
+        entry['creator'] = dict(c.execute('SELECT id,display_name AS name,handle FROM principals WHERE id=?',
+                                         (entry['created_by'],)).fetchone())
       entry['history'] = _history(c, entry_id, owner)
       return {'entry': entry}
 
@@ -483,7 +524,10 @@ class CalendarMixin:
     with self.db.tx() as c:
       actor = _actor(self, c, principal)
       owner = actor['kind'] == 'owner'
-      if not isinstance(body, dict) or body.keys() - _EDIT - {'kind', 'reason'}:
+      if not isinstance(body, dict):
+        _invalid('Expected a calendar entry')
+      body, lead = reminders.take(body, owner)
+      if body.keys() - _EDIT - {'kind', 'reason'}:
         _invalid('Unknown calendar field')
       data = dict(body)
       reason = _text(data.pop('reason', ''), 'reason', 240)
@@ -502,7 +546,11 @@ class CalendarMixin:
       params = ','.join('?' for _ in data)
       eid = c.execute(f'INSERT INTO calendar_entries({columns}) VALUES({params})', tuple(data.values())).lastrowid
       file_changes = _files(self, c, actor, dict(data, id=eid), files, now)
+      if lead is not None:
+        reminders.schedule(c, eid, now, changed=True, lead=lead)
       result = self._calendar_record(c, actor, None, eid, 'create', reason, now, file_changes=file_changes)
+      if owner:
+        result['entry']['reminder_minutes'] = lead
     self.events.notify()
     return result
 
@@ -525,57 +573,80 @@ class CalendarMixin:
       # Check the lock before any conflict echo, even for a stale expected_version.
       _version(old, body, owner)
       now = self.now()
-      if put_back:
-        if body.keys() - {'expected_version', 'reason'}:
-          _invalid('Put back only accepts expected_version and reason')
-        if old['status'] != 'open':
-          raise ApiError(409, 'calendar_status', 'Reopen this entry before putting it back')
-        if old['last_move_by'] is None:
-          raise ApiError(409, 'no_calendar_move', 'No move to put back')
-        action = 'put_back'
-        data = dict(old, **_NO_MOVE)
-        data.update(day_date=old['last_move_from_day'], start_minute=old['last_move_from_start'],
-                    end_minute=old['last_move_from_end'], timezone=old['last_move_from_timezone'])
-        _times(data)
+      set_lead = 'reminder_minutes' in body
+      body, lead = reminders.take(body, owner)
+      if set_lead and (put_back or body.get('action', 'update') != 'update' or 'status' in body):
+        _invalid('Set the reminder in an update')
+      if set_lead and not body.keys() - {'expected_version', 'reason', 'action'}:
+        # Private preferences do not increment a shared version, reset an
+        # outstanding Put back or leave a trace in shared history.
+        reminders.schedule(c, entry_id, now, changed=True, lead=lead)
+        self.events.append(c, 'calendar_preferences')
+        result = {'entry': dict(_project(old, owner), reminder_minutes=lead), 'conflicts': _conflicts(c, old, owner)}
       else:
-        data, action = _change(c, old, body, actor, now)
-      reason = _text(body.get('reason', ''), 'reason', 240,
-                     required=not owner and action in ('move', 'update', 'cancel'))
-      if action == 'move' and not owner:
-        if old['last_move_by'] is None:
-          data.update(last_move_from_day=old['day_date'], last_move_from_start=old['start_minute'],
-                      last_move_from_end=old['end_minute'], last_move_from_timezone=old['timezone'])
-        data.update(last_move_by=actor['id'], last_move_reason=reason, last_move_at=now)
-      _parent(c, data, owner, old)
-      if old['parent_review'] and (action in ('move', 'put_back') or not data['locked'] or not data['parent_id']):
-        if data['parent_id']:
-          _parent(c, data, owner)
-        data['parent_review'] = 0
-      file_changes = None
-      if 'attachment_ids' in data:
-        file_changes = _files(self, c, actor, data, data.pop('attachment_ids'), now)
-        if not file_changes and data == old:
-          _invalid('No change to save')
-      if not data['locked'] and old['locked']:
-        _check_unlock(c, entry_id)
-      self._shift_parts(c, actor, old, data, action, reason, now)
-      data.update(updated_by=actor['id'], updated_at=now, version=old['version'] + 1)
-      changes = {k: v for k, v in data.items() if old[k] != v}
-      assignments = ','.join(f'{k}=?' for k in changes)
-      c.execute(f'UPDATE calendar_entries SET {assignments} WHERE id=?', (*changes.values(), entry_id))
-      result = self._calendar_record(c, actor, old, entry_id, action, reason, now, file_changes=file_changes)
-      if put_back:
-        mover = c.execute("SELECT * FROM principals WHERE id=?", (old['last_move_by'],)).fetchone()
-        if calendar_allowed(mover) and mover['kind'] == 'agent':
-          private_parent = data['parent_id'] and c.execute(
-            'SELECT locked FROM calendar_entries WHERE id=?', (data['parent_id'],)).fetchone()[0]
-          text = 'Calendar: the Owner restored a private entry.' if private_parent else _notice(data)
-          notification = self._send_in_tx(c, actor, to=mover['id'], body=text, mode='queue', now=now)
+        result, notification = self._write_change(c, actor, old, body, put_back, now, set_lead, lead)
     if notification:
       self._finish_send(notification)
     else:
       self.events.notify()
     return result
+
+  def _write_change(self, c, actor, old, body, put_back, now, set_lead, lead):
+    owner, entry_id = actor['kind'] == 'owner', old['id']
+    notification = None
+    if put_back:
+      if body.keys() - {'expected_version', 'reason'}:
+        _invalid('Put back only accepts expected_version and reason')
+      if old['status'] != 'open':
+        raise ApiError(409, 'calendar_status', 'Reopen this entry before putting it back')
+      if old['last_move_by'] is None:
+        raise ApiError(409, 'no_calendar_move', 'No move to put back')
+      action = 'put_back'
+      data = dict(old, **_NO_MOVE)
+      data.update(day_date=old['last_move_from_day'], start_minute=old['last_move_from_start'],
+                  end_minute=old['last_move_from_end'], timezone=old['last_move_from_timezone'],
+                  due_minute=old['last_move_from_due_minute'])
+      _times(data)
+    else:
+      data, action = _change(c, old, body, actor, now)
+    reason = _text(body.get('reason', ''), 'reason', 240,
+                   required=not owner and action in ('move', 'update', 'cancel'))
+    if action == 'move' and not owner:
+      if old['last_move_by'] is None:
+        data.update(last_move_from_day=old['day_date'], last_move_from_start=old['start_minute'],
+                    last_move_from_end=old['end_minute'], last_move_from_timezone=old['timezone'],
+                    last_move_from_due_minute=old['due_minute'])
+      data.update(last_move_by=actor['id'], last_move_reason=reason, last_move_at=now)
+    _parent(c, data, owner, old)
+    if old['parent_review'] and (action in ('move', 'put_back') or not data['locked'] or not data['parent_id']):
+      if data['parent_id']:
+        _parent(c, data, owner)
+      data['parent_review'] = 0
+    file_changes = None
+    if 'attachment_ids' in data:
+      file_changes = _files(self, c, actor, data, data.pop('attachment_ids'), now)
+      if not file_changes and data == old:
+        _invalid('No change to save')
+    if not data['locked'] and old['locked']:
+      _check_unlock(c, entry_id)
+    self._shift_parts(c, actor, old, data, action, reason, now)
+    data.update(updated_by=actor['id'], updated_at=now, version=old['version'] + 1)
+    changes = {k: v for k, v in data.items() if old[k] != v}
+    assignments = ','.join(f'{k}=?' for k in changes)
+    c.execute(f'UPDATE calendar_entries SET {assignments} WHERE id=?', (*changes.values(), entry_id))
+    if set_lead or action in ('move', 'complete', 'cancel', 'put_back', 'reopen') or 'parent_id' in changes:
+      reminders.schedule(c, entry_id, now, changed=set_lead, lead=lead)
+    result = self._calendar_record(c, actor, old, entry_id, action, reason, now, file_changes=file_changes)
+    if owner:
+      result['entry']['reminder_minutes'] = reminders.minutes(c, entry_id)
+    if put_back:
+      mover = c.execute("SELECT * FROM principals WHERE id=?", (old['last_move_by'],)).fetchone()
+      if calendar_allowed(mover) and mover['kind'] == 'agent':
+        private_parent = data['parent_id'] and c.execute(
+          'SELECT locked FROM calendar_entries WHERE id=?', (data['parent_id'],)).fetchone()[0]
+        text = 'Calendar: the Owner restored a private entry.' if private_parent else _notice(data)
+        notification = self._send_in_tx(c, actor, to=mover['id'], body=text, mode='queue', now=now)
+    return result, notification
 
 
 def _change(c, old, body, actor, now):

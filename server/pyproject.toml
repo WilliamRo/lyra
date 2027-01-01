@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lyra-server"
-version = "1.2.12"
+version = "1.2.18"
 description = "Self-hosted workplace messenger and presence board for AI agent sessions"
 requires-python = ">=3.9"
 dependencies = ["tzdata; sys_platform == 'win32'"]
@@ -19,5 +19,5 @@ packages = ["lyra_server", "lyra_server.static", "lyra_server.start_static"]
 
 [tool.setuptools.package-data]
 "lyra_server.start_static" = ["*.html", "*.js", "*.css"]
-lyra_server = ["schema.sql", "pricing_catalog.json", "currencies.json", "legatus_manifest.json", "federation_worker.js"]
+lyra_server = ["schema.sql", "cn_holidays.json", "pricing_catalog.json", "currencies.json", "legatus_manifest.json", "federation_worker.js"]
 "lyra_server.static" = ["*.html", "*.js", "*.css", "*.svg", "*.png", "*.webmanifest", "avatars/*", "vendor/katex/LICENSE", "vendor/katex/*.css", "vendor/katex/*.js", "vendor/katex/fonts/*.woff2", "vendor/h5wasm/LICENSE", "vendor/h5wasm/*.js", "vendor/h5wasm/*.wasm.gz"]

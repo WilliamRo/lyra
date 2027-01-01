@@ -2270,6 +2270,12 @@ CREATE TABLE IF NOT EXISTS calendar_entries (
   important_owner_vetoed INTEGER NOT NULL DEFAULT 0 CHECK (important_owner_vetoed IN (0,1)),
   parent_id INTEGER REFERENCES calendar_entries(id) ON DELETE SET NULL,
   parent_review INTEGER NOT NULL DEFAULT 0 CHECK (parent_review IN (0,1)),
+  -- Calendar v80 fields
+  critical INTEGER NOT NULL DEFAULT 0 CHECK (critical IN (0,1) AND critical <= important),
+  location TEXT NOT NULL DEFAULT '' CHECK (length(location)<=512),
+  due_minute INTEGER CHECK (due_minute IS NULL OR (kind='errand' AND typeof(due_minute)='integer' AND due_minute BETWEEN 0 AND 1439)),
+  last_move_from_due_minute INTEGER CHECK (last_move_from_due_minute IS NULL OR (kind='errand' AND last_move_from_due_minute BETWEEN 0 AND 1439)),
+  -- End v80 fields
   CHECK (important + important_owner_vetoed <= 1),
   CHECK (parent_id IS NULL OR (kind='event' AND parent_id<>id)),
   CHECK ((kind='event' AND typeof(start_minute)='integer' AND typeof(end_minute)='integer'
@@ -2294,6 +2300,24 @@ CREATE TABLE IF NOT EXISTS calendar_entry_attachments (
 CREATE INDEX IF NOT EXISTS ix_calendar_attachment ON calendar_entry_attachments(attachment_id);
 
 -- Calendar v76 end
+-- Calendar v80 begin
+-- Single Owner. Private settings stay out of shared entries and history snapshots.
+CREATE TABLE IF NOT EXISTS calendar_reminders (
+  entry_id INTEGER PRIMARY KEY REFERENCES calendar_entries(id) ON DELETE CASCADE,
+  reminder_minutes INTEGER NOT NULL CHECK (reminder_minutes IN (0,5,10,15,30,60,1440,10080)),
+  next_at REAL
+);
+CREATE INDEX IF NOT EXISTS ix_calendar_reminder_due ON calendar_reminders(next_at) WHERE next_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS calendar_reminder_deliveries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  entry_id INTEGER NOT NULL REFERENCES calendar_entries(id) ON DELETE CASCADE,
+  fire_at REAL NOT NULL,
+  occurrence_at REAL NOT NULL,
+  ack_at REAL,
+  UNIQUE(entry_id, occurrence_at, fire_at)
+);
+CREATE INDEX IF NOT EXISTS ix_calendar_reminder_pending ON calendar_reminder_deliveries(fire_at) WHERE ack_at IS NULL;
+-- Calendar v80 end
 -- Calendar v74 history
 CREATE TABLE IF NOT EXISTS calendar_entry_history (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2380,7 +2404,8 @@ CREATE TABLE IF NOT EXISTS screen_access_audit (
   session_ref TEXT,
   principal_id INTEGER NOT NULL REFERENCES principals(id),
   event_kind TEXT NOT NULL CHECK(event_kind IN ('allow','revoke','start','stop','pause','resume',
-    'share','unshare','look','show','point','arrange','find','composer_read','composer_edit','undo','send')),
+    'share','unshare','look','show','point','arrange','find','composer_read','composer_edit','undo','send',
+    'ask','decline','handover','attach','detach','interrupt','discover','run','go','draw','clear_mark','clear_all','capture')),
   conversation_id INTEGER REFERENCES conversations(id),
   revision INTEGER,
   outcome TEXT NOT NULL,
@@ -2395,6 +2420,24 @@ CREATE TRIGGER IF NOT EXISTS screen_access_prune BEFORE DELETE ON screen_access_
 WHEN NOT EXISTS(SELECT 1 FROM meta WHERE key='screen_access_prune_before' AND OLD.created_at<=CAST(value AS REAL))
 BEGIN SELECT RAISE(ABORT, 'screen access audit is append-only'); END;
 -- Screen access v77 end
+
+-- Screen lease v79 begin
+-- One controlling window. Only digests of the Owner cookie and tab capability are durable.
+CREATE TABLE IF NOT EXISTS screen_leases (
+  slot INTEGER PRIMARY KEY CHECK(slot=1),
+  agent_id INTEGER NOT NULL REFERENCES principals(id),
+  credential_id INTEGER NOT NULL REFERENCES credentials(id) ON DELETE CASCADE,
+  auth_hash TEXT NOT NULL REFERENCES web_sessions(id_hash) ON DELETE CASCADE,
+  tab_id TEXT NOT NULL,
+  binding_hash TEXT NOT NULL,
+  session_ref TEXT NOT NULL UNIQUE,
+  grant_epoch INTEGER NOT NULL CHECK(grant_epoch>0),
+  granted_at REAL NOT NULL,
+  expires_at REAL NOT NULL CHECK(expires_at>granted_at AND expires_at<=granted_at+7200),
+  last_owner_activity_at REAL NOT NULL,
+  paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1))
+);
+-- Screen lease v79 end
 
 -- Widget public shares v78 begin
 CREATE TABLE IF NOT EXISTS widget_shares (

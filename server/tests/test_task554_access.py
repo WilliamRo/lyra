@@ -335,7 +335,7 @@ class AccessStorage(unittest.TestCase):
     self.assertNotIn('public-ref', buf.getvalue())
 
   def test_schema_and_empty_downgrade_roundtrip(self):
-    self.assertEqual(db.SCHEMA_VERSION, 78)
+    self.assertEqual(db.SCHEMA_VERSION, 80)
     as_v77(self.path)
     self.run_tool(0, '--dry-run')
     self.run_tool(0, '--yes')
@@ -352,7 +352,9 @@ class AccessStorage(unittest.TestCase):
     with closing(db.Database(self.path)) as store:
       store._migrate_v77()
       store._migrate_v78()
-      self.assert_version(store.conn, 78)
+      store._migrate_v79()
+      store._migrate_v80()
+      self.assert_version(store.conn, 80)
       self.assertEqual(store.one('PRAGMA temp_store')[0], 2)
       self.assertEqual(self.current, self.shape(store.conn))
 

@@ -37,6 +37,7 @@ class CalendarTests(ServerCase):
 
   def summary(self, original):
     row = original.copy()
+    row.pop('reminder_minutes', None)  # Owner detail only
     notes = row.pop('notes')
     latest = None if row['updated_by'] not in (self.consul.pid, self.sen.pid) else dict(actor_id=row['updated_by'], at=row['updated_at'])
     return dict(row, has_notes=bool(notes), notes_preview=notes[:120], attachment_count=0,
@@ -47,6 +48,10 @@ class CalendarTests(ServerCase):
     self.assertEqual(row.pop('history'), self.history(self.admin, entry))
     self.assertEqual(row.pop('attachments'), [])
     self.assertEqual(row.pop('children'), [])
+    if not row['locked']:
+      self.assertEqual(row.pop('creator')['id'], entry['created_by'])
+    if 'reminder_minutes' not in entry:
+      self.assertIsNone(row.pop('reminder_minutes'))
     if 'parent_review' not in entry:
       self.assertEqual(row.pop('parent_review'), 0)
     return row
@@ -245,14 +250,14 @@ class CalendarTests(ServerCase):
     preview = {k: candidate[k] for k in ('day_date', 'timezone', 'start_minute', 'end_minute')}
     preview_result = self.api(self.sen, 'POST', 'calendar/conflicts', preview)
     self.assertEqual(preview_result['conflicts'][0], expected)
-    self.assertEqual(preview_result['conflicts'][1], {k: v for k, v in visible.items() if k != 'notes'})
+    self.assertEqual(preview_result['conflicts'][1], {k: v for k, v in visible.items() if k not in ('notes', 'location', 'reminder_minutes')})
     self.api(self.sen, 'POST', 'calendar/conflicts', dict(preview, entry_id=secret['id']), 403)
     result = self.api(self.sen, 'POST', ENTRIES, candidate, 201)
     self.assertEqual(result['conflicts'], preview_result['conflicts'])
     moved = self.patch(self.consul, result['entry'], action='move', end_minute=1140, reason='Avoid the overlap')
     self.assertEqual(moved['conflicts'], [expected])
     updated = self.patch(self.admin, moved['entry'], title='Revised')
-    self.assertEqual(updated['conflicts'], [{k: v for k, v in secret.items() if k != 'notes'}])
+    self.assertEqual(updated['conflicts'], [{k: v for k, v in secret.items() if k not in ('notes', 'location', 'reminder_minutes')}])
     self.patch(self.admin, secret, action='cancel')
     self.assertEqual(self.api(self.sen, 'POST', 'calendar/conflicts',
                              dict(preview, end_minute=1140, entry_id=moved['entry']['id']))['conflicts'], [])

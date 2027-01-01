@@ -4553,6 +4553,46 @@ class TaskCliPolishTests(Base):
       self.assertEqual(calls[-1], ('cancel', 31, 'done'))
 
 
+class ScreenCliTests(Base):
+  def test_parity_no_retry_or_implicit_send(self):
+    agent = client.Client('http://127.0.0.1:8080')
+    agent.request = Mock(return_value={'status': 'ok'})
+
+    def invoke(args, **body):
+      with patch.object(lyra_link, '_client', return_value=agent), contextlib.redirect_stdout(io.StringIO()):
+        self.assertEqual(lyra_link.main(['screen', '--handle', 'demo', *args]), 0)
+      agent.request.assert_called_once_with('POST', '/api/v1/screen/tool', dict(action=args[0], **body), retries=0)
+      agent.request.reset_mock()
+
+    for verb in ('discover', 'look', 'stop'):
+      invoke([verb])
+    invoke(['discover', '--op', 'point'], op='point')
+    steps = [{'op': 'look'}, {'op': 'draw', 'mark': {'kind': 'circle', 'anchor': 'S2T1'}}]
+    invoke(['run', '--run-id', 'demo', '--steps', json.dumps(steps)], run_id='demo', steps=steps)
+    invoke(['clear_mark', '--mark-id', 'example'], mark_id='example')
+    invoke(['clear_all'])
+    frame = dict(conv_id=1, msg_id=2, frame_gen=3, bundle_sha256='a' * 64)
+    invoke(['window', '--widget', json.dumps(frame), '--verb', 'move', '--rect', '[0,0,0.4,0.3]'],
+           widget=frame, verb='move', rect=[0, 0, .4, .3])
+    invoke(['key', '--target', 'board', '--key', 'H'], target='board', key='H')
+    invoke(['key', '--target', 'widget', '--key', 'D', '--widget', json.dumps(frame)],
+           target='widget', key='D', widget=frame)
+    choices = [dict(question_index=0, picks=[1])]
+    invoke(['question_draft', '--message-id', '7', '--card-index', '0', '--verb', 'patch',
+            '--selections', json.dumps(choices), '--expected-rev', '0', '--note', 'Draft'],
+           message_id=7, card_index=0, verb='patch', selections=choices, expected_rev=0, note='Draft')
+    invoke(['draw', '--mark', json.dumps(steps[1]['mark'])], mark=steps[1]['mark'])
+    invoke(['ask', '--reason', 'Review'], reason='Review')
+    invoke(['run', '--op', 'go', '--target', '{"kind":"task","task_id":1}'],
+           op='go', target={'kind': 'task', 'task_id': 1})
+    invoke(['arrange', '--panel', 'sidebar', '--state', 'open'], panel='sidebar', state='open')
+    invoke(['find', '--surface', 'chat_search', '--query', 'test'], surface='chat_search', query='test')
+    invoke(['composer_read', '--conversation-id', '2'], conversation_id=2)
+    with patch.object(sys, 'stdin', io.StringIO('{"old_text":"a","new_text":"b"}')):
+      invoke(['composer_edit', '--conversation-id', '2', '--rev', '3', '--stdin'],
+             conversation_id=2, rev=3, old_text='a', new_text='b')
+
+
 class CalendarCliTests(Base):
   def setUp(self):
     super().setUp()
@@ -4588,6 +4628,19 @@ class CalendarCliTests(Base):
                            {'entry_id': 12, 'day_date': '2026-01-01', 'timezone': 'UTC',
                             'start_minute': 555, 'end_minute': 585}, retries=0)
     self.assertEqual(text.strip(), 'Conflict: 2026-01-01 Thursday 09:00-10:00 Busy')
+
+  def test_calendar_priority_deadline_location_and_holidays(self):
+    req = self.client.request
+    self.invoke('create', '--kind', 'errand', '--title', 'Review', '--date', '2027-01-31',
+                '--importance', 'critical', '--due', '09:30', '--location', 'Office')
+    req.assert_called_with('POST', self.base + '/entries',
+                           dict(kind='errand', title='Review', day_date='2027-01-31', importance='critical',
+                                due_minute=570, location='Office'), retries=0)
+    self.invoke('update', '7', '--expected-version', '1', '--reason', 'Later', '--no-due')
+    req.assert_called_with('PATCH', self.base + '/entries/7',
+                           dict(action='update', expected_version=1, reason='Later', due_minute=None), retries=0)
+    req.return_value = {'holidays': [dict(day_date='2027-01-31', name='Spring Festival', type='work')]}
+    self.assertIn('2027-01-31 Spring Festival (work)', self.invoke('list', '--brief'))
 
   def test_birthday_and_part_details(self):
     req = self.client.request
@@ -4736,6 +4789,43 @@ class WidgetInspectCliTests(Base):
       self.assertIs(calls[-1][1]['include_card'], False)
       self.assertEqual(calls[-1][1]['theme'], 'dark')
       self.assertEqual(calls[-1][1]['width'], 900)
+
+  def test_widget_inspect_out_uses_private_acl_for_image_and_svg(self):
+    png_bytes = b'\x89PNG\r\n\x1a\nFAKEPNG'
+    svg_text = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>'
+
+    class FakeClient:
+      def widget_inspect(self, mid, **kw):
+        if kw.get('format') == 'svg':
+          return {'message_id': mid, 'op': 'figure', 'format': 'svg', 'svg': svg_text, 'svg_bytes': len(svg_text)}
+        return {
+          'message_id': mid, 'op': 'snapshot', 'format': 'image',
+          'image_mime': 'image/png', 'image_bytes': len(png_bytes),
+          'image_base64': base64.b64encode(png_bytes).decode('ascii'),
+        }
+
+    with tempfile.TemporaryDirectory() as tmpdir, \
+         patch.object(lyra_link, '_client', return_value=FakeClient()), \
+         patch.object(lyra_link, '_resolve', side_effect=lambda h: h or 'bot'), \
+         patch.object(store, 'atomic_write_bytes', wraps=store.atomic_write_bytes) as write:
+      svg_out = Path(tmpdir) / 'fig.svg'
+      with contextlib.redirect_stdout(io.StringIO()):
+        rc = lyra_link.main(['widget-inspect', 'bot', '77', '--op', 'figure', '--format', 'svg', '--out', str(svg_out)])
+      self.assertEqual(rc, 0)
+      self.assertEqual(svg_out.read_text(encoding='utf-8'), svg_text)
+      self.assertIs(write.call_args.kwargs.get('private_acl'), True)
+      if os.name != 'nt':
+        self.assertEqual(svg_out.stat().st_mode & 0o077, 0)
+
+      png_out = Path(tmpdir) / 'snap.png'
+      with contextlib.redirect_stdout(io.StringIO()):
+        rc = lyra_link.main(['widget-inspect', 'bot', '77', '--op', 'snapshot', '--out', str(png_out)])
+      self.assertEqual(rc, 0)
+      self.assertEqual(png_out.read_bytes(), png_bytes)
+      self.assertIs(write.call_args.kwargs.get('private_acl'), True)
+      if os.name != 'nt':
+        self.assertEqual(png_out.stat().st_mode & 0o077, 0)
+      self.assertEqual(write.call_count, 2)
 
 
 if __name__ == '__main__':

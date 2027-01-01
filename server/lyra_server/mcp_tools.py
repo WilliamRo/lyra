@@ -8,7 +8,7 @@ import json
 import math
 import re
 
-from . import drafts, read_scope
+from . import drafts, read_scope, screen_ops, screen_picture
 from .attachments import FILE_TYPES, file_extension
 from .db import loads
 from .diary import DIARY_ENTRY_MAX, DIARY_MAX_TAGS
@@ -509,7 +509,7 @@ _WIDGET_READ_TOOLS = (
 _CALENDAR_DAY = {'type': 'string', 'pattern': '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'}
 _CALENDAR_ZONE = {'type': 'string', 'minLength': 1, 'maxLength': 128, 'description': 'IANA timezone'}
 _CALENDAR_TIME = {'day_date', 'start_minute', 'end_minute', 'timezone'}
-_CALENDAR_DETAIL = {'title', 'notes', 'important', 'attachment_ids', 'parent_id',
+_CALENDAR_DETAIL = {'title', 'notes', 'important', 'importance', 'location', 'due_minute', 'attachment_ids', 'parent_id',
                      'source_message_id', 'source_conversation_id', 'source_task_id'}
 _CALENDAR_CHANGE = {'entry_id', 'expected_version', 'reason'}
 _CALENDAR_FIELDS = {
@@ -543,7 +543,9 @@ MCP_TOOLS = (
   _tool_schema(
     'calendar',
     'Senators and Consuls only. List shared events, birthdays and errands by inclusive local dates (from, to, tz), '
-    'check free_busy, or preview conflicts for a time range. Private events show only Busy. '
+    'including CN holidays (off, work, festival), check free_busy, or preview conflicts. Private events show only Busy. '
+    'Use importance (normal, important, critical) or legacy important. Location is a place or HTTP(S) URL. '
+    'An errand can have a local due_minute. Use null to clear its deadline. Reminders are Owner-only. '
     'To create, give kind, title, day_date and timezone. Events also need start_minute and end_minute '
     'since local midnight. Birthdays repeat annually. Use parent_id for a timed part. '
     'attachment_ids replaces the file list. Get and history use entry_id. Changes require entry_id and expected_version. '
@@ -552,6 +554,9 @@ MCP_TOOLS = (
     **{'from': _CALENDAR_DAY, 'to': _CALENDAR_DAY, 'tz': _CALENDAR_ZONE},
     entry_id=_pos_int_schema(), expected_version=_pos_int_schema(),
     kind={'type': 'string', 'enum': ['event', 'errand', 'birthday']},
+    importance={'type': 'string', 'enum': ['normal', 'important', 'critical']},
+    location={'type': 'string', 'maxLength': 512},
+    due_minute={'type': ['integer', 'null'], 'minimum': 0, 'maximum': 1439},
     important={'type': 'boolean'}, parent_id={'type': ['integer', 'null'], 'minimum': 1},
     attachment_ids={'type': 'array', 'items': _pos_int_schema(), 'uniqueItems': True},
     title={'type': 'string', 'minLength': 1, 'maxLength': 160},
@@ -631,37 +636,7 @@ MCP_TOOLS = (
       'additionalProperties': False,
     },
   },
-  _tool_schema('screen', 'Ask the Owner to share one Lyra tab for 30 minutes. Only Senators and Consuls may '
-               'guide it. Ask returns pending, allowed, declined, timed_out or busy. Look returns typed page '
-               'IDs only. Show takes target kind chat (conversation_id), message or widget (message_id), '
-               'comment_thread (comment_thread_id or unique parent message_id), task (task_id, optional tab), '
-               'project (project_id, details or chat) or calendar (day YYYY-MM-DD, optional entry_id). '
-               'Point highlights a message, task or calendar entry for four seconds. Arrange sets panel and '
-               'state (3day/7day for calendar_span, otherwise open/closed). Find prefills surface with query '
-               'for the Owner to choose. Ask is Limited only. In Owner-started Full Access, an eligible Senator '
-               'may composer_read the explicitly shared idle chat and composer_edit one unique old_text with '
-               'new_text using its conversation_id and rev. Never send, change destinations or retry unknown.',
-               ('action',), action={'type': 'string', 'enum': ['ask', 'look', 'show', 'arrange', 'point', 'find',
-                                                               'composer_read', 'composer_edit']},
-               conversation_id={'type': 'integer', 'minimum': 1}, rev={'type': 'integer', 'minimum': 0},
-               old_text={'type': 'string', 'minLength': 1, 'maxLength': 64000},
-               new_text={'type': 'string', 'maxLength': 64000},
-               panel={'type': 'string', 'enum': ['sidebar', 'work_drawer', 'comment_panel', 'calendar_sidebar',
-                                                 'calendar_span']},
-               state={'type': 'string', 'enum': ['open', 'closed', '3day', '7day']},
-               surface={'type': 'string', 'enum': ['quick_switcher', 'chat_search']},
-               query={'type': 'string', 'minLength': 1, 'maxLength': 160},
-               target={'type': 'object', 'required': ['kind'], 'additionalProperties': False,
-                       'properties': {
-                         'kind': {'type': 'string', 'enum': ['chat', 'message', 'widget', 'task', 'project',
-                                                             'calendar', 'comment_thread']},
-                         'day': {'type': 'string'},
-                         'view': {'type': 'string', 'enum': ['day', '3day', '7day', 'month', 'coming_up',
-                                                             'timeline', 'chat', 'details']},
-                         'tab': {'type': 'string', 'enum': ['timeline', 'chat', 'details']},
-                         'state': {'type': 'string', 'enum': ['open', 'expand', 'close']},
-                         **{k: _pos_int_schema() for k in ('conversation_id', 'message_id', 'project_id',
-                                                          'task_id', 'entry_id', 'comment_thread_id')}}}),
+  _tool_schema('screen', screen_ops.DESCRIPTION, ('action',), **screen_ops.FIELDS),
   {
     'name': 'draft_message',
     'description': 'Propose plain text for the Owner to review. Never sends or reads the composer. Use in your '
@@ -1554,7 +1529,7 @@ def _delivery_args(app, principal, args):
 
 
 def _h_screen(app, principal, args):
-  return 200, {}, _tool_ok(app.screen.tool(principal, args))
+  return 200, {}, _tool_ok_blocks(*screen_picture.blocks(app.screen.tool(principal, args)))
 
 
 def _h_draft_message(app, principal, args):

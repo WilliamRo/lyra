@@ -20,8 +20,8 @@
   tip.replaceChildren(content);
   if (!tip.parentNode) doc.body.append(tip);
 
-  let anchor, described, focusTarget, showTimer, x, y, touch = false;
-  let lastVisible = -Infinity, frame = 0;
+  let anchor, described, focusTarget, showTimer, leaveTimer, x, y, touch = false;
+  let lastVisible = -Infinity, frame = 0, renderedKey = '';
 
   function nameOf(el) {
     const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean);
@@ -58,23 +58,26 @@
   }
   function hide() {
     clearTimeout(showTimer);
+    clearTimeout(leaveTimer);
     cancelAnimationFrame(frame);
     if (!tip.hidden) lastVisible = performance.now();
-    tip.hidden = true;
+    if (!tip.hidden) tip.hidden = true;
     if (layered && tip.matches(':popover-open')) tip.hidePopover();
     tip.style.left = tip.style.top = '';
     text.textContent = key.textContent = '';
+    renderedKey = '';
     describe(null);
     activeChanges.disconnect();
     anchor = focusTarget = null;
   }
   const clamp = (n, lo, hi) => Math.max(lo, Math.min(n, hi));
+  const setStyle = (prop, val) => { if (tip.style.getPropertyValue(prop) !== val) tip.style.setProperty(prop, val); };
   function position(box, sideBox) {
     const root = doc.documentElement;
     const full = tip.classList.contains('full-hint');
     if (full) {
       const room = (sideBox ? root.clientHeight : Math.max(box.top, root.clientHeight - box.bottom)) - 16;
-      tip.style.setProperty('--tip-room', Math.max(0, Math.floor(room)) + 'px');
+      setStyle('--tip-room', Math.max(0, Math.floor(room)) + 'px');
     }
     let {width: w, height: h} = tip.getBoundingClientRect();
     const cx = box.left + box.width / 2, cy = box.top + box.height / 2;
@@ -84,7 +87,7 @@
     } else {
       if (full && sideBox) {
         const room = Math.max(box.top, root.clientHeight - box.bottom) - 16;
-        tip.style.setProperty('--tip-room', Math.max(0, Math.floor(room)) + 'px');
+        setStyle('--tip-room', Math.max(0, Math.floor(room)) + 'px');
         ({width: w, height: h} = tip.getBoundingClientRect());
       }
       x = cx - w / 2; y = box.top - h - 8; side = 'above';
@@ -92,11 +95,12 @@
     }
     x = clamp(x, 8, root.clientWidth - w - 8);
     y = clamp(y, 8, root.clientHeight - h - 8);
-    tip.style.left = x + 'px';
-    tip.style.top = y + 'px';
-    tip.style.setProperty('--arrow-x', clamp(cx - x, 10, w - 10) + 'px');
-    tip.style.setProperty('--arrow-y', clamp(cy - y, 10, h - 10) + 'px');
-    tip.dataset.side = side;
+    const lx = x + 'px', ly = y + 'px';
+    if (tip.style.left !== lx) tip.style.left = lx;
+    if (tip.style.top !== ly) tip.style.top = ly;
+    setStyle('--arrow-x', clamp(cx - x, 10, w - 10) + 'px');
+    setStyle('--arrow-y', clamp(cy - y, 10, h - 10) + 'px');
+    if (tip.dataset.side !== side) tip.dataset.side = side;
   }
   // data-tip-clip: only while the text is clipped, and never over a row whose popover is open (Task #257).
   function unclipped(el) {
@@ -107,20 +111,29 @@
     return !anchor?.isConnected || !anchor.dataset.tip || !anchor.getClientRects().length || noHover.matches ||
       unclipped(anchor) || Array.from(doc.querySelectorAll(overlays)).some(el => el.getClientRects().length && !el.contains(anchor));
   }
-  function show() {
+  function show(switched) {
     if (blocked()) { hide(); return; }
     const label = anchor.dataset.tip.trim();
-    tip.classList.toggle('full-hint', anchor.hasAttribute('data-tip-full'));
-    tip.classList.toggle('clip-hint', anchor.hasAttribute('data-tip-clip'));
-    tip.classList.toggle('hash-hint', anchor.matches('.md-hash'));
-    tip.classList.toggle('ref-hint', anchor.matches('.md-msg-ref'));
+    const full = anchor.hasAttribute('data-tip-full');
+    const clip = anchor.hasAttribute('data-tip-clip');
+    const hash = anchor.matches('.md-hash');
+    const ref = anchor.matches('.md-msg-ref');
     const shortcut = anchor.getAttribute('aria-keyshortcuts') || '';
     const suffix = ' (' + shortcut + ')';
-    text.textContent = shortcut && label.endsWith(suffix) ? label.slice(0, -suffix.length) : label;
-    key.hidden = !shortcut;
-    key.textContent = shortcut;
+    const body = shortcut && label.endsWith(suffix) ? label.slice(0, -suffix.length) : label;
+    const nextKey = [body, shortcut, +full, +clip, +hash, +ref].join('\0');
+    const sameAnchor = !switched && !tip.hidden && nextKey === renderedKey;
     const target = focusTarget || anchor;
-    describe(shortcut || text.textContent !== nameOf(target) ? target : null);
+    describe(shortcut || body !== nameOf(target) ? target : null);
+    if (sameAnchor) return;
+    renderedKey = nextKey;
+    tip.classList.toggle('full-hint', full);
+    tip.classList.toggle('clip-hint', clip);
+    tip.classList.toggle('hash-hint', hash);
+    tip.classList.toggle('ref-hint', ref);
+    if (text.textContent !== body) text.textContent = body;
+    if (key.hidden !== !shortcut) key.hidden = !shortcut;
+    if (key.textContent !== shortcut) key.textContent = shortcut;
     if (tip.hidden) {
       tip.hidden = false;
       if (layered) tip.showPopover();
@@ -129,11 +142,13 @@
         if (tip.parentNode !== host) host.append(tip);
       }
       content.scrollTop = 0;
+    } else if (switched) {
+      content.scrollTop = 0;
     }
     cancelAnimationFrame(frame);
     // Images, fonts and live rows can move the trigger even when nobody scrolls.
     const sidebar = anchor.closest('.conv-list-wrap, #pane-agents');
-    const sideTarget = sidebar ? (anchor.closest('.conv-row, .needs-item, .agent-row') || anchor) : null;
+    const sideTarget = sidebar ? (anchor.closest('.conv-row, .needs-item, .agent-row, .rail-card') || anchor) : null;
     let previous = '';
     function follow() {
       const box = anchor.getBoundingClientRect(), sideBox = sideTarget?.getBoundingClientRect();
@@ -159,11 +174,22 @@
       : typeof doc.elementFromPoint === 'function' && doc.elementFromPoint(x, y));
     if (!anchor) return hide();
     watch();
-    show();
+    show(true);
   }
   function schedule(node, focused) {
+    clearTimeout(leaveTimer);
     if (!node || noHover.matches || touch) { hide(); return; }
     if (node === anchor && focused === focusTarget) return;
+    if (!tip.hidden && !focused) {
+      clearTimeout(showTimer);
+      anchor = node;
+      focusTarget = null;
+      if (blocked()) return hide();
+      watch();
+      tip.classList.add('is-warm');
+      show(true);
+      return;
+    }
     hide();
     anchor = node;
     focusTarget = focused;
@@ -196,6 +222,12 @@
   }, {passive: true});
   doc.addEventListener('pointerout', e => {
     if (!anchor || !anchor.contains(e.target) || anchor.contains(e.relatedTarget)) return;
+    const next = !tip.hidden && !focusTarget && !touch && !noHover.matches ? trigger(e.relatedTarget) : null;
+    if (next && !unclipped(next)) {
+      clearTimeout(leaveTimer);
+      leaveTimer = setTimeout(hide, 0);
+      return;
+    }
     hide();
   });
   doc.addEventListener('focusin', e => {

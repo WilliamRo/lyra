@@ -573,7 +573,7 @@ class Task461RoomE2E(_Line, unittest.TestCase):
   LOOK = """(() => { const q = (s) => document.querySelector(s), box = (n) => n.getBoundingClientRect(), bar = q('#atrium-bar'), line = q('#atrium-line');
     const tabs = Math.max(...[...document.querySelectorAll('.tabs .tab')].map((t) => box(t).right)), items = line ? [...line.children] : [];
     const cut = items.some((b) => [...b.children].some((s) => s.classList.contains('is-time') && s.scrollWidth > s.clientWidth + 1));
-    return { apps: bar ? [...bar.querySelectorAll('.atrium-cell')].map((n) => Math.round(box(n).left)) : [], tight: q('.topbar').classList.contains('is-line-tight'), search: Math.round(box(q('#qs-open')).width),
+    return { apps: bar ? [...bar.querySelectorAll('.atrium-cell')].map((n) => box(n).left) : [], tight: q('.topbar').classList.contains('is-line-tight'), search: box(q('#qs-open')).width,
       lines: items.length, left: items.length ? Math.round(box(items[0]).left - tabs) : null, right: items.length ? Math.round(box(bar || q('#qs-open')).left - box(items.at(-1)).right) : null, cut,
       sideways: document.documentElement.scrollWidth - innerWidth, clipped: q('.tabs').scrollWidth - q('.tabs').clientWidth }; })()"""
 
@@ -622,7 +622,8 @@ class Task461RoomE2E(_Line, unittest.TestCase):
           got, was = self.look(c), before[w]
           note = (apps, w, got)
           moved = was['search'] - got['search']
-          self.assertEqual(got['apps'], [x + moved for x in was['apps']], note)                # the same apps, moved only by the search box
+          self.assertEqual(len(got['apps']), len(was['apps']), note)
+          self.assertTrue(all(abs(x + moved - y) < .1 for x, y in zip(was['apps'], got['apps'])), note)      # the same apps, moved only by the search box
           self.assertEqual(moved, (was['search'] - 36) if got['tight'] else 0, note)
           self.assertGreaterEqual(got['lines'], 1, note)                                       # the clock shows at every width
           self.assertGreaterEqual(got['left'], 12, note)
@@ -639,13 +640,17 @@ class Task461RoomE2E(_Line, unittest.TestCase):
     for apps in (0, 4):
       with self.subTest(apps=apps):
         self.pin(apps) if apps else None
+        c, bare = self.fresh(1440), {}
+        for w in (1000, 390, 1440):
+          self.resize(c, w)
+          bare[w] = self.look(c)
         a, b = self.lines()
-        c = self.fresh(1440)
         c.wait_for("!!document.querySelector('.atrium-line-item')", timeout=8)
         start = self.look(c)
         for w in (1000, 390):
           self.resize(c, w)
-          c.wait_for("!document.getElementById('atrium-line') && !document.querySelector('.is-line-tight')", timeout=5)
+          c.wait_for("!document.getElementById('atrium-line')", timeout=5)
+          self.assertEqual(self.look(c), bare[w], (apps, w))                                   # as if no widget were turned on
           self.resize(c, 1440)
           c.wait_for("!!document.querySelector('.atrium-line-item')", timeout=5)
           self.assertEqual(self.look(c), start, (apps, w))
@@ -702,7 +707,10 @@ class Task461RoomE2E(_Line, unittest.TestCase):
     self.assertTrue(c.eval("document.activeElement === document.querySelector('#atrium-bar .atrium-cell')"))
     self.assertEqual(c.eval("document.querySelector('.atrium-line-item').tabIndex"), -1)
     self.owner.call('DELETE', f'/api/v1/atrium/bar/{a}')
-    c.wait_for("!document.querySelector('.is-line-tight')", timeout=8)
+    c.wait_for("!document.getElementById('atrium-line')", timeout=8)
+    self.assertTrue(self.look(c)['tight'])                                                      # 16 apps fill the row by themselves (Task #561)
+    self.resize(c, 2560)
+    c.wait_for("!document.querySelector('.is-line-tight')", timeout=5)
     self.assertFalse(c.eval("document.getElementById('qs-open').hasAttribute('data-tip')"))
     self._clean(c)
 

@@ -1729,21 +1729,19 @@ html[data-kb-fit="minimal"] .atrium-pop.is-sheet.is-picker > .atrium-picker-form
 .is-figure .atrium-line-foot { justify-content: space-between; margin: 0; padding: 5px 0 0; border: 0; }
 .atrium-pop.is-line.is-figure .atrium-line-foot button { height: 26px; padding: 0 7px; border: 0; border-radius: 7px; font: 400 12px/1 var(--font-ui); }
 .is-figure .atrium-line-mobile { flex: 1 0 100%; }
-/* When the apps fill the row, Search becomes an icon. The tabs keep the freed width as a margin: the apps are measured
-   against the same room as before, so none is added or lost, and the line gets it. */
+/* When the apps fill the row, Search becomes an icon and the lines get the freed width. The apps are measured against the
+   same room as before (rowRoom), so none is added or lost. */
 @media (width >= 960px) {
   .topbar.is-line-tight { --search-icon: 36px; }
   .topbar.is-line-tight .search-trigger { width: var(--search-icon); min-width: 0; padding: 0; justify-content: center; }
   .topbar.is-line-tight .search-trigger > :is(.search-label, kbd) { display: none; }
-  .topbar.is-line-tight .tabs { margin-right: calc(12rem - var(--search-icon)); }
 }
 @media (width >= 960px) and (pointer: coarse) { .topbar.is-line-tight { --search-icon: 44px; } }
-/* Task #526. Where the tabs have a row of their own, Search would fill the first one. With something on show there it is as wide
-   as at a desk, and the free part lies between the name and the apps, as on a phone. */
+/* Task #526. Where the tabs have a row of their own, the free part of the first one lies between the name and the apps, as
+   on a phone. */
 @media (640px <= width < 960px) {
-  .topbar:has(> .atrium-line) > .search-trigger { max-width: 12rem; }
-  .topbar:has(> .atrium-line) > :is(.atrium-bar, .search-trigger) { margin-left: auto; }
-  .topbar:has(> .atrium-line) > :is(.atrium-bar + .search-trigger, .me-chip) { margin-left: 0; }
+  .topbar > .atrium-bar { margin-left: auto; }
+  .topbar > .atrium-bar + .search-trigger { margin-left: 0; }
 }
 /* For a finger: a line and a figure take it in the whole height of their row, and everything in the card is 44 px high. */
 @media (max-width: 959px), (pointer: coarse) {

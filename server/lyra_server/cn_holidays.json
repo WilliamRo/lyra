@@ -1,0 +1,41 @@
+{
+  "2026": {
+    "source": "https://www.beijing.gov.cn/zhengce/zhengcefagui/202511/t20251104_4258873.html",
+    "festival_source": "https://www.hko.gov.hk/tc/gts/astron2026/files/2026cal03.pdf",
+    "dates": [
+      ["01-01", "01-03", "off", "New Year's Day", "元旦"],
+      ["01-04", "01-04", "work", "New Year's Day", "元旦"],
+      ["02-14", "02-14", "work", "Spring Festival", "春节"],
+      ["02-15", "02-23", "off", "Spring Festival", "春节"],
+      ["02-28", "02-28", "work", "Spring Festival", "春节"],
+      ["03-03", "03-03", "festival", "Lantern Festival", "元宵节"],
+      ["04-04", "04-06", "off", "Qingming Festival", "清明节"],
+      ["05-01", "05-05", "off", "Labour Day", "劳动节"],
+      ["05-09", "05-09", "work", "Labour Day", "劳动节"],
+      ["06-19", "06-21", "off", "Dragon Boat Festival", "端午节"],
+      ["09-20", "09-20", "work", "National Day", "国庆节"],
+      ["09-25", "09-27", "off", "Mid-Autumn Festival", "中秋节"],
+      ["10-01", "10-07", "off", "National Day", "国庆节"],
+      ["10-10", "10-10", "work", "National Day", "国庆节"]
+    ]
+  },
+  "2027": {
+    "source": "https://chinajob.mohrss.gov.cn/h5/c/2026-11-09/635850.shtml",
+    "festival_source": "https://www.hko.gov.hk/tc/gts/astron2027/files/2027cal02.pdf",
+    "dates": [
+      ["01-01", "01-03", "off", "New Year's Day", "元旦"],
+      ["01-31", "01-31", "work", "Spring Festival", "春节"],
+      ["02-05", "02-13", "off", "Spring Festival", "春节"],
+      ["02-14", "02-14", "work", "Spring Festival", "春节"],
+      ["02-20", "02-20", "festival", "Lantern Festival", "元宵节"],
+      ["04-03", "04-05", "off", "Qingming Festival", "清明节"],
+      ["05-01", "05-05", "off", "Labour Day", "劳动节"],
+      ["05-08", "05-08", "work", "Labour Day", "劳动节"],
+      ["06-09", "06-09", "off", "Dragon Boat Festival", "端午节"],
+      ["09-15", "09-15", "off", "Mid-Autumn Festival", "中秋节"],
+      ["09-26", "09-26", "work", "National Day", "国庆节"],
+      ["10-01", "10-07", "off", "National Day", "国庆节"],
+      ["10-09", "10-09", "work", "National Day", "国庆节"]
+    ]
+  }
+}

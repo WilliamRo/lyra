@@ -27,7 +27,7 @@ SERVER = Path(__file__).resolve().parents[1]
 STATIC = SERVER / 'lyra_server' / 'static'
 JS = SERVER / 'tests' / 'js'
 MODULES = ['brand.js', 'lazy.js', 'markdown.js', 'imgpop.js', 'store.js', 'avatar.js', 'lifecycle.js', 'work-pop.js', 'board.js', 'board-extra.js', 'reactions.js', 'worldmap.js', 'recent-views.js', 'connect-prompt.js', 'work-inspector.js', 'skills.js', 'memory-notebook.js', 'agent-memory.js', 'float-shell.js', 'comments.js', 'task-timeline.js', 'task-gantt.js', 'pins.js', 'viewport-zoom.js', 'chat-swipe.js', 'compact-runs.js', 'quick-choices.js']
-SCANNED = MODULES + ['screen-start.js', 'screen-control.js', 'shared-drafts.js', 'alert-dialog.js', 'favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js',
+SCANNED = MODULES + ['screen-start.js', 'screen-nav.js', 'screen-control.js', 'screen-live.js', 'screen-capsule.js', 'screen-interact.js', 'screen-view.js', 'shared-drafts.js', 'alert-dialog.js', 'favorites.js', 'select.js', 'tooltip.js', 'members.js', 'task-load.js', 'hash-chips.js', 'longpress.js', 'senate.js', 'roster-reorder.js', 'agent-menu.js', 'app.js', 'guest-admin.js', 'spend.js', 'federation.js', 'scroll-spy.js',
                      'projects-ui.js', 'avatar-editor.js', 'signin-controls.js', 'signin-prompt.js', 'quick-switcher.js', 'widgets.js',
                      'widget-hdf5.js', 'widget-hdf5-worker.js',
                      'chat-menus.js', 'message-details.js', 'agent-details.js', 'editor-shell.js', 'wakeups-modal.js', 'calendar.js',
@@ -325,11 +325,31 @@ class StaticHygieneTests(unittest.TestCase):
     allowed_cross = {
       # Screen navigation loads each destination first. Joined threads are an optional privacy guard.
       ('screen-control.js', 'screen-start.js'): {'LyraScreenStart'},  # openPanel loads the picker first
-      ('screen-control.js', 'calendar.js'): {'LyraCalendar'},
-      ('screen-control.js', 'projects-ui.js'): {'showTaskHistory', 'revealTask'},
-      ('screen-control.js', 'quick-switcher.js'): {'LyraQuickSwitcher'},  # find awaits the chosen bundle
-      ('screen-control.js', 'thread-search.js'): {'LyraThreadSearch'},
+      ('screen-nav.js', 'calendar.js'): {'LyraCalendar'},
+      ('screen-nav.js', 'projects-ui.js'): {'showTaskHistory', 'revealTask'},
+      ('screen-nav.js', 'quick-switcher.js'): {'LyraQuickSwitcher'},  # find awaits the chosen bundle
+      ('screen-nav.js', 'thread-search.js'): {'LyraThreadSearch'},
+      ('screen-nav.js', 'federation.js'): {'LyraFederation'},
       ('screen-control.js', 'federation.js'): {'LyraFederation'},
+      # Task #561: the server's switch decides which of the two modules a page loads, never both.
+      ('screen-control.js', 'screen-live.js'): {'LyraScreen'},
+      ('screen-live.js', 'screen-control.js'): {'LyraScreen'},
+      ('screen-live.js', 'screen-start.js'): {'LyraScreenStart'},  # openPanel loads the history first
+      ('screen-live.js', 'calendar.js'): {'LyraCalendar'},  # only with an open calendar
+      ('screen-live.js', 'federation.js'): {'LyraFederation'},
+      ('screen-live.js', 'screen-scene.js'): {'LyraScreenScene'},  # board() loads screen-draw first
+      ('screen-live.js', 'screen-chalk.js'): {'LyraScreenChalk'},
+      ('screen-live.js', 'screen-pen.js'): {'LyraScreenPen'},  # draw() loads screen-pen first
+      ('screen-live.js', 'screen-interact.js'): {'LyraScreenInteract'},  # Wave A loads screen-interact lazily
+      ('screen-interact.js', 'calendar.js'): {'LyraCalendar'},  # Escape closes open calendar
+      ('app.js', 'screen-interact.js'): {'LyraScreenInteract'},  # reload paints persisted staged card bar after lazy load
+      # Task #565: the group of each needs screen-paint.js, so it is there first.
+      ('screen-live.js', 'screen-view.js'): {'LyraScreenView'},  # shoot() loads screen-view first
+      ('screen-scene.js', 'screen-paint.js'): {'LyraScreenPaint'},  # framed() is called by the pen and the view alone
+      ('screen-view.js', 'screen-paint.js'): {'LyraScreenPaint'},
+      ('screen-view.js', 'calendar.js'): {'LyraCalendar'},  # only with an open calendar
+      ('lazy-hosts.js', 'screen-control.js'): {'LyraScreen'},  # widget input, only when either module is there
+      ('lazy-hosts.js', 'screen-live.js'): {'LyraScreen'},
       ('senate.js', 'hooks-admin.js'): {'LyraHooksAdmin'},  # accessed after await MOD.lazy.load('hooks-admin')
       ('agent-memory.js', 'memory-notebook.js'): {'LyraMemoryNotebook'},
       ('agent-memory.js', 'skills.js'): {'LyraSkills'},  # ensureAgentMemoryDrawer() awaits ensureMemoryNotebook()

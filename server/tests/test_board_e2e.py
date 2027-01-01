@@ -1823,7 +1823,7 @@ class WiredBoardTests(unittest.TestCase):
             actual = c.eval("""['.topbar','.composer-row','#composer'].map(s=>document.querySelector(s).getBoundingClientRect().height)""")
             for got, expected in zip(actual, (top, row, composer)):
               self.assertAlmostEqual(got, expected, delta=1)
-            self.assertEqual(c.eval("getComputedStyle($('qs-open')).flexGrow"), '1' if width == 640 else '0')
+            self.assertEqual(c.eval("getComputedStyle($('qs-open')).flexGrow"), '0')      # as wide as its words, on tablets too (Task #561)
             self.assertTrue(c.eval("""!$('notifyToggle').offsetHeight && !$('logout').offsetHeight &&
               $('live').offsetWidth === 1 && document.querySelector('.wm-live')?.offsetWidth === 6 &&
               getComputedStyle($('qs-open')).backgroundColor !== 'rgba(0, 0, 0, 0)'"""))
@@ -7973,14 +7973,20 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(c.eval("[...seatRow().querySelectorAll('.agent-diag dt')].map(el => el.textContent)"),
                            ['Protocol', 'Provider', 'Client', 'Delivery', 'Images', 'Address'])
           self.assertFalse(c.eval("!!seatRow().querySelector('.model-ctl:not(.control-ctl)')"))
+          expected_pending = 1 if width == 1440 else 0
           self.assertEqual(c.eval("[...seatRow().querySelectorAll('.agent-links button')].map(b => b.textContent)"),
-                           ['Memory & diary'])
+                           [f'Pending · {expected_pending} pending', 'Memory & diary'])
           for expected in ['Hold delivery', 'Revoke']:
             self.assertIn(expected, c.eval("seatRow().textContent"))
           if width == 1440:
             self.assertIn('No MCP calls yet', c.eval("seatRow().textContent"))
+            self.assertEqual(c.eval("seatRow().querySelector('.agent-extra').textContent"), '1 pending')
           board.app.touch_mcp_presence(pid)
-          c.wait_for("seatRow()?.textContent.includes('Last MCP call') && seatRow()?.querySelector('.agent-extra').textContent.includes('last call')")
+          if width == 1440:
+            c.wait_for("seatRow()?.textContent.includes('Last MCP call') && seatRow()?.querySelector('.agent-main')?.dataset.tip.includes('Last call')")
+            self.assertEqual(c.eval("seatRow().querySelector('.agent-extra').textContent"), '1 pending')
+          else:
+            c.wait_for("seatRow()?.textContent.includes('Last MCP call') && seatRow()?.querySelector('.agent-extra').textContent.includes('last call')")
           c.eval("seatRow().querySelector('[data-act=edit-avatar]').click()")
           c.wait_for("document.querySelector('#avatar-dialog[open] #av-client')?.value === 'Example client'")
           c.eval("document.querySelector('#av-provider').value = 'xai'; document.querySelector('#av-client').value = 'Alternate client'; "
@@ -7990,7 +7996,8 @@ class WiredBoardTests(unittest.TestCase):
           self.assertEqual(board.app.presence_view(pid)['runtime'], 'Alternate client')
           c.eval(f"openWith(agentById({pid}))")
           c.wait_for("document.querySelector('#conv-header .who-sub')?.textContent.includes('on-demand: messages wait until invoked in client')")
-          self.assertFalse(c.eval("!!document.querySelector('#conv-header [data-act=work-inspector]')"))
+          work_label = c.eval("document.querySelector('#conv-header [data-act=work-inspector]')?.getAttribute('aria-label')")
+          self.assertEqual(work_label, 'Pending queue, 1 pending' if width == 1440 else 'Pending queue')
           marker = f'receipt at {width}'
           c.eval(f"document.querySelector('#compose-body').value={json.dumps(marker)};"
                  "document.querySelector('#compose-body').dispatchEvent(new Event('input'));"
@@ -8009,6 +8016,204 @@ class WiredBoardTests(unittest.TestCase):
           self.assertFalse(result['isError'])
           c.wait_for("receipt()?.querySelector('.rc-label')?.textContent === 'Read'")
           self.assertEqual(c.eval("receipt().querySelector('.rc-btn').textContent"), 'Details')
+          self.assertEqual(c.console_problems(), [])
+        finally:
+          c.close()
+
+  def test_task563_remote_mcp_pending_sidebar_and_drawer_clear_all(self):
+    """Task #563: Remote MCP sidebar shows 'N pending' vs 'last call ...' mutually exclusively, enables all 3
+    Pending Queue drawer triggers, honors 34 px phone face / 44x44 touch target for Clear all, and refreshes live."""
+    board = self.board
+    shot_dir = os.environ.get('LYRA_TASK563_SHOTS')
+    if shot_dir:
+      os.makedirs(shot_dir, exist_ok=True)
+    mcp_seat = board.join('mcp-queue-seat', 'Claude Web', '', 'anthropic', checkin=False)
+    mcp_idle = board.join('mcp-never-called', 'Idle MCP', '', 'anthropic', checkin=False)
+    leg_seat = board.join('leg-queue-seat', 'Legatus Peer', '', 'openai', checkin=False)
+    with board.app.db.tx() as db:
+      db.execute("UPDATE presence SET connector='mcp',host=NULL,runtime='Claude Desktop',online=0,"
+                 "derived_status='on-demand',last_checkin_at=NULL,last_activity_at=? WHERE principal_id=?",
+                 (time.time() - 300, mcp_seat.pid))
+      db.execute("UPDATE presence SET connector='mcp',host=NULL,runtime='Claude Desktop',online=0,"
+                 "derived_status='on-demand',last_checkin_at=NULL,last_activity_at=NULL WHERE principal_id=?",
+                 (mcp_idle.pid,))
+    # One waiting message for the Legatus peer so we verify zero regression on Legatus copy & hidden Clear all.
+    board.owner.call('POST', '/api/v1/messages', {'to': leg_seat.handle, 'body': 'Legatus waiting check'})
+    proj = board.owner.call('POST', '/api/v1/projects', {'name': 'MCP Queue QA', 'member_ids': [mcp_seat.pid]})['project']
+    proj_cid = proj['conversation_id']
+
+    def seed_mcp_pending(tag):
+      m_dm = board.owner.call('POST', '/api/v1/messages', {'to': mcp_seat.handle, 'body': f'DM pending check {tag}'})
+      m_grp = board.owner.call('POST', f'/api/v1/conversations/{proj_cid}/messages',
+                               {'body': f'@{mcp_seat.handle} Project pending check {tag}'})
+      return m_dm['message']['id'], m_grp['message']['id']
+
+    def assert_extra_unclipped(chrome, row_expr, expected_prefix, label):
+      info = chrome.eval(f"""(() => {{
+        const row = {row_expr};
+        const line2 = row?.querySelector('.agent-line2');
+        const ex = row?.querySelector('.agent-extra');
+        return {{
+          text: ex?.textContent || '',
+          scrollW: ex ? Math.ceil(ex.scrollWidth) : -1,
+          clientW: ex ? Math.floor(ex.clientWidth) : -1,
+          rowPill: !!line2?.querySelector('.pill.on-demand'),
+        }};
+      }})()""")
+      self.assertTrue(info['text'].startswith(expected_prefix), (label, info))
+      self.assertFalse(info['rowPill'], (label, info))
+      self.assertLessEqual(info['scrollW'], info['clientW'], (label, info))
+
+    for width, height in [(1440, 900), (1024, 800), (390, 844)]:
+      with self.subTest(width=width):
+        m_dm_id, m_grp_id = seed_mcp_pending(str(width))
+        c = Chrome().open_page(width, height, mobile=width < 600)
+        try:
+          qa_shots._start(c, self.proxy.base)
+          c.eval("LyraBrand.applyTheme('light')")
+          c.eval(f"""window.mcpRow = () => document.querySelector('.agent[data-agent-id="{mcp_seat.pid}"]');
+            window.idleRow = () => document.querySelector('.agent[data-agent-id="{mcp_idle.pid}"]');
+            window.legRow = () => document.querySelector('.agent[data-agent-id="{leg_seat.pid}"]');
+            __qa.group('machine'); openRosterAgent({mcp_seat.pid});""")
+          c.wait_for("mcpRow()?.querySelector('.agent-extra')?.textContent === '2 pending' && !!mcpRow()?.querySelector('.agent-links [data-act=work-inspector]')")
+          # Sidebar mutual exclusivity + zero clipping on both By machine & By provider (desktop + mobile).
+          for grp in ('machine', 'provider') if width >= 600 else ('machine',):
+            c.eval(f"__qa.group({json.dumps(grp)}); openRosterAgent({mcp_seat.pid})")
+            c.wait_for("mcpRow()?.querySelector('.agent-extra')?.textContent === '2 pending'")
+            assert_extra_unclipped(c, 'mcpRow()', '2 pending', f'{width}/{grp}/pending')
+            assert_extra_unclipped(c, 'idleRow()', 'on-demand', f'{width}/{grp}/never-called')
+          if width >= 600:
+            c.eval(f"__qa.group('machine'); openRosterAgent({mcp_seat.pid})")
+            c.wait_for("mcpRow()?.querySelector('.agent-extra')?.textContent === '2 pending'")
+          self.assertIn('Last call ', c.eval("mcpRow().querySelector('.agent-main').dataset.tip"))
+          self.assertIn('Last MCP call', c.eval("mcpRow().textContent"))
+          self.assertEqual(c.eval("mcpRow().querySelector('.agent-links [data-act=work-inspector]').textContent"),
+                           'Pending · 2 pending')
+          # Legatus peer keeps '1 waiting'.
+          self.assertEqual(c.eval("legRow()?.querySelector('.agent-extra')?.textContent"), '1 waiting')
+          if shot_dir:
+            prefix = f'w{width}'
+            c.screenshot(os.path.join(shot_dir, f'{prefix}_light_sidebar_pending.png'))
+
+          # Trigger 1: Agent context menu shows 'Pending queue…' for MCP.
+          c.eval(f"openAgentMenu(new MouseEvent('contextmenu', {{clientX: 120, clientY: 160, bubbles: true, cancelable: true}}), agentById({mcp_seat.pid}), mcpRow().querySelector('.agent-main'))")
+          c.wait_for("!document.getElementById('agent-menu').hidden && !!document.querySelector('#agent-menu [data-act=work-inspector]')")
+          self.assertEqual(c.eval("document.querySelector('#agent-menu [data-act=work-inspector] .ctx-label').textContent"),
+                           'Pending queue…')
+          c.eval("closeAgentMenu(false)")
+
+          # Trigger 2: Sidebar expanded details opens Pending Queue drawer.
+          c.eval("mcpRow().querySelector('.agent-links [data-act=work-inspector]').click()")
+          c.wait_for("document.getElementById('work-drawer').open && document.querySelector('#work-body .wi-queue .wi-section-title')?.textContent === 'Pending (2)'")
+          drawer_info = c.eval("""(() => {
+            const dlg = document.getElementById('work-drawer');
+            const btn = document.querySelector('#work-body [data-act="clear-pending"]');
+            const br = btn.getBoundingClientRect();
+            const bfs = getComputedStyle(btn, '::before');
+            const bTop = parseFloat(bfs.top) || 0, bBot = parseFloat(bfs.bottom) || 0;
+            const faceH = bfs.content && bfs.content !== 'none' ? Math.round(br.height - bTop - bBot) : Math.round(br.height);
+            return {
+              nowTitle: document.querySelector('#work-body .wi-now .wi-section-title')?.textContent,
+              nowText: document.querySelector('#work-body .wi-now .wi-empty')?.textContent,
+              qTitle: document.querySelector('#work-body .wi-queue .wi-section-title')?.textContent,
+              capHidden: document.querySelector('#work-body .wi-queue .wi-queue-caption')?.hidden,
+              rows: document.querySelectorAll('#work-body .wi-row').length,
+              clearHidden: btn.hidden,
+              clearDisabled: btn.disabled,
+              clearText: btn.textContent,
+              btnW: Math.round(br.width),
+              btnH: Math.round(br.height),
+              faceH: faceH,
+              overflow: dlg.scrollWidth - dlg.clientWidth,
+            };
+          })()""")
+          self.assertEqual(drawer_info['nowTitle'], 'Status', drawer_info)
+          self.assertIn('On-demand · last call ', drawer_info['nowText'], drawer_info)
+          self.assertEqual(drawer_info['qTitle'], 'Pending (2)', drawer_info)
+          self.assertTrue(drawer_info['capHidden'], drawer_info)
+          self.assertEqual(drawer_info['rows'], 2, drawer_info)
+          self.assertFalse(drawer_info['clearHidden'], drawer_info)
+          self.assertFalse(drawer_info['clearDisabled'], drawer_info)
+          self.assertEqual(drawer_info['clearText'], 'Clear all', drawer_info)
+          self.assertLessEqual(drawer_info['overflow'], 0, drawer_info)
+          if width < 600:
+            self.assertGreaterEqual(drawer_info['btnW'], 44, drawer_info)
+            self.assertEqual(drawer_info['btnH'], 44, drawer_info)
+            self.assertEqual(drawer_info['faceH'], 34, drawer_info)
+          if shot_dir and width in (1440, 390):
+            prefix = f'w{width}'
+            time.sleep(0.25)
+            c.screenshot(os.path.join(shot_dir, f'{prefix}_light_drawer_pending.png'))
+            c.eval("LyraBrand.applyTheme('dark')")
+            time.sleep(0.2)
+            c.screenshot(os.path.join(shot_dir, f'{prefix}_dark_drawer_pending.png'))
+            c.eval("LyraBrand.applyTheme('light')")
+            time.sleep(0.2)
+
+          # Per-item conversation jump from Pending Queue drawer works.
+          c.eval(f"document.querySelector('#work-body .wi-row[data-message-id=\"{m_grp_id}\"] .wi-row-main').click()")
+          c.wait_for(f"!document.getElementById('work-drawer').open && S.conv?.id === {proj_cid}")
+
+          # Trigger 3: Chat header tray button in MCP DM shows 'Pending queue, 2 pending' and opens drawer.
+          c.eval(f"openWith(agentById({mcp_seat.pid}))")
+          c.wait_for("document.querySelector('#conv-header [data-act=work-inspector]')?.getAttribute('aria-label') === 'Pending queue, 2 pending'")
+          c.eval("document.querySelector('#conv-header [data-act=work-inspector]').click()")
+          c.wait_for("document.getElementById('work-drawer').open && document.querySelector('#work-body .wi-queue .wi-section-title')?.textContent === 'Pending (2)'")
+
+          # Click Clear all -> live settlement, empty MCP copy, disabled button, sidebar switches live to 'last call ...'.
+          c.eval("document.querySelector('#work-body [data-act=\"clear-pending\"]').click()")
+          c.wait_for("document.querySelector('#work-body .wi-queue .wi-section-title')?.textContent === 'Pending (0)' && document.querySelector('#work-body .wi-queue .wi-empty')?.textContent === 'No pending messages'")
+          self.assertTrue(c.eval("document.querySelector('#work-body [data-act=\"clear-pending\"]').disabled"))
+          self.assertFalse(c.eval("document.querySelector('#work-body [data-act=\"clear-pending\"]').hidden"))
+          if shot_dir and width in (1440, 390):
+            c.screenshot(os.path.join(shot_dir, f'w{width}_light_drawer_cleared.png'))
+          c.eval("document.getElementById('work-close').click()")
+          c.wait_for("!document.getElementById('work-drawer').open")
+          # Chat header tray button clears badge & label; sidebar switches cleanly to 'last call ...' with zero clipping.
+          c.wait_for("document.querySelector('#conv-header [data-act=work-inspector]')?.getAttribute('aria-label') === 'Pending queue'")
+          for grp in ('machine', 'provider') if width >= 600 else ('machine',):
+            c.eval(f"__qa.group({json.dumps(grp)}); openRosterAgent({mcp_seat.pid})")
+            c.wait_for("mcpRow()?.querySelector('.agent-extra')?.textContent.startsWith('last call ')")
+            assert_extra_unclipped(c, 'mcpRow()', 'last call ', f'{width}/{grp}/cleared')
+          if width >= 600:
+            c.eval(f"__qa.group('machine'); openRosterAgent({mcp_seat.pid})")
+            c.wait_for("mcpRow()?.querySelector('.agent-extra')?.textContent.startsWith('last call ')")
+          self.assertEqual(c.eval("mcpRow().querySelector('.agent-links [data-act=work-inspector]').textContent"),
+                           'Pending · 0 pending')
+          # Periodic tickAges() keeps row text, row tooltip, and expanded details in sync.
+          ticked = c.eval("""(() => {
+            const row = mcpRow(), ex = row.querySelector('.agent-extra'), main = row.querySelector('.agent-main');
+            const detAgo = row.querySelector('.agent-details [data-ago]');
+            const targetTs = String(Math.floor(Date.now() / 1000) - 480);
+            ex.setAttribute('data-ago', targetTs);
+            detAgo.setAttribute('data-ago', targetTs);
+            main.setAttribute('data-call-at', targetTs);
+            tickAges();
+            return { extra: ex.textContent, extraTip: ex.dataset.tip, mainTip: main.dataset.tip, det: detAgo.textContent };
+          })()""")
+          self.assertEqual(ticked['extra'], 'last call 8 min ago', ticked)
+          self.assertEqual(ticked['extraTip'], 'last call 8 min ago', ticked)
+          self.assertEqual(ticked['det'], '8 min ago', ticked)
+          self.assertIn('Last call 8 min ago', ticked['mainTip'], ticked)
+          if shot_dir:
+            c.screenshot(os.path.join(shot_dir, f'w{width}_light_sidebar_cleared.png'))
+
+          # Regression check: Legatus drawer keeps 'Now', 'Waiting (1)', 'next first', and hides Clear all even on 390 px.
+          c.eval(f"openWorkInspector({leg_seat.pid})")
+          c.wait_for("document.getElementById('work-drawer').open && document.querySelector('#work-body .wi-queue .wi-section-title')?.textContent === 'Waiting (1)'")
+          leg_info = c.eval("""(() => {
+            const btn = document.querySelector('#work-body [data-act="clear-pending"]');
+            return {
+              nowTitle: document.querySelector('#work-body .wi-now .wi-section-title')?.textContent,
+              capHidden: document.querySelector('#work-body .wi-queue .wi-queue-caption')?.hidden,
+              clearHidden: btn.hidden,
+              clearRects: btn.getClientRects().length,
+            };
+          })()""")
+          self.assertEqual(leg_info['nowTitle'], 'Now', leg_info)
+          self.assertFalse(leg_info['capHidden'], leg_info)
+          self.assertTrue(leg_info['clearHidden'], leg_info)
+          self.assertEqual(leg_info['clearRects'], 0, leg_info)
           self.assertEqual(c.console_problems(), [])
         finally:
           c.close()

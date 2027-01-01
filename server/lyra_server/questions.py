@@ -52,7 +52,7 @@ def _option(value):
   return _clip(value, 300) if isinstance(value, str) else None
 
 
-def parse_question_spec(text, *, keep_preview=False):
+def parse_question_spec(text, *, keep_preview=False, keep_shape=False):
   """Returns {title, questions: [{label}], can_answer} or None when the client keeps it as code."""
   try:
     data = json.loads(str(text or ''), parse_constant=_reject_constant)
@@ -93,6 +93,8 @@ def parse_question_spec(text, *, keep_preview=False):
     if default is not None and not isinstance(default, (str, list)) and not _is_number(default):
       return None
     questions.append({'label': label})
+    if keep_shape:
+      questions[-1].update(type=kind, option_count=len(options) if kind != 'text' else 0)
   permitted = data.get('can_answer')
   if isinstance(permitted, list) and permitted and all(isinstance(v, str) and HANDLE_RE.match(v) for v in permitted):
     seen = []
@@ -110,7 +112,7 @@ def parse_question_spec(text, *, keep_preview=False):
   return spec
 
 
-def card_specs(body, depth=0):
+def card_specs(body, depth=0, *, keep_shape=False):
   """(depth, spec) for every valid card in the client's render order; the index into this list
   is the client's data-q-index. Only depth 0 cards are asks; quoted ones are references."""
   lines = str(body or '').splitlines()
@@ -126,7 +128,7 @@ def card_specs(body, depth=0):
       while i < len(lines) and not close.match(lines[i]):
         i += 1
       if is_question_lang(language):
-        spec = parse_question_spec('\n'.join(lines[start:i]), keep_preview=True)
+        spec = parse_question_spec('\n'.join(lines[start:i]), keep_preview=True, keep_shape=keep_shape)
         if spec:
           yield depth, spec
       i += 1
@@ -135,7 +137,7 @@ def card_specs(body, depth=0):
       while i < len(lines) and (quote := QUESTION_QUOTE.match(lines[i])):
         inner.append(quote[1])
         i += 1
-      yield from card_specs('\n'.join(inner), depth + 1)
+      yield from card_specs('\n'.join(inner), depth + 1, keep_shape=keep_shape)
 
 
 def _plain(text):

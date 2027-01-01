@@ -31,7 +31,7 @@ SAMPLE_SECRET_PATH = str(PurePosixPath('/', 'home', 'maskfixture', 'secret.txt')
 
 class CompactRunsSchemaAndDowngradeTests(ServerCase):
   def test_schema_v59_backup_idempotent_migrate_and_downgrade_v58(self):
-    self.assertEqual(SCHEMA_VERSION, 78)
+    self.assertEqual(SCHEMA_VERSION, 80)
     self.assertIn('message_compact_meta', backup.TABLES)
     self.assertEqual(
       backup.TABLES.index('message_compact_meta'),
@@ -54,8 +54,8 @@ class CompactRunsSchemaAndDowngradeTests(ServerCase):
       # Idempotent v58 -> v59 migration twice, then open migrates to current v62.
       upgraded = Database(empty_db)
       try:
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 78)
-        self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '78')
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 80)
+        self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '80')
         upgraded._migrate_v59()
         self.assertEqual(upgraded.one('PRAGMA user_version')[0], 59)
         self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '59')
@@ -90,8 +90,10 @@ class CompactRunsSchemaAndDowngradeTests(ServerCase):
         upgraded._migrate_v76()
         upgraded._migrate_v77()
         upgraded._migrate_v78()
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 78)
-        self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '78')
+        upgraded._migrate_v79()
+        upgraded._migrate_v80()
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 80)
+        self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '80')
       finally:
         upgraded.close()
 
@@ -115,6 +117,8 @@ class CompactRunsSchemaAndDowngradeTests(ServerCase):
       counts = backup.row_counts(populated_db)
       self.assertEqual(counts['message_compact_meta'], 2)
 
+      self.assertEqual(load_script('downgrade_v79').main([str(populated_db), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v78').main([str(populated_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v77').main([str(populated_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v76').main([str(populated_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v75').main([str(populated_db), '--yes']), 0)
@@ -174,8 +178,8 @@ class CompactRunsSchemaAndDowngradeTests(ServerCase):
       # Re-opening on v62 cleanly re-migrates.
       reopened = Database(populated_db)
       try:
-        self.assertEqual(reopened.one('PRAGMA user_version')[0], 78)
-        self.assertEqual(reopened.one("SELECT value FROM meta WHERE key='schema_version'")[0], '78')
+        self.assertEqual(reopened.one('PRAGMA user_version')[0], 80)
+        self.assertEqual(reopened.one("SELECT value FROM meta WHERE key='schema_version'")[0], '80')
         self.assertEqual(reopened.one('SELECT COUNT(*) FROM message_compact_meta')[0], 0)
       finally:
         reopened.close()

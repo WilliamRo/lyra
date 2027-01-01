@@ -1,0 +1,34 @@
+<!doctype html><title>Leaves</title>
+<style>
+  * { box-sizing: border-box; } body { margin: 0; height: 100vh; font: 15px/1.5 system-ui, sans-serif; color: #1b2733; background: #eef1f5; }
+  .hpt-viewer { height: 100%; display: flex; flex-direction: column; } .hpt-slide { flex: 1; min-height: 0; margin: 10px; padding: 14px 18px; overflow: auto; background: #fff; border-radius: 10px; }
+  .hpt-slide[hidden], [role="tabpanel"][hidden] { display: none; } h1 { margin: 0 0 8px; font-size: 21px; } .hpt-tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+  [role="tab"] { padding: 4px 12px; border: 0; border-radius: 8px; background: #dfe9f6; color: inherit; font: inherit; } [role="tab"][aria-selected="true"] { background: #1f5fae; color: #fff; }
+  figure { margin: 0; max-width: 860px; } figure svg { width: 100%; height: auto; display: block; } figcaption { color: #51606f; } text { font: 13px system-ui, sans-serif; fill: #51606f; }
+  .a { fill: #c2442f; } .b { fill: #2c7fb8; } .grid { stroke: #dfe5ec; } .axis { stroke: #33414f; stroke-width: 1.5; } nav { padding: 0 12px 10px; } td, th { padding: 4px 14px 4px 0; text-align: left; }
+</style>
+<div class="hpt-viewer">
+  <section class="hpt-slide" id="cover"><h1>Leaves of two meadows</h1><p>Thirty leaves from each meadow, measured in June.</p></section>
+  <section class="hpt-slide" id="shape" hidden><h1>Length and width</h1>
+    <div class="hpt-tabs" role="tablist" data-hpt-tabs="shape"><button type="button" role="tab" id="t1" aria-controls="p1" aria-selected="true">Plot</button><button type="button" role="tab" id="t2" aria-controls="p2" aria-selected="false">Table</button></div>
+    <div role="tabpanel" id="p1"><figure><svg viewBox="0 0 860 430"></svg><figcaption>Each point is one leaf. The north meadow has the longer ones.</figcaption></figure></div>
+    <div role="tabpanel" id="p2" hidden><table><tr><th>Meadow<th>Length<th>Width<tr><td>North<td>71 mm<td>33 mm<tr><td>South<td>42 mm<td>24 mm</table><div style="height: 900px"></div><p id="end">Measured twice.</p></div></section>
+  <section class="hpt-slide" id="words" hidden><h1>What it means</h1><p id="passage">Leaves in the north meadow are longer because the ground there stays wet into June.</p>
+    <details id="more"><summary>More</summary><p id="inner">The south meadow lies on gravel.</p></details></section>
+  <nav><button type="button" data-hpt="previous">Back</button> <span class="hpt-count"></span> <button type="button" data-hpt="next">Next</button></nav>
+</div>
+<script>
+  const $ = s => document.querySelector(s), all = s => [...document.querySelectorAll(s)], slides = all('.hpt-slide');
+  let at = 0;
+  const show = n => { at = Math.max(0, Math.min(slides.length - 1, n)); slides.forEach((s, i) => { s.hidden = i !== at; }); $('.hpt-count').textContent = at + 1 + ' / ' + slides.length; };
+  $('[data-hpt="previous"]').onclick = () => show(at - 1);
+  $('[data-hpt="next"]').onclick = () => show(at + 1);
+  for (const tab of all('[role="tab"]')) tab.onclick = () => { for (const t of all('[role="tab"]')) { const on = t === tab; t.setAttribute('aria-selected', on); $('#' + t.getAttribute('aria-controls')).hidden = !on; } };
+  show(0);
+  let seed = 5, out = '';
+  const r = () => (seed = seed * 16807 % 2147483647) / 2147483647, bell = () => (r() + r() + r() + r() - 2);
+  for (const y of [40, 130, 220, 310]) out += `<line class="grid" x1="60" x2="830" y1="${y}" y2="${y}"/>`;
+  out += '<path class="axis" d="M60 20V390H830" fill="none"/><text x="400" y="420">Length (mm)</text><text x="14" y="30">Width</text>';
+  for (let i = 0; i < 26; i++) out += `<circle class="a" cx="${560 + 62 * bell()}" cy="${120 + 34 * bell()}" r="6"/><circle class="b" cx="${230 + 66 * bell()}" cy="${270 + 36 * bell()}" r="6"/>`;
+  $('svg').innerHTML = out + '<text x="528" y="52">North meadow</text><text x="196" y="345">South meadow</text>';
+</script>

@@ -336,7 +336,7 @@ legend { font-size: .82rem; color: var(--muted); padding: 0 .3rem; }
 .search-trigger { display: inline-flex; align-items: center; gap: .5rem; color: var(--muted);
   --ctl-bg: var(--card); --ctl-bd: var(--line); --ctl-r: 10px;
   border-color: var(--ctl-host-bd, var(--ctl-bd)); background: var(--ctl-host-bg, var(--ctl-bg));
-  min-width: 12rem; justify-content: flex-start; border-radius: 10px; }
+  min-width: 8.5rem; justify-content: flex-start; border-radius: 10px; }
 .search-trigger svg { flex: none; }      /* the icon never collapses when the trigger shrinks on a phone */
 .search-trigger .search-label { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; }
@@ -1296,13 +1296,13 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
 .draft-credit { overflow-wrap: anywhere; }
 .draft-credit::before { content: '· '; }
 .composer { flex: none; border-top: 1px solid var(--line); background: var(--card); padding: .55rem .7rem;
-  padding-bottom: max(.55rem, env(safe-area-inset-bottom)); display: grid; gap: .4rem; }
+  padding-bottom: max(.55rem, env(safe-area-inset-bottom)); display: grid; grid-template-columns: minmax(0, 1fr); gap: .4rem; }
 .composer textarea { min-height: 40px; max-height: min(220px, 32dvh); resize: none; overflow-y: hidden; border-radius: 10px;
   background: var(--bg); }
 .composer textarea:focus { background: var(--card); }
-.composer-row { display: flex; align-items: center; gap: .5rem; }
-.composer-left { display: flex; align-items: center; gap: .45rem; min-width: 0; flex-wrap: wrap; }
-.composer-right { margin-left: auto; display: flex; align-items: center; gap: .6rem; }
+.composer-row { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+.composer-left { flex: 1 1 auto; display: flex; align-items: center; gap: .45rem; min-width: 0; flex-wrap: wrap; }
+.composer-right { flex: none; margin-left: auto; display: flex; align-items: center; gap: .6rem; }
 #draft-guests { display: inline-flex; align-items: center; gap: 5px; color: light-dark(#88510a, #f5c780); white-space: nowrap; }
 .mode-seg { display: inline-grid; grid-auto-flow: column; grid-auto-columns: auto; gap: 2px; padding: 2px;
   --ctl-track-bg: var(--bg); --ctl-track-bd: var(--line); --ctl-track-r: var(--r-pill);
@@ -1388,8 +1388,8 @@ mark.hit { color: inherit; background: light-dark(rgba(250, 204, 21, .4), rgba(2
   #agents-count { margin-left: 0; font-size: inherit; line-height: 1.2; }
   .composer { padding: .45rem .55rem; padding-bottom: max(.45rem, env(safe-area-inset-bottom)); gap: .35rem; }
   .composer-row { flex-wrap: nowrap; gap: .4rem; }
-  .composer-left { flex: 1 1 auto; flex-wrap: nowrap; align-items: center; gap: .35rem; min-width: 0; }
-  .composer-right { flex: none; gap: .4rem; }
+  .composer-left { flex-wrap: nowrap; align-items: center; gap: .35rem; min-width: 0; }
+  .composer-right { gap: .4rem; }
   .composer-left .tip { flex: none; }
   .mode-seg .seg-btn { padding: .2rem .55rem; font-size: .78rem; }
   .route-hint { flex: 1 1 auto; min-width: 0; text-overflow: ellipsis; }
@@ -1675,7 +1675,7 @@ dialog.sheet .sheet-form .sheet-actions {
    10. Small screens, touch, motion
    ============================================================================ */
 @media (max-width: 959px) {
-  .search-trigger { min-width: 0; padding: .4rem .7rem; flex: 1; }
+  .search-trigger { min-width: 0; padding: .4rem .7rem; flex: 0 1 8.5rem; margin-left: auto; }
   .search-trigger kbd { display: none; }
   .tabs { order: 3; flex-basis: 100%; gap: .25rem; }
   .tab { flex: 1 1 0; justify-content: center; padding: .4rem .6rem; font-size: .9rem; }
@@ -1785,7 +1785,7 @@ dialog.sheet .sheet-form .sheet-actions {
 .me-chip .avatar-role { width: 14px; height: 14px; }
 .me-chip .me-name { max-width: 10rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 959px) {
-  .me-chip { margin-inline-start: auto; min-width: 44px; min-height: 44px; padding: 0; }
+  .me-chip { min-width: 44px; min-height: 44px; padding: 0; }
   .me-chip .me-name { display: none; }
   .me-chip .avatar { width: 32px; height: 32px; }
 }
@@ -1846,11 +1846,10 @@ dialog.sheet .sheet-form .sheet-actions {
   .seg:not(.ctl-seg) { padding: 2px; }
   .seg:not(.ctl-seg) > .seg-btn { height: var(--ctl-seg-h-phone); min-height: var(--ctl-seg-h-phone); padding-block: 0; line-height: 1.2; }
   .topbar { min-height: 48px; padding-top: max(2px, env(safe-area-inset-top)); padding-bottom: 2px; row-gap: 2px; }
-  .topbar .search-trigger { flex: none; margin-left: auto; padding: 0; justify-content: center; --ctl-bg: transparent; --ctl-bd: transparent; }
+  .topbar .search-trigger { flex: none; padding: 0; justify-content: center; --ctl-bg: transparent; --ctl-bd: transparent; }
   .topbar .search-trigger :is(.search-label, kbd) { display: none; }
   .topbar .search-trigger svg { width: 18px; height: 18px; }
   .topbar .search-trigger:is(:hover, :active) { --ctl-bg: var(--hover); color: var(--text); }
-  .topbar .me-chip { margin-inline-start: 0; }
   .tabs { align-items: center; gap: 2px; padding-inline: 2px; }
   .tab.ctl-face { min-width: max-content; height: var(--ctl-hit); min-height: var(--ctl-hit);
     padding: 0 .36rem; gap: .2rem; font-size: .88rem; --ctl-inset-x: 0; }

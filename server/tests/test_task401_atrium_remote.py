@@ -52,7 +52,7 @@ class _AtriumRemoteBase(_AtriumBase):
 
 class AtriumRemoteSchemaAndDowngradeTests(_AtriumRemoteBase):
   def test_schema_v60_backup_idempotent_migrate_and_downgrade_v59(self):
-    self.assertEqual(SCHEMA_VERSION, 78)
+    self.assertEqual(SCHEMA_VERSION, 80)
     self.assertIn('atrium_remote_items', backup.TABLES)
     self.assertEqual(
       backup.TABLES.index('atrium_remote_items'),
@@ -84,8 +84,8 @@ class AtriumRemoteSchemaAndDowngradeTests(_AtriumRemoteBase):
       # Idempotent v59 -> v60 migration twice, then open migrates to current v62.
       upgraded = Database(empty_db)
       try:
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 78)
-        self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '78')
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 80)
+        self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '80')
         self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='atrium_local_rev'")[0], '7')
         self.assertIsNotNone(upgraded.one(
           "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='atrium_item_cascade_local_rev'"
@@ -118,13 +118,17 @@ class AtriumRemoteSchemaAndDowngradeTests(_AtriumRemoteBase):
         upgraded._migrate_v76()
         upgraded._migrate_v77()
         upgraded._migrate_v78()
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 78)
-        self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '78')
+        upgraded._migrate_v79()
+        upgraded._migrate_v80()
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 80)
+        self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='schema_version'")[0], '80')
         self.assertEqual(upgraded.one("SELECT value FROM meta WHERE key='atrium_local_rev'")[0], '7')
       finally:
         upgraded.close()
 
       # Empty v62 downgrades cleanly through v61 and v60 to v59 with --yes alone.
+      self.assertEqual(load_script('downgrade_v79').main([str(empty_db), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v78').main([str(empty_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v77').main([str(empty_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v76').main([str(empty_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v75').main([str(empty_db), '--yes']), 0)
@@ -145,6 +149,8 @@ class AtriumRemoteSchemaAndDowngradeTests(_AtriumRemoteBase):
       self.assertEqual(load_script('downgrade_v60').main([str(empty_db), '--yes']), 0)
       with closing(Database(empty_db)) as recheck:
         recheck.close()
+      self.assertEqual(load_script('downgrade_v79').main([str(empty_db), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v78').main([str(empty_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v77').main([str(empty_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v76').main([str(empty_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v75').main([str(empty_db), '--yes']), 0)
@@ -210,6 +216,8 @@ class AtriumRemoteSchemaAndDowngradeTests(_AtriumRemoteBase):
         with closing(sqlite3.connect(pop_db)) as dst:
           self.app.db.conn.backup(dst)
       self.assertEqual(backup.row_counts(pop_db)['atrium_remote_items'], 1)
+      self.assertEqual(load_script('downgrade_v79').main([str(pop_db), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v78').main([str(pop_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v77').main([str(pop_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v76').main([str(pop_db), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v75').main([str(pop_db), '--yes']), 0)
@@ -291,8 +299,8 @@ class AtriumRemoteSchemaAndDowngradeTests(_AtriumRemoteBase):
       # Re-upgrade v59 -> v61 and reimport exported rows cleanly.
       reopened = Database(pop_db)
       try:
-        self.assertEqual(reopened.one('PRAGMA user_version')[0], 78)
-        self.assertEqual(reopened.one("SELECT value FROM meta WHERE key='schema_version'")[0], '78')
+        self.assertEqual(reopened.one('PRAGMA user_version')[0], 80)
+        self.assertEqual(reopened.one("SELECT value FROM meta WHERE key='schema_version'")[0], '80')
         self.assertEqual(
           reopened.one("SELECT value FROM meta WHERE key='atrium_local_rev'")[0],
           reopened.one("SELECT value FROM meta WHERE key='atrium_rev'")[0],

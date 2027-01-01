@@ -57,7 +57,64 @@
     file: 'M7 3.5h7l4.5 4.5v12.5H7zM14 3.5V8h4.5',
     clip: 'M19 11.5l-7.2 7.2a4.4 4.4 0 0 1-6.2-6.2l7.6-7.6a2.9 2.9 0 0 1 4.1 4.1l-7.5 7.5a1.4 1.4 0 0 1-2-2l6.6-6.6',
     ring: 'M12 4.6a7.4 7.4 0 1 1 0 14.8 7.4 7.4 0 0 1 0-14.8z',
+    pin: 'M12 21s-6.5-5.5-6.5-10.5a6.5 6.5 0 1 1 13 0C18.5 15.5 12 21 12 21zM12 10.5a2 2 0 1 0 0-4 2 2 0 0 0 0 4z',
+    video: 'M4 7.5h11a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 15V9A1.5 1.5 0 0 1 4 7.5zM16.5 10.5l5-2.5v8l-5-2.5',
+    bell: 'M6 16v-4.5a6 6 0 0 1 12 0V16l1.5 2h-15L6 16zM10 20.5a2.1 2.1 0 0 0 4 0',
+    clock: 'M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16zM12 8v4.5l3 1.8',
+    gear: 'M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zM19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z',
+    copy: 'M9 9h10v10H9zM5 15H4V4h11v1',
   };
+  const REMINDERS = [
+    [null, 'No reminder'],
+    [0, 'At time of event'],
+    [5, '5 min before'],
+    [10, '10 min before'],
+    [15, '15 min before'],
+    [30, '30 min before'],
+    [60, '1 hour before'],
+    [1440, '1 day before'],
+    [10080, '1 week before'],
+  ];
+  const impOf = r => (r?.importance === 'critical' ? 'critical' : r?.importance === 'important' || r?.important ? 'important' : 'normal');
+  const isHigh = r => impOf(r) !== 'normal';
+  const isCrit = r => impOf(r) === 'critical';
+  const impRank = r => (isCrit(r) ? 2 : isHigh(r) ? 1 : 0);
+  const remText = m => {
+    if (m == null) return 'No reminder';
+    const hit = REMINDERS.find(([v]) => v === m);
+    if (hit) return hit[1];
+    if (m < 60) return `${m} min before`;
+    if (m % 1440 === 0) return `${m / 1440} day${m === 1440 ? '' : 's'} before`;
+    return `${Math.round(m / 60)} h before`;
+  };
+  const tmPill = (imp, extra, ...kids) =>
+    el('span', `tm-pill${imp === 'critical' ? ' is-crit' : imp === 'important' ? ' is-imp' : ''}${extra ? ' ' + extra : ''}`, ...kids);
+  function parseLocation(raw) {
+    const text = (raw || '').trim();
+    if (!text) return null;
+    if (/^https?:\/\//i.test(text)) {
+      try {
+        const u = new URL(text);
+        if ((u.protocol === 'http:' || u.protocol === 'https:') && !u.username && !u.password) {
+          const hp = u.hostname + u.pathname;
+          const display = u.hostname.replace(/^www\./i, '') + (u.pathname === '/' ? '' : u.pathname);
+          if (/zoom\.us|(?:^|\.)meet\.|teams\.microsoft|vc\.feishu|meeting\.tencent|webex\.com|whereby\.com|\/j\/|\/meet\b|\/join\b/i.test(hp)) {
+            return { kind: 'meeting', text, display, href: u.href, action: 'Join', short: 'online' };
+          }
+          if (/maps\.google|google\.[^/]+\/maps|maps\.apple|amap\.com|map\.baidu|openstreetmap\.org/i.test(hp)) {
+            return { kind: 'map', text, display, href: u.href, action: 'Directions', short: display };
+          }
+          return { kind: 'url', text, display, href: u.href, action: 'Open', short: display };
+        }
+      } catch {}
+      return { kind: 'text', text, display: text, href: null, action: null, short: text };
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(text)) return { kind: 'text', text, display: text, href: null, action: null, short: text };
+    return { kind: 'place', text, display: text, href: null, action: null, short: text };
+  }
+  const holName = h => (h ? (h.name_en || h.name || h.name_zh || '').trim() : '');
+  const holTag = h => (h?.type === 'off' ? '\u4f11' : h?.type === 'work' ? '\u73ed' : '');
+  const editableEl = n => !!n && (n.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(n.tagName));
   const MONTHS = [
     'January',
     'February',
@@ -234,13 +291,24 @@
       const control = btn(
         'cal-prefs',
         'Calendar shortcuts',
-        e => opts.shortcuts(e.currentTarget),
+        e => opts.shortcuts?.(e.currentTarget),
         icon('M4 7h5M13 7h7M4 17h10M18 17h2M13 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0M18 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0', 18)
       );
       control.dataset.cal = 'shortcuts';
       return control;
     };
-    const exit = btn('cal-exit', 'Close calendar', () => leave(reset), icon(I.x, 19));
+    let setPop = null, setShade = null, miniHover = false;
+    const settingsBtn = () => {
+      const control = btn(
+        'cal-settings',
+        'Calendar settings',
+        () => (setPop ? closeSettings() : openSettings()),
+        icon(I.gear, 18, 1.7)
+      );
+      control.dataset.cal = 'settings';
+      return control;
+    };
+    const exit = btn('cal-exit', 'Close calendar', () => leave(closeView), icon(I.x, 19));
     exit.dataset.cal = 'close';
     let first = T,
       lo = 8,
@@ -250,7 +318,9 @@
       panel = null,
       toast = null,
       railDay = T,
+      selDay = T,
       mm = null,
+      mvMonth = null,
       thaw = 0;
 
     // === 2. The page ===
@@ -270,13 +340,30 @@
     const seg = el(
       'div',
       'cal-seg',
-      [3, 7].map(n => {
-        const b = btn('', null, () => setView(n), `${n} days`);
-        b.dataset.n = n;
+      [
+        ['1', ['Day']],
+        ['3', ['3', el('span', 'cal-seg-u', ' days')]],
+        ['7', ['7', el('span', 'cal-seg-u', ' days')]],
+        ['month', ['Month']],
+      ].map(([v, kids]) => {
+        const b = btn('', null, () => setView(v), ...kids);
+        b.dataset.n = v;
         return attr(b, { role: 'radio' });
       })
     );
-    attr(seg, { role: 'radiogroup', 'aria-label': 'Days on the screen' });
+    attr(seg, { role: 'radiogroup', 'aria-label': 'Calendar view' });
+    const stepBy = dir => {
+      if (page.dataset.view === 'month') {
+        const cur = mvMonth || date(first), t = date(dayOf(cur.y, cur.m + dir, 1));
+        mvMonth = { y: t.y, m: t.m };
+        mm = { y: t.y, m: t.m, held: true };
+        selDay = clamp(dayOf(t.y, t.m, 1), FROM, TO);
+        paintMonthView();
+        paintRail();
+        return;
+      }
+      go(first + dir * count(), true);
+    };
     const bar = el(
       'header',
       'cal-bar',
@@ -284,11 +371,20 @@
       el(
         'span',
         'cal-step',
-        btn('', 'Earlier', () => go(first - count(), true), icon(I.left, 18)),
-        btn('td', null, () => go(T, true), 'Today'),
-        btn('', 'Later', () => go(first + count(), true), icon(I.right, 18))
+        btn('', 'Earlier', () => stepBy(-1), icon(I.left, 18)),
+        btn('td', null, () => {
+          if (page.dataset.view === 'month') {
+            const t = date(T);
+            mvMonth = { y: t.y, m: t.m };
+            mm = { y: t.y, m: t.m };
+            selDay = T;
+            paintMonthView();
+            paintRail();
+          } else go(T, true);
+        }, 'Today'),
+        btn('', 'Later', () => stepBy(1), icon(I.right, 18))
       ),
-      el('span', 'cal-grow', preferences()),
+      el('span', 'cal-grow', settingsBtn(), preferences()),
       seg,
       btn('cal-new', 'Write', () => writeNext(), icon(I.plus, 18, 2)),
       exit
@@ -296,15 +392,17 @@
     const corner = el('div', 'cal-corner'),
       hours = el('div', 'cal-hours'),
       grid = el('div', 'cal-grid', el('div', 'cal-axis', corner, hours)),
+      mview = el('div', 'cal-mview'),
       rail = el('aside', 'cal-rail');
     const divider = attr(el('div', 'cal-divider'), {
       role: 'separator', tabindex: 0, 'aria-orientation': 'vertical', 'aria-label': 'Sidebar width',
     });
-    const body = el('div', 'cal-body', grid, divider, rail),
+    const body = el('div', 'cal-body', grid, mview, divider, rail),
+      holbar = el('div', 'cal-holbar'),
       reminder = el('div', 'cal-review'),
       foot = el('div', 'cal-foot');
-    const page = el('div', 'cal-page', bar, reminder, body, foot);
-    page.dataset.view = opts.view === 7 ? 7 : 3;
+    const page = el('div', 'cal-page', bar, reminder, holbar, body, foot);
+    page.dataset.view = opts.view ? String(opts.view) : host.clientWidth >= 640 ? '7' : '3';
     host.classList.add('cal');
     host.replaceChildren(page);
     const sections = new Map();
@@ -408,14 +506,26 @@
       if (lo + span - a >= 0.25) out.push([a, lo + span]);
       return out;
     }
-    const face = (i, sign) =>
-      el(
+    const isOffDay = d => {
+      const h = store.showHolidays() ? store.holiday(d) : null;
+      if (h?.type === 'work') return false;
+      if (h?.type === 'off') return true;
+      const w = date(d).w;
+      return w === 0 || w === 6;
+    };
+    const face = (i, sign, showLoc = false) => {
+      const imp = impOf(i.row),
+        loc = showLoc && i.row.location ? parseLocation(i.row.location) : null,
+        clockSpan = [el('span', 'a', clock(i.a)), el('span', 'to', '\u2013'), el('span', 'e', clock(i.z))];
+      return el(
         'span',
         'in',
-        el('span', 't', el('span', 'a', clock(i.a)), el('span', 'to', '\u2013'), el('span', 'e', clock(i.z))),
+        el('span', 't', imp === 'normal' ? clockSpan : tmPill(imp, '', ...clockSpan)),
         el('span', 'x', i.x),
+        loc ? el('span', 'bl', loc.display) : null,
         sign
       );
+    };
     // the lock is drawn only where it differs from the rule: Personal is locked, Lyra is open
     const lockSign = i => (i.lock !== (i.k === 'p') ? el('span', 'lk', icon(i.lock ? I.lock : I.open, 11, 2.4)) : null);
     // The parts of a meeting stand inside it, at their own times and a little darker, and the name of the meeting takes the
@@ -461,10 +571,11 @@
       if (narrow) return;
       if (slim && !list) {
         // the start stands above the first part and the end below the last one, where there is room for them
-        const [a, , e] = t.children;
-        a.hidden = lead < 11;
-        e.hidden = free.at(-1).h < 13;
-        if (lead < 17) {
+        const a = t.querySelector('.a'),
+          e = t.querySelector('.e');
+        if (a) a.hidden = lead < 11;
+        if (e) e.hidden = free.at(-1).h < 13;
+        if (a && lead < 17) {
           t.style.top = '0';
           a.style.cssText = `font-size:${Math.min(11, lead * 0.9)}px;line-height:${lead + 1}px`;
         }
@@ -511,8 +622,14 @@
       const s = sections.get(d);
       if (!s) return;
       const items = store.items(d).filter(i => !(write && write.id === i.id && write.was.d === d)),
-        left = store.errands(d).filter(e => !e.done).length,
+        openErrs = store.errands(d).filter(e => !e.done),
+        left = openErrs.length,
+        critDue = openErrs.some(e => isCrit(e.row)),
         cakes = store.birthdays(d),
+        hol = store.showHolidays() ? store.holiday(d) : null,
+        hLabel = holName(hol),
+        prevHol = store.showHolidays() ? store.holiday(d - 1) : null,
+        hShow = hLabel && hLabel !== holName(prevHol) ? hLabel : '',
         { d: n, m, w } = date(d),
         short = compact(),
         names = cakes.map(c => nameIn(c.x)).filter(Boolean).join(', '),
@@ -520,19 +637,23 @@
         kids = [];
       s.classList.toggle('is-today', d === T);
       s.classList.toggle('is-past', d < T);
-      s.head.classList.toggle('has-er', !!left);
+      s.classList.toggle('is-off', isOffDay(d));
+      s.classList.toggle('is-work', !!(hol?.type === 'work'));
+      s.head.classList.toggle('has-er', !!(left || critDue));
       s.head.replaceChildren(
         el('b', '', short && d !== T ? DAYS[w].slice(0, 3) : rel(d)),
         el(
           'span',
           'dt',
           short ? String(n) : Math.abs(d - T) < 2 ? `${DAYS[w].slice(0, 3)} ${n}` : `${n} ${MONTHS[m].slice(0, 3)}`,
-          cakes.length ? el('span', 'cake', candle(12), short ? null : el('span', 'nm', names)) : null
+          cakes.length ? standsFor(el('span', 'cake', candle(12), short ? null : el('span', 'nm', names)), cakes) : null,
+          !short && !cakes.length && hShow ? el('span', 'hol', hShow) : null,
+          !short && hol?.type === 'work' ? el('span', 'cal-wk', '\u73ed') : null
         ),
-        ...(left ? [el('span', 'er', icon(I.box, 13, 2), String(left))] : [])
+        ...(critDue && !short ? [standsFor(tmPill('critical', 'cal-due', 'due'), openErrs.filter(e => isCrit(e.row)))] : left ? [el('span', 'er', icon(I.box, 13, 2), String(left))] : [])
       );
       attr(s.head, {
-        'aria-label': `${DAYS[w]} ${n} ${MONTHS[m]}. ${cakes.map(c => c.x + '. ').join('')}${left ? `${left} errand${left > 1 ? 's' : ''}` : 'No errands'}`,
+        'aria-label': `${DAYS[w]} ${n} ${MONTHS[m]}.${hLabel ? ' ' + hLabel + '.' : ''} ${cakes.map(c => c.x + '. ').join('')}${left ? `${left} errand${left > 1 ? 's' : ''}` : 'No errands'}`,
       });
       for (const [i, c, of] of share(items)) {
         const parts = store.parts(d, i.row.id).filter(p => inside(i, p) && !(write && write.id === p.id)),
@@ -540,7 +661,7 @@
             `cal-b cal-face ${i.k}${of > 1 ? ' split' : ''}${d < T || (d === T && i.z <= now.h) ? ' past' : ''}`,
             null,
             null,
-            face(i, i.moved ? null : lockSign(i))
+            face(i, i.moved ? null : lockSign(i), !parts.length)
           );
         attr(b, {
           'aria-label': `${clock(i.a)} to ${clock(i.z)}, ${i.x}${i.moved ? `, moved by ${i.moved.by}` : ''}${parts.map(p => `. ${clock(p.a)} ${p.x}`).join('')}`,
@@ -630,6 +751,8 @@
       measure();
       each(paint);
       settle();
+      paintHolBar();
+      if (page.dataset.view === 'month') paintMonthView();
       paintRail();
       remind();
       if (panel) openPanel(panel.kind, panel.d, true);
@@ -683,6 +806,10 @@
     const onScreen = d => d >= first && d < first + count();
     function go(d, smooth) {
       d = clamp(d, FROM, TO - count() + 1);
+      if (page.dataset.view === 'month' || !dayW()) {
+        first = d;
+        return;
+      }
       const far = Math.abs(d - first) > 21;
       grid.scrollTo({
         left: (d - FROM) * dayW(),
@@ -694,19 +821,297 @@
       }
     }
     function setView(n, transient = false) {
-      const keep = first;
-      page.dataset.view = n;
+      const keep = page.dataset.view === 'month' ? selDay : first;
+      page.dataset.view = String(n);
       page.toggleAttribute('data-guided', transient);
       if (!transient && opts.onView) opts.onView(n);
       marks();
+      if (page.dataset.view === 'month') {
+        closePanel();
+        closeSlip();
+        const t = date(keep);
+        mvMonth = { y: t.y, m: t.m };
+        selDay = clamp(keep, FROM, TO);
+        paintMonthView();
+        paintHolBar();
+        paintFoot();
+        return;
+      }
       measure();
       each(paint);
       go(keep);
+      paintHolBar();
     }
     function marks() {
       for (const b of seg.children) attr(b, { 'aria-checked': String(b.dataset.n === page.dataset.view) });
     }
+    function paintHolBar() {
+      if (page.dataset.view === 'month' || !store.showHolidays()) {
+        holbar.replaceChildren();
+        return;
+      }
+      const seenRun = new Set(), pills = [];
+      for (let d = first; d < first + count(); d++) {
+        const h = store.holiday(d);
+        if (h?.type !== 'off') continue;
+        let a = d, z = d;
+        while (a > d - 14 && store.holiday(a - 1)?.type === 'off') a--;
+        while (z < d + 14 && store.holiday(z + 1)?.type === 'off') z++;
+        if (seenRun.has(a)) continue;
+        seenRun.add(a);
+        const daysOff = z - a + 1;
+        let label = '';
+        for (let k = a; k <= z; k++) {
+          const nm = holName(store.holiday(k));
+          if (nm && (!label || /festival|new year|national|labor|labour|mid-autumn|dragon|qingming/i.test(nm))) {
+            label = nm;
+            if (/spring festival(?! eve)|new year|national day/i.test(nm)) break;
+          }
+        }
+        const sa = date(a), sz = date(z);
+        const spanTxt = daysOff === 1
+          ? `${sa.d} ${MONTHS[sa.m]}`
+          : sa.m === sz.m
+            ? `${sa.d} to ${sz.d} ${MONTHS[sa.m]}, ${daysOff} days off`
+            : `${sa.d} ${MONTHS[sa.m]} to ${sz.d} ${MONTHS[sz.m]}, ${daysOff} days off`;
+        pills.push(el('span', 'cal-holpill', el('span', 'cal-holtag off', '\u4f11'), `${label ? label + ', ' : ''}${spanTxt}`));
+      }
+      holbar.replaceChildren(...pills);
+    }
+    function paintMonthView() {
+      if (page.dataset.view !== 'month') return;
+      const cur = mvMonth || date(first);
+      mvMonth = { y: cur.y, m: cur.m };
+      const { y, m } = mvMonth;
+      title.replaceChildren(MONTHS[m], el('span', '', ` ${y}`));
+      attr(month, { 'aria-label': `${MONTHS[m]} ${y}` });
+      const firstOf = dayOf(y, m, 1),
+        len = dayOf(y, m + 1, 1) - firstOf,
+        lead = (date(firstOf).w + 6) % 7,
+        total = Math.ceil((lead + len) / 7) * 7,
+        start = firstOf - lead;
+      const dows = el('div', 'cal-mdows', ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(x => el('span', '', x)));
+      const cells = [];
+      const phoneGrid = el('div', 'cal-pm-grid', ['M', 'T', 'W', 'T', 'F', 'S', 'S'].map(x => el('span', 'cal-pm-dow', x)));
+      const dayEntries = d => {
+        const evs = store.items(d).map(i => ({ item: i, t: i.a, kind: 'event' }));
+        const errs = store.errands(d).filter(e => !e.done && isHigh(e.row)).map(e => ({
+          item: e, t: e.row.due_minute != null ? e.row.due_minute / 60 : -1, kind: 'errand',
+        }));
+        return [...errs, ...evs].sort((p, q) => p.t - q.t || impRank(q.item.row) - impRank(p.item.row));
+      };
+      for (let i = 0; i < total; i++) {
+        const d = start + i,
+          dt = date(d),
+          inMo = dt.m === m && dt.y === y,
+          hol = store.showHolidays() ? store.holiday(d) : null,
+          tag = holTag(hol),
+          hLbl = holName(hol),
+          prevHLbl = store.showHolidays() ? holName(store.holiday(d - 1)) : '',
+          hShow = hLbl && hLbl !== prevHLbl ? hLbl : '',
+          cakes = store.birthdays(d),
+          rows = dayEntries(d),
+          allItems = store.items(d),
+          maxImp = [...allItems, ...store.inner(d), ...store.errands(d).filter(e => !e.done), ...cakes]
+            .reduce((acc, x) => Math.max(acc, impRank(x.row)), 0);
+        const cls = `cal-mcell${inMo ? '' : ' is-out'}${d === T ? ' is-today' : ''}${d === selDay && d !== T ? ' is-sel' : ''}${isOffDay(d) ? ' is-off' : ''}${hol?.type === 'work' ? ' is-work' : ''}`;
+        const hd = el(
+          'div',
+          'cal-mcell-hd',
+          el('span', 'cal-mcell-d', String(dt.d)),
+          dt.d === 1 ? el('span', 'cal-mcell-mo', MONTHS[dt.m].slice(0, 3)) : null,
+          cakes.length ? standsFor(el('span', 'cal-mcell-cake', candle(11), nameIn(cakes[0].x)), cakes.slice(0, 1)) : null,
+          !cakes.length && hShow ? el('span', 'cal-mcell-hol', hShow) : null,
+          tag ? el('span', `cal-mcell-tag cal-holtag ${hol.type === 'off' ? 'off' : 'work'}`, tag) : null
+        );
+        const list = [];
+        const MAX = 6;
+        for (const entry of rows.slice(0, MAX)) {
+          const it = entry.item, imp = impOf(it.row), isErr = entry.kind === 'errand';
+          const tmTxt = isErr ? (it.row.due_minute != null ? clock(it.row.due_minute / 60) : 'due') : clock(it.a);
+          const past = !isErr && (d < T || (d === T && it.z <= now.h));
+          const rowBtn = btn(
+            `cal-mo-ev ${it.k}${imp === 'critical' ? ' is-crit' : ''}${past ? ' past' : ''}`,
+            null,
+            e => {
+              e.stopPropagation();
+              show({ id: it.id, d: it.d, at: () => rowBtn, over: true, key: !e.detail });
+            },
+            el('span', 'cal-mo-bar'),
+            tmPill(imp, '', tmTxt),
+            el('span', 'cal-mo-nm', it.x)
+          );
+          rowBtn.dataset.id = it.id;
+          list.push(rowBtn);
+        }
+        if (rows.length > MAX) {
+          list.push(btn('cal-mo-more', null, e => {
+            e.stopPropagation();
+            selDay = first = clamp(d, FROM, TO);
+            setView(1);
+          }, `+${rows.length - MAX} more`));
+        }
+        const cell = el('div', cls, hd, ...list);
+        cell.dataset.d = d;
+        cell.onclick = e => {
+          if (e.target.closest('button') || d < FROM || d > TO) return;
+          selDay = d;
+          if (d >= T) {
+            const from = d === T ? now.h : 9;
+            let a = 9, z = 10;
+            for (const [ga, gz] of gaps(store.items(d), d)) {
+              const s = Math.max(Math.ceil(ga * 4 - 1e-6) / 4, Math.ceil(from * 2) / 2);
+              if (gz - s >= 1) { a = s; z = s + 1; break; }
+            }
+            startWrite({ d, a, z, more: true, at: () => mview.querySelector(`[data-d="${d}"]`) || cell });
+          } else paintMonthView();
+        };
+        cells.push(cell);
+
+        // Phone compact month cell
+        const hasP = allItems.some(x => x.k === 'p'), hasL = allItems.some(x => x.k === 'l');
+        const pCell = btn(
+          `cal-pm-cell${inMo ? '' : ' is-out'}${d === T ? ' is-today' : ''}${d === selDay ? ' is-sel' : ''}${isOffDay(d) ? ' is-off' : ''}${hol?.type === 'work' ? ' is-work' : ''}${maxImp === 2 ? ' is-crit' : maxImp === 1 ? ' is-imp' : ''}`,
+          `${dt.d} ${MONTHS[dt.m]}${hLbl ? ', ' + hLbl : ''}`,
+          () => {
+            selDay = d;
+            paintMonthView();
+          },
+          cakes.length ? standsFor(el('span', 'cal-pm-cake', candle(10)), cakes) : null,
+          tag ? el('span', `cal-pm-tag ${hol.type === 'off' ? 'off' : 'work'}`, tag) : null,
+          standsFor(el('span', 'cal-pm-num', String(dt.d)), maxImp ? highOn(d) : []),
+          hShow ? el('span', 'cal-pm-hol', hShow) : null,
+          hasP || hasL ? el('span', 'cal-pm-dots', hasL ? el('i', 'l') : null, hasP ? el('i') : null) : null
+        );
+        pCell.dataset.d = d;
+        pCell.disabled = d < FROM || d > TO;
+        phoneGrid.append(pCell);
+      }
+      // Phone selected day agenda + Coming up
+      const sdt = date(selDay);
+      const agHead = selDay === T ? 'Today' : `${DAYS[sdt.w]} ${sdt.d} ${MONTHS[sdt.m].slice(0, 3)}`;
+      const agRows = [
+        ...store.birthdays(selDay).map(c => ({ item: c, kind: 'birthday', t: -2 })),
+        ...store.errands(selDay).filter(e => !e.done).map(e => ({ item: e, kind: 'errand', t: e.row.due_minute != null ? e.row.due_minute / 60 : -1 })),
+        ...store.items(selDay).map(i => ({ item: i, kind: 'event', t: i.a })),
+      ].sort((p, q) => p.t - q.t || impRank(q.item.row) - impRank(p.item.row));
+      const agItems = agRows.length
+        ? agRows.map(({ item: it, kind }) => {
+            const imp = impOf(it.row), loc = it.row.location ? parseLocation(it.row.location) : null;
+            const past = kind === 'event' && (selDay < T || (selDay === T && it.z <= now.h));
+            const tm = kind === 'birthday' ? candle(13) : tmPill(imp, '', kind === 'errand' ? (it.row.due_minute != null ? clock(it.row.due_minute / 60) : 'due') : clock(it.a));
+            const rbtn = btn(
+              `cal-pm-row ${it.k}${past ? ' past' : ''}`,
+              null,
+              e => show({ id: it.id, d: it.d, at: () => rbtn, over: true, key: !e.detail }),
+              el('span', 'cal-mo-bar'),
+              el('span', 'tm', tm),
+              el('span', 'info', el('div', 'ttl', it.x), loc ? el('div', 'loc', loc.display) : null)
+            );
+            rbtn.dataset.up = it.id;
+            return rbtn;
+          })
+        : [el('p', 'cal-pm-empty', 'No entries on this day.')];
+      const phoneAgenda = el('div', 'cal-pm-agenda', el('h2', '', agHead), ...agItems, comingUp());
+      mview.replaceChildren(dows, el('div', 'cal-mgrid', ...cells), phoneGrid, phoneAgenda);
+    }
+    function closeSettings() {
+      if (!setPop) return false;
+      setPop.remove();
+      setShade?.remove();
+      setPop = setShade = null;
+      return true;
+    }
+    function openSettings() {
+      closeSettings();
+      closeSlip();
+      const swRow = (titleTxt, subTxt, checked, onToggle, disabled = false) => {
+        const b = btn(
+          'cal-set-row',
+          null,
+          () => !b.disabled && onToggle(b),
+          el('span', 'tx', el('b', '', titleTxt), el('small', '', subTxt)),
+          el('span', 'cal-sw')
+        );
+        b.disabled = disabled;
+        return attr(b, { role: 'switch', 'aria-checked': String(!!checked) });
+      };
+      const holRow = swRow(
+        'Public holidays, China',
+        '\u4f11 day off, \u73ed working weekend',
+        store.showHolidays(),
+        async b => {
+          const next = b.getAttribute('aria-checked') !== 'true';
+          attr(b, { 'aria-checked': String(next) });
+          const ok = await store.setShowHolidays(next);
+          if (!ok && b.isConnected) attr(b, { 'aria-checked': String(!next) });
+        }
+      );
+      holRow.dataset.calSetting = 'holidays';
+      const inAppRow = swRow(
+        'Reminders in Lyra',
+        'A banner at the top of any page',
+        remPref('inapp', true),
+        b => {
+          const next = b.getAttribute('aria-checked') !== 'true';
+          setRemPref('inapp', next);
+          attr(b, { 'aria-checked': String(next) });
+          if (next) syncReminders();
+        }
+      );
+      inAppRow.dataset.calSetting = 'inapp';
+      const notifSupported = typeof Notification !== 'undefined';
+      const denied = notifSupported && Notification.permission === 'denied';
+      const devOn = notifSupported && Notification.permission === 'granted' && remPref('browser', false);
+      const devSub = !notifSupported
+        ? 'Not supported in this browser'
+        : denied
+          ? 'Blocked in browser settings'
+          : 'Also when Lyra is in the background (generic lock-screen text)';
+      const devRow = swRow(
+        'Reminders on this device',
+        devSub,
+        devOn,
+        async b => {
+          const want = b.getAttribute('aria-checked') !== 'true';
+          if (!want) {
+            setRemPref('browser', false);
+            attr(b, { 'aria-checked': 'false' });
+            return;
+          }
+          let perm = Notification.permission;
+          if (perm === 'default') {
+            try { perm = await Notification.requestPermission(); } catch { perm = 'denied'; }
+          }
+          const granted = perm === 'granted';
+          setRemPref('browser', granted);
+          attr(b, { 'aria-checked': String(granted) });
+          if (granted) syncReminders();
+          else {
+            b.querySelector('small').textContent = 'Blocked in browser settings';
+            b.disabled = true;
+          }
+        },
+        !notifSupported || denied
+      );
+      devRow.dataset.calSetting = 'browser';
+      setShade = el('div', 'cal-shade');
+      setShade.onclick = () => closeSettings();
+      setPop = attr(
+        el(
+          'div',
+          'cal-set-pop',
+          el('div', 'cal-set-hd', el('h2', '', 'Calendar settings'), btn('', 'Close settings', () => closeSettings(), icon(I.x, 17))),
+          holRow,
+          inAppRow,
+          devRow
+        ),
+        { role: 'dialog', 'aria-label': 'Calendar settings' }
+      );
+      page.append(setShade, setPop);
+    }
     function seen() {
+      if (page.dataset.view === 'month' || !dayW()) return;
       first = clamp(FROM + Math.round(grid.scrollLeft / dayW()), FROM, TO);
       draw();
       const { y, m } = date(first),
@@ -728,6 +1133,7 @@
           s.hidden = h < lo || h >= lo + span || (!nowMark.hidden && Math.abs(h - now.h) < 0.45);
           s.classList.toggle('first', h === lo);
         }
+      paintHolBar();
     }
     // 08 to 23 by default. Only while an earlier or later entry is on the screen does the scale grow.
     function settle() {
@@ -920,9 +1326,11 @@
       return {
         name: w.x.trim(),
         text: w.notes,
-        time: [t.d, minutes(t.a), minutes(t.z)].join(),
+        time: [t.d, minutes(t.a), minutes(t.z), w.due_minute ?? ''].join(),
         who: w.k + Number(w.lock),
-        mark: Number(w.important),
+        mark: w.importance || (w.important ? 'important' : 'normal'),
+        loc: (w.location || '').trim(),
+        rem: w.reminder_minutes == null ? '' : String(w.reminder_minutes),
         files: w.files.map(f => f.id ?? 'pending').join(),
       };
     };
@@ -948,7 +1356,12 @@
       closeSlip();
       closePanel();
       dropToast();
-      write = { kind: 'event', k: 'p', x: '', notes: '', files: [], important: false, list, ...w };
+      write = {
+        kind: 'event', k: 'p', x: '', notes: '', location: '', reminder_minutes: null, due_minute: null,
+        files: [], importance: 'normal', important: false, list, ...w,
+      };
+      if (!w.importance && w.important) write.importance = 'important';
+      write.important = write.importance !== 'normal';
       const { more, kind, row, parent } = write,
         old = !!write.id,
         timed = kind === 'event',
@@ -974,18 +1387,30 @@
         maxlength: 160,
       });
       name.value = write.x;
-      const save = btn('cal-save', null, () => commit(), 'Save'),
+      const setImp = v => {
+          write.importance = v;
+          write.important = v !== 'normal';
+          write.show();
+        },
+        save = btn('cal-save', null, () => commit(), 'Save'),
         people = who(write.k, k => {
           write.k = k;
           write.lock = write.was && write.was.k === k ? write.was.lock : k === 'p';
           write.show();
         }),
-        mark = btn('cal-mark', null, () => {
-          write.important = !write.important;
-          write.show();
+        impBtns = [
+          ['normal', 'Normal', ''],
+          ['important', 'Important', 'cal-mark'],
+          ['critical', 'Critical', ''],
+        ].map(([v, label, cls]) => {
+          const b = btn(cls, null, () => setImp(v === 'important' && write.importance === 'important' ? 'normal' : v), label);
+          b.dataset.imp = v;
+          return b;
         }),
+        impBar = el('span', 'cal-imp-edit', ...impBtns),
         said = el('span', 'cal-said'),
         chips = el('div', 'cal-files');
+      let locIn = null, remIn = null;
       name.oninput = () => {
         write.x = name.value;
         write.ready();
@@ -1001,8 +1426,9 @@
       };
       write.show = () => {
         for (const b of people.children) attr(b, { 'aria-checked': String(b.dataset.k === write.k) });
-        attr(mark, { 'aria-pressed': String(write.important) });
-        mark.replaceChildren(icon(write.important ? I.tick : I.ring, 13, write.important ? 2.4 : 2), 'Important');
+        for (const b of impBtns) attr(b, { 'aria-pressed': String(b.dataset.imp === write.importance) });
+        if (locIn && locIn.value !== write.location) locIn.value = write.location;
+        if (remIn) remIn.value = write.reminder_minutes == null ? '' : String(write.reminder_minutes);
         chips.replaceChildren(...write.files.map(chip));
         write.ready();
         place();
@@ -1032,6 +1458,24 @@
           attach([...pick.files]);
           pick.value = '';
         };
+        locIn = attr(el('input', 'cal-loc-in'), {
+          placeholder: 'Place or meeting link',
+          'aria-label': 'Location',
+          autocomplete: 'off',
+          maxlength: 512,
+        });
+        locIn.value = write.location;
+        locIn.oninput = () => { write.location = locIn.value; };
+        remIn = attr(el('select', 'cal-rem-in'), { 'aria-label': 'Reminder', 'data-size': 'compact' });
+        for (const [v, lbl] of REMINDERS) {
+          const opt = el('option', '', lbl);
+          opt.value = v == null ? '' : String(v);
+          remIn.append(opt);
+        }
+        remIn.value = write.reminder_minutes == null ? '' : String(write.reminder_minutes);
+        remIn.onchange = () => {
+          write.reminder_minutes = remIn.value === '' ? null : Number(remIn.value);
+        };
         text = attr(el('textarea'), { 'aria-label': 'Text', placeholder: 'Write here', maxlength: 16384, rows: 1 });
         text.value = write.notes;
         text.oninput = () => {
@@ -1042,7 +1486,10 @@
           el(
             'div',
             'cal-fields',
-            el('div', 'w2', whenB, el('span', 'cal-imp', mark)),
+            el('div', 'w2', whenB),
+            el('div', 'w2', impBar),
+            el('div', 'w-extra', icon(I.pin, 15, 1.8), locIn),
+            el('div', 'w-extra', icon(I.bell, 15, 1.8), remIn),
             el('div', 'w2 w3', people, said),
             ...(write.full ? [el('div', 'cal-zone', 'Times in ' + (row || parent.row).timezone)] : []),
             attr(el('div', 'cal-note'), { role: 'status', hidden: '' }),
@@ -1081,7 +1528,7 @@
         if (asking && !asking.n.contains(e.target)) asking.stay();
       };
 
-      if (timed) {
+      if (timed && page.dataset.view !== 'month') {
         draft = el(
           'div',
           'cal-draft',
@@ -1162,32 +1609,44 @@
       text.scrollTop = at;
     }
 
-    // "Wed (13) Jan": a ring round the day marks an important date, so no word is needed for it
-    const dateMark = (n, ring, cake) => el('span', 'mk' + (ring ? ' ring' : ''), String(n), cake ? candle(13) : null);
+    // "Wed (13) Jan": a ring marks Important, a solid red circle marks Critical
+    const dateMark = (n, ring, cake) => {
+      const crit = ring === 'critical' || ring === 2,
+        on = !!ring && ring !== 'normal';
+      return el('span', 'mk' + (on ? ' ring' : '') + (crit ? ' crit' : ''), el('span', '', String(n)), cake ? candle(13) : null);
+    };
+    // The entries a mark on a day stands for. An agent's picture shows it only if that agent may see each of them (screen-view.js).
+    const standsFor = (n, rows) => {
+      if (rows.length) n.dataset.entries = rows.map(x => x.id).join();
+      return n;
+    };
+    const highOn = d => [...store.items(d), ...store.inner(d), ...store.errands(d), ...store.birthdays(d)].filter(x => isHigh(x.row));
     function dayText(d, ring) {
       const { w, d: n, m } = date(d),
-        mark = ring ? dateMark(n, true) : String(n);
-      if (Math.abs(d - T) < 2) return ring ? [rel(d) + ' ', mark] : [rel(d)];
+        mark = ring && ring !== 'normal' ? dateMark(n, ring) : String(n);
+      if (Math.abs(d - T) < 2) return ring && ring !== 'normal' ? [rel(d) + ' ', mark] : [rel(d)];
       return [DAYS[w].slice(0, 3) + ' ', mark, ' ' + MONTHS[m].slice(0, 3)];
     }
     function whenText(i) {
       const { row, d } = i,
-        ring = !!row.important;
-      if (row.kind === 'birthday') return [dateMark(date(d).d, ring), ` ${MONTHS[date(d).m]}, every year`];
+        imp = impOf(row);
+      if (row.kind === 'birthday') return [dateMark(date(d).d, imp), ` ${MONTHS[date(d).m]}, every year`];
       if (row.kind === 'errand') {
-        if (!i.since) return dayText(d, ring);
-        return ring ? [...dayText(d, ring), ', ' + i.since] : [i.since[0].toUpperCase() + i.since.slice(1)];
+        const due = row.due_minute != null ? [' ', tmPill(imp, '', clock(row.due_minute / 60))] : [];
+        if (!i.since) return [...dayText(d, imp), ...due];
+        return imp !== 'normal' ? [...dayText(d, imp), ...due, ', ' + i.since] : [i.since[0].toUpperCase() + i.since.slice(1), ...due];
       }
       if (i.split) {
         const a = new Date(row.start_at * 1000),
           z = new Date(row.end_at * 1000);
-        return [...dayText(localDay(a), ring), `, ${clock(wallHour(a))} \u2013 `, ...dayText(localDay(z)), `, ${clock(wallHour(z))}`];
+        return [...dayText(localDay(a), imp), `, ${clock(wallHour(a))} \u2013 `, ...dayText(localDay(z)), `, ${clock(wallHour(z))}`];
       }
-      return [...dayText(d, ring), `, ${clock(i.a)}\u2013${clock(i.z)}`];
+      const range = `${clock(i.a)}\u2013${clock(i.z)}`;
+      return [...dayText(d, false), ', ', imp === 'normal' ? range : tmPill(imp, '', range)];
     }
     function place() {
       const t = write.full || write,
-        ring = write.important;
+        imp = write.importance || 'normal';
       write.tell();
       if (whenB)
         whenB.replaceChildren(
@@ -1197,10 +1656,10 @@
             write.d == null
               ? 'Which day?'
               : write.kind === 'event'
-                ? [...dayText(t.d, ring), `, ${clock(t.a)}\u2013${clock(t.z)}`]
+                ? [...dayText(t.d, imp), `, ${clock(t.a)}\u2013${clock(t.z)}`]
                 : write.kind === 'birthday'
-                  ? [dateMark(date(t.d).d, ring), ` ${MONTHS[date(t.d).m]}, every year`]
-                  : dayText(t.d, ring)
+                  ? [dateMark(date(t.d).d, imp), ` ${MONTHS[date(t.d).m]}, every year`]
+                  : [...dayText(t.d, imp), ...(write.due_minute != null ? [`, due ${clock(write.due_minute / 60)}`] : [])]
           )
         );
       if (!draft) return;
@@ -1212,10 +1671,10 @@
         return;
       }
       // an entry that exists keeps its own face, with its parts, while it is moved
-      const i = { ...write, x: write.x.trim() || write.was.x },
+      const i = { ...write, row: { ...write.row, importance: write.importance, location: write.location }, x: write.x.trim() || write.was.x },
         parts = partsNow().filter(p => inside(i, p));
       draft.className = `cal-draft cal-face sel ${i.k}`;
-      draft.firstChild.replaceWith(face(i, lockSign(i)));
+      draft.firstChild.replaceWith(face(i, lockSign(i), !parts.length));
       if (parts.length) nest(draft, i, parts, scale.w);
     }
     // keep the draft in view, with room under it to pull its end down
@@ -1265,12 +1724,18 @@
         d = lim ? null : f('date', time.d == null ? '' : iso(time.d), 'Day'),
         a = timed ? f('time', clock(time.a), 'From') : null,
         z = timed ? f('time', clock(time.z % 24), 'To') : null,
+        due = write.kind === 'errand' ? f('time', write.due_minute != null ? clock(write.due_minute / 60) : '', 'Due time') : null,
         from = write.id || write.kind === 'birthday' ? FROM : T,
         num = n => {
           const [h, m] = n.value.split(':');
           return +h + m / 60;
         };
       const use = e => {
+        if (due && e.target === due) {
+          write.due_minute = due.value ? Math.round(num(due) * 60) : null;
+          write.ready();
+          return place();
+        }
         if ([d, a, z].some(n => n && !n.value)) return;
         if (d) {
           const [y, m, n] = d.value.split('-'),
@@ -1319,8 +1784,15 @@
         d.min = iso(from);
         d.max = iso(TO);
       }
-      for (const n of [d, a, z]) if (n) n.onchange = use;
-      const row = el('span', 'cal-exact num', d, a, a ? '\u2013' : null, z);
+      for (const n of [d, a, z, due]) if (n) n.onchange = use;
+      const clearDue = due
+        ? btn('cal-dbtn', 'Clear due time', () => {
+            due.value = '';
+            write.due_minute = null;
+            place();
+          }, 'Clear')
+        : null;
+      const row = el('span', 'cal-exact num', d, a, a ? '\u2013' : null, z, due, clearDue);
       if (write.more) form.querySelector('.w2').after(el('div', 'w2 wx', row));
       else {
         form.querySelector('.w2').replaceChildren(row);
@@ -1597,14 +2069,20 @@
     }
     function writeNext() {
       if (write) return leave(writeNext);
-      let d = T >= first && T < first + count() ? T : Math.max(T, first),
+      const inMonth = page.dataset.view === 'month';
+      let d = inMonth
+          ? Math.max(T, selDay)
+          : T >= first && T < first + count()
+            ? T
+            : Math.max(T, first),
         from = d === T ? now.h : 9;
       for (let n = 0; n < 7; n++, d++, from = 9)
         for (const [a, z] of gaps(store.items(d), d)) {
           const s = Math.max(Math.ceil(a * 4 - 1e-6) / 4, Math.ceil(from * 2) / 2);
           if (z - s >= 1) {
-            if (d >= first + count()) go(d);
-            startWrite({ d, a: s, z: s + 1 });
+            if (!inMonth && d >= first + count()) go(d);
+            const anchor = inMonth ? () => mview.querySelector(`[data-d="${d}"]`) || bar.querySelector('.cal-new') : null;
+            startWrite({ d, a: s, z: s + 1, ...(inMonth ? { more: true, at: anchor } : {}) });
             return;
           }
         }
@@ -1635,7 +2113,11 @@
           ...w,
           ...i,
           notes: latest.notes || '',
-          important: !!latest.important,
+          location: latest.location || '',
+          reminder_minutes: latest.reminder_minutes ?? null,
+          due_minute: latest.due_minute ?? null,
+          importance: impOf(latest),
+          important: isHigh(latest),
           files: latest.attachments || w.files.filter(f => w.base.files.split(',').includes(String(f.id))),
           full: w.full && { d: fromDate(latest.day_date), a: latest.start_minute / 60, z: latest.end_minute / 60 },
         },
@@ -1648,10 +2130,12 @@
           if (k === 'name') name.value = w.x = them.x;
           if (k === 'text' && text) text.value = w.notes = them.notes;
           if (k === 'who') Object.assign(w, { k: them.k, lock: them.lock });
-          if (k === 'mark') w.important = them.important;
+          if (k === 'mark') Object.assign(w, { importance: them.importance, important: them.important });
+          if (k === 'loc') w.location = them.location;
+          if (k === 'rem') w.reminder_minutes = them.reminder_minutes;
           if (k === 'files') w.files = [...them.files];
           if (k === 'time' && w.full) Object.assign(w.full, them.full);
-          else if (k === 'time') Object.assign(w, { d: them.d, a: them.a, z: them.z });
+          else if (k === 'time') Object.assign(w, { d: them.d, a: them.a, z: them.z, due_minute: them.due_minute });
         }
         if (text) grow();
         const open = form.querySelector('.wx');
@@ -1673,7 +2157,9 @@
           text: 'the text',
           time: 'the time',
           who: 'the lock',
-          mark: 'the mark',
+          mark: 'the importance',
+          loc: 'the location',
+          rem: 'the reminder',
           files: 'the files',
         },
         list = keys => keys.map(k => said[k]).join(', ').replace(/, ([^,]*)$/, ' and $1');
@@ -1706,7 +2192,7 @@
     // A short entry has a small slip beside its block. An entry with a text, files or parts opens at reading size at the
     // first tap: on a phone a sheet from below, for which the hours move up, on a computer a card beside the block.
     // Full text and file addresses stay with the one open entry and never go into the year's list.
-    const rich = row => !!(row.has_notes || row.attachment_count || row.child_count);
+    const rich = row => !!(row.has_notes || row.attachment_count || row.child_count || row.location);
     const personOf = id => (id === opts.ownerId ? 'You' : opts.person(id).name);
     const markOf = ({ row }) => String(row.parent_id && !row.parent_review ? row.parent_id : row.id); // a part is marked by its meeting
     const blockOf = s => (s.item.row.kind === 'event' ? blockFor(markOf(s.item), s.item.d) : null);
@@ -1726,12 +2212,16 @@
         big = !!(o.open || (o.same && s.big) || rich(row) || row.parent_id);
       Object.assign(s, { item, big, open: !!o.open, key: o.key, full: null, missing: false, click: clicks, stamp: stampOf(item) });
       choose();
-      if (big && (rich(row) || o.open || row.parent_id)) {
-        // The rest usually arrives before the eye sees a gap. After that the slip opens with what is known.
+      if (big) {
+        // Long entry: wait up to 140 ms so text, creator & reminder arrive without flashing empty.
         await Promise.race([fill(s), new Promise(done => setTimeout(done, 140))]);
         if (slip !== s || s.item !== item) return;
+        if (s.drawn !== item) drawSlip(s);
+      } else {
+        // Short slip: draw synchronously on tap, then enrich creator/reminder in place.
+        drawSlip(s);
+        fill(s);
       }
-      if (s.drawn !== item) drawSlip(s);
     }
     async function fill(s) {
       const { item } = s,
@@ -1807,9 +2297,16 @@
               : `moved it from ${from}`
         );
       }
-      const things = [a.title !== b.title && 'the name', a.notes !== b.notes && 'the text'].filter(Boolean);
+      const things = [
+        a.title !== b.title && 'the name',
+        a.notes !== b.notes && 'the text',
+        (a.location || '') !== (b.location || '') && 'the location',
+      ].filter(Boolean);
       if (things.length) said.push(`changed ${things.join(' and ')}`);
-      if (a.important !== b.important) said.push(a.important ? 'marked it as important' : 'took the mark away');
+      if (impOf(a) !== impOf(b)) said.push(`marked it as ${impOf(a)}`);
+      if ((a.reminder_minutes ?? null) !== (b.reminder_minutes ?? null)) {
+        said.push(a.reminder_minutes == null ? 'turned off the reminder' : `set reminder to ${remText(a.reminder_minutes)}`);
+      }
       if (a.scope !== b.scope) said.push(`made it ${a.scope === 'personal' ? 'Personal' : 'Lyra'}`);
       if (a.parent_id !== b.parent_id) said.push(a.parent_id ? 'made it a part of a meeting' : 'made it an entry of its own');
       const names = f => (f.length > 2 ? f.length + ' files' : f.join(' and '));
@@ -1956,12 +2453,22 @@
         paint(d);
         drawSlip(s);
       };
+      const mutateField = async patch => {
+        const saved = await store.mutate(item, patch);
+        if (stopped || !saved || slip !== s) return;
+        s.item = store.find(item.id, d) || item;
+        s.full = s.full ? { ...s.full, ...saved } : saved;
+        s.stamp = stampOf(s.item);
+        refresh();
+        if (slip === s) drawSlip(s);
+      };
       const m = item.moved,
         meeting = row.parent_id ? store.find(row.parent_id, d) || store.find(row.parent_id) : null,
         shut = !!(meeting && meeting.lock && !row.parent_review),
         lock = el(
           'div',
           'lock',
+          el('i', `cal-swatch${item.k === 'l' ? ' l' : ''}`),
           icon(item.lock || shut ? I.lock : I.open, 14, 2),
           el('span', '', shut ? 'The whole meeting is locked' : readers(row, item.lock, big)),
           shut ? null : tag(btn('', null, toggle, item.lock ? 'Unlock' : 'Lock'), 'lock')
@@ -1974,6 +2481,10 @@
         write2 = () => btn('wr', null, () => change(s, true), 'Write here'),
         kids = [];
       (s.news ||= {})[item.id] = news;
+      if (row.kind === 'event' && d === T && item.a > now.h) {
+        const mins = Math.round((item.a - now.h) * 60);
+        when2.append(el('span', 'cal-cd', mins < 60 ? `in ${mins} min` : `in ${Math.floor(mins / 60)} h ${mins % 60 ? (mins % 60) + ' m' : ''}`.trim()));
+      }
       if (row.kind === 'event' && !item.split && row.timezone !== zone())
         when2.append(
           el(
@@ -1982,6 +2493,89 @@
             `${clock(row.start_minute / 60)}\u2013${clock(row.end_minute / 60)} in ${row.timezone.split('/').pop().replace(/_/g, ' ')}`
           )
         );
+      // Concept A location row (separate from notes, safe URLs + Copy)
+      const locInfo = parseLocation(now2.location);
+      const locRow = locInfo
+        ? el(
+            'div',
+            'cal-drow cal-loc-row',
+            icon(locInfo.kind === 'meeting' ? I.video : I.pin, 15, 1.8),
+            el('div', 'cal-dval', locInfo.kind === 'meeting' ? [el('b', '', 'Online'), el('span', 'cal-dsub', locInfo.display)] : locInfo.display),
+            el(
+              'span',
+              'cal-dact',
+              locInfo.href
+                ? attr(el('a', 'cal-dlink', locInfo.action), { href: locInfo.href, target: '_blank', rel: 'noopener noreferrer' })
+                : null,
+              tag(
+                btn('cal-dbtn', 'Copy location', async () => {
+                  try {
+                    if (opts.copyText) await opts.copyText(locInfo.text);
+                    else await navigator.clipboard.writeText(locInfo.text);
+                    say('Location copied.');
+                  } catch {
+                    say('Could not copy location.');
+                  }
+                }, 'Copy'),
+                'copy-loc'
+              )
+            )
+          )
+        : null;
+      // Concept A circled-time 3-level importance bar (one-click update)
+      const curImp = impOf(now2),
+        sampleTm = row.kind === 'event' ? clock(item.a) : row.kind === 'errand' ? (row.due_minute != null ? clock(row.due_minute / 60) : 'due') : String(date(d).d),
+        impRow = attr(
+          el(
+            'div',
+            'cal-imp-seg',
+            [
+              ['normal', 'Normal'],
+              ['important', 'Important'],
+              ['critical', 'Critical'],
+            ].map(([lvl, lbl]) => {
+              const b = btn('', `Importance: ${lbl}`, () => lvl !== curImp && mutateField({ importance: lvl }), tmPill(lvl, '', sampleTm), el('span', 'lbl', lbl));
+              b.dataset.imp = lvl;
+              return tag(attr(b, { role: 'radio', 'aria-checked': String(lvl === curImp) }), 'imp-' + lvl);
+            })
+          ),
+          { role: 'radiogroup', 'aria-label': 'Importance' }
+        );
+      // Concept A single reminder selector (Owner-private)
+      const curRem = now2.reminder_minutes ?? null;
+      const remSel = attr(el('select', 'cal-rem-sel'), { 'aria-label': 'Reminder', 'data-size': 'compact' });
+      for (const [v, lbl] of REMINDERS) {
+        const opt = el('option', '', lbl);
+        opt.value = v == null ? '' : String(v);
+        remSel.append(opt);
+      }
+      if (curRem != null && !REMINDERS.some(([v]) => v === curRem)) {
+        const opt = el('option', '', remText(curRem));
+        opt.value = String(curRem);
+        remSel.append(opt);
+      }
+      remSel.value = curRem == null ? '' : String(curRem);
+      remSel.onchange = () => {
+        const next = remSel.value === '' ? null : Number(remSel.value);
+        if (next !== curRem) mutateField({ reminder_minutes: next });
+      };
+      const remRow = el('div', 'cal-drow cal-rem-row', icon(I.bell, 15, 1.8), el('div', 'cal-dval', remSel));
+      // Concept A creator metadata row (separate from calendar scope & lock, omitted on busy_only)
+      let creatorRow = null;
+      if (!now2.busy_only && (now2.creator || now2.created_by != null)) {
+        const cr = now2.creator;
+        const isMe = cr ? cr.id === opts.ownerId : now2.created_by === opts.ownerId;
+        const cname = isMe ? 'You' : cr?.name || personOf(now2.created_by);
+        const avNode = opts.person && (cr?.id ?? now2.created_by) != null ? opts.person(cr?.id ?? now2.created_by).avatar : null;
+        const createdDt = now2.created_at ? new Date(now2.created_at * 1000) : null;
+        const onTxt = createdDt ? ` on ${createdDt.getDate()} ${MONTHS[createdDt.getMonth()].slice(0, 3)}` : '';
+        creatorRow = el(
+          'div',
+          'cal-creator',
+          el('span', 'cal-cav', avNode || cname.slice(0, 1).toUpperCase()),
+          el('span', '', `${cname} wrote this${onTxt}`)
+        );
+      }
       const newsLine = open =>
         news
           ? tag(
@@ -2014,7 +2608,7 @@
             el('p', '', m.why),
             el('div', 'acts', btn('back', null, () => putBack(item), 'Put back'), jump)
           );
-        else kids.push(newsLine(), write2(), jump ? el('div', 'acts', jump) : null, lock);
+        else kids.push(locRow, impRow, remRow, newsLine(), write2(), jump ? el('div', 'acts', jump) : null, creatorRow, lock);
       } else {
         const text2 = full ? full.notes : row.notes_preview || '',
           files = full?.attachments || [],
@@ -2023,6 +2617,7 @@
           mid = el('div', 'mid');
         if (row.parent_review) mid.append(leftBehind(s));
         if (s.open && full) mid.append(changeList(s));
+        if (locRow) mid.append(locRow);
         if (parts.length)
           mid.append(
             el(
@@ -2043,6 +2638,7 @@
               })
             )
           );
+        mid.append(impRow, remRow);
         if (text2.trim()) mid.append(textView(text2));
         if (pictures.length)
           mid.append(
@@ -2061,6 +2657,7 @@
           );
         else if (!text2.trim() && !files.length && !parts.length && (full || !rich(row))) mid.append(write2());
         if (jump) mid.append(jump);
+        if (creatorRow) mid.append(creatorRow);
         const up =
           meeting &&
           tag(
@@ -2131,8 +2728,8 @@
       choose();
       if (!s.n) return;
       s.big ||= rich(i.row);
-      if (s.big) fill(s);
-      else drawSlip(s);
+      fill(s);
+      if (!s.big) drawSlip(s);
     }
     function slipKeys(e, s) {
       const mid = s.n.querySelector('.mid'),
@@ -2222,8 +2819,12 @@
         more: true,
         kind: row.kind,
         notes: row.notes || '',
+        location: row.location || '',
+        reminder_minutes: row.reminder_minutes ?? null,
+        due_minute: row.due_minute ?? null,
         files: [...(row.attachments || [])],
-        important: !!row.important,
+        importance: impOf(row),
+        important: isHigh(row),
         parent,
         here,
         at,
@@ -2233,6 +2834,18 @@
         text.value = write.notes = words2;
         grow();
         along();
+      }
+      if (!s.full && write) {
+        const w = write;
+        store.detail(item.id).then(det => {
+          if (stopped || write !== w || !det || det.version !== w.row.version) return;
+          w.row = { ...w.row, reminder_minutes: det.reminder_minutes };
+          if (w.reminder_minutes == null && det.reminder_minutes != null && w.base?.rem === '') {
+            w.reminder_minutes = det.reminder_minutes;
+            w.base.rem = String(det.reminder_minutes);
+            w.show();
+          }
+        }, () => {});
       }
     }
     function closeSlip() {
@@ -2324,7 +2937,15 @@
               'li',
               e.k,
               attr(n, { role: 'checkbox', 'aria-label': e.x, 'aria-checked': String(!!e.done) }),
-              btn('er-open', null, ev => openLine(e, 'id', ev), el('span', 'tx', e.x), e.since ? el('small', '', e.since) : null)
+              btn(
+                'er-open',
+                null,
+                ev => openLine(e, 'id', ev),
+                el('span', 'tx', e.x),
+                e.since || e.row.due_minute != null
+                  ? el('small', '', [e.row.due_minute != null ? `due ${clock(e.row.due_minute / 60)}` : '', e.since].filter(Boolean).join(' \u00b7 '))
+                  : null
+              )
             );
           }),
           long
@@ -2389,38 +3010,58 @@
       ];
     }
 
-    // The important dates and the birthdays from now on, day by day
+    // The important/critical dates and birthdays from now on, strictly chronological by day and time.
+    // Priority breaks equal-time ties only; future critical entries are never moved earlier.
     function ahead() {
       const out = [];
       for (let d = T; d <= TO; d++) {
         const cakes = store.birthdays(d),
           marked = [
             ...[...store.items(d), ...store.inner(d)]
-              .filter(i => i.row.important && !(d === T && i.z <= now.h) && !(i.split && d !== localDay(new Date(i.row.start_at * 1000))))
-              .sort((p, q) => p.a - q.a),
-            ...store.errands(d).filter(e => e.row.important && !e.done),
-            ...cakes.filter(c => c.row.important),
-          ],
-          rows = [...marked, ...cakes.filter(c => !c.row.important)];
-        if (rows.length) out.push({ d, marked, rows, cake: cakes.length > 0 });
+              .filter(i => isHigh(i.row) && !(d === T && i.z <= now.h) && !(i.split && d !== localDay(new Date(i.row.start_at * 1000)))),
+            ...store.errands(d).filter(e => isHigh(e.row) && !e.done),
+            ...cakes.filter(c => isHigh(c.row)),
+          ].sort((p, q) => {
+            const tp = p.a != null ? p.a : p.row.due_minute != null ? p.row.due_minute / 60 : -1,
+              tq = q.a != null ? q.a : q.row.due_minute != null ? q.row.due_minute / 60 : -1;
+            return tp - tq || impRank(q.row) - impRank(p.row);
+          }),
+          rows = [...marked, ...cakes.filter(c => !isHigh(c.row))],
+          maxImp = marked.reduce((acc, x) => Math.max(acc, impRank(x.row)), 0);
+        if (rows.length) out.push({ d, marked, rows, cake: cakes.length > 0, maxImp });
       }
       return out;
     }
     function comingUp() {
       const kids = [],
-        line = i => {
+        relSub = (i, d) => {
+          if (!isCrit(i.row)) return null;
+          const diff = d - T,
+            whenLbl = diff === 0 ? 'today' : diff === 1 ? 'tomorrow' : `in ${diff} days`,
+            loc = parseLocation(i.row.location);
+          return el('span', 'sub', loc ? `${whenLbl}, ${loc.short}` : whenLbl);
+        },
+        line = (i, d) => {
           const errand = i.row.kind === 'errand',
-            n = btn(
-              'open',
-              null,
-              e => (i.row.kind === 'event' ? reach(i, null, !e.detail) : openLine(i, 'up', e)),
-              errand ? null : el('span', 'tm', i.a == null ? '' : clock(i.a)),
-              el('span', 'nm', i.x)
-            );
+            bday = i.row.kind === 'birthday',
+            imp = impOf(i.row),
+            sub = relSub(i, d),
+            tmNode = bday
+              ? el('span', 'tm', candle(13))
+              : el('span', 'tm', tmPill(imp, '', errand ? (i.row.due_minute != null ? clock(i.row.due_minute / 60) : 'due') : clock(i.a)));
+          const n = btn(
+            'open',
+            null,
+            e => (i.row.kind === 'event' ? reach(i, null, !e.detail) : openLine(i, 'up', e)),
+            errand ? null : tmNode,
+            el('span', 'nm', i.x),
+            sub
+          );
           n.dataset.up = i.id;
           return el(
             'div',
-            `one ${i.k}${errand ? ' tick' : ''}`,
+            `one ${i.k}${errand ? ' tick' : ''}${imp === 'critical' ? ' is-crit' : ''}`,
+            errand ? el('span', 'tm tm-due', tmPill(imp, '', i.row.due_minute != null ? clock(i.row.due_minute / 60) : 'due')) : null,
             errand ? attr(btn('tk', i.x, () => tickOff(i), el('span', 'bx', icon(I.tick, 13, 3))), { role: 'checkbox', 'aria-checked': 'false' }) : null,
             n
           );
@@ -2434,8 +3075,8 @@
           el(
             'div',
             'row',
-            el('div', 'cell', el('small', '', DAYS[w].slice(0, 3)), dateMark(d, g.marked.length, g.cake)),
-            el('div', 'what', g.rows.map(line))
+            el('div', 'cell', el('small', '', DAYS[w].slice(0, 3)), el('span', 'dayn', String(d))),
+            el('div', 'what', g.rows.map(r => line(r, g.d)))
           )
         );
       }
@@ -2460,13 +3101,15 @@
     // On a phone one line under the days names the next important date that is not on the screen. Its place stays while
     // there is any such date ahead, so the hours do not change their height from one day to the next.
     function paintFoot() {
-      const marked = wide() ? [] : ahead().filter(g => g.marked.length),
+      const marked = wide() || page.dataset.view === 'month' ? [] : ahead().filter(g => g.marked.length),
         g = marked.find(o => !onScreen(o.d)),
         i = g && g.marked[0],
-        key = i ? [i.id, i.d, i.row.version, T].join() : '';
+        key = i ? [i.id, i.d, i.row.version, impOf(i.row), T].join() : '';
       foot.hidden = !marked.length;
       if (foot.dataset.key === key) return;
       foot.dataset.key = key;
+      const imp = i ? impOf(i.row) : 'normal';
+      const tmTxt = i ? (i.a != null ? clock(i.a) : i.row.kind === 'errand' ? (i.row.due_minute != null ? clock(i.row.due_minute / 60) : 'due') : '') : '';
       foot.replaceChildren(
         ...(i
           ? [
@@ -2474,8 +3117,8 @@
                 '',
                 null,
                 e => reach(i, () => foot.firstChild, !e.detail),
-                el('span', 'dt2', dayText(i.d, true)),
-                i.a == null ? null : el('span', 'tm', clock(i.a)),
+                el('span', 'dt2', dayText(i.d, false)),
+                tmTxt ? tmPill(imp, 'tm', tmTxt) : null,
                 el('span', 'x', i.x)
               ),
             ]
@@ -2483,16 +3126,27 @@
       );
     }
 
+    const setMiniHover = on => {
+      miniHover = !!on;
+      rail.querySelector('.cal-mm-box')?.classList.toggle('is-hover', miniHover);
+    };
+    const stepMiniMonth = delta => {
+      const base = mm || date(first),
+        t = date(dayOf(base.y, base.m + delta, 1));
+      mm = { y: t.y, m: t.m, held: true };
+      if (panel?.kind === 'month') openPanel('month', null, true);
+      else paintRail();
+    };
     function monthOf(closer) {
       if (!mm) {
-        const t = date(first);
+        const t = date(page.dataset.view === 'month' && mvMonth ? dayOf(mvMonth.y, mvMonth.m, 1) : first);
         mm = { y: t.y, m: t.m };
       }
       const { y, m } = mm,
         a = dayOf(y, m, 1),
         len = dayOf(y, m + 1, 1) - a,
         lead = (date(a).w + 6) % 7,
-        marked = new Set(ahead().filter(g => g.marked.length).map(g => g.d)),
+        markedMap = new Map(ahead().filter(g => g.marked.length).map(g => [g.d, g.maxImp])),
         g = el(
           'div',
           'cal-mm',
@@ -2501,34 +3155,44 @@
         );
       for (let i = 0; i < len; i++) {
         const d = a + i,
-          vis = d >= first && d < first + count(),
+          vis = page.dataset.view !== 'month' && d >= first && d < first + count(),
           cakes = store.birthdays(d),
           busy = store.items(d).length > 0,
+          hol = store.showHolidays() ? store.holiday(d) : null,
+          prevHol = store.showHolidays() ? store.holiday(d - 1) : null,
+          nextHol = store.showHolidays() ? store.holiday(d + 1) : null,
+          holS = hol?.type === 'off' && (i === 0 || prevHol?.type !== 'off' || (lead + i) % 7 === 0),
+          holE = hol?.type === 'off' && (i === len - 1 || nextHol?.type !== 'off' || (lead + i) % 7 === 6),
+          showOffTag = holS,
           // a past date keeps its ring, to be found again
-          ring = marked.has(d) || (d <= T && [...store.items(d), ...store.inner(d)].some(e => e.row.important)),
+          pastRank = d <= T ? [...store.items(d), ...store.inner(d)].reduce((acc, e) => Math.max(acc, impRank(e.row)), 0) : 0,
+          rank = Math.max(markedMap.get(d) || 0, pastRank),
           b = btn(
-            `${d === T ? 'td' : d < T ? 'pa' : ''}${vis ? ' vis' : ''}${vis && d === first ? ' s' : ''}${vis && d === first + count() - 1 ? ' e' : ''}${busy && !ring ? ' busy' : ''}`,
-            `${i + 1} ${MONTHS[m]}${ring ? ', important' : ''}${cakes.map(c => ', ' + c.x).join('')}${busy ? ', busy' : ''}`,
+            `${d === T ? 'td' : d < T ? 'pa' : ''}${vis ? ' vis' : ''}${vis && d === first ? ' s' : ''}${vis && d === first + count() - 1 ? ' e' : ''}${busy && !rank ? ' busy' : ''}${hol?.type === 'off' ? ' hol-off' : ''}${holS ? ' hol-s' : ''}${holE ? ' hol-e' : ''}`,
+            `${i + 1} ${MONTHS[m]}${rank === 2 ? ', critical' : rank === 1 ? ', important' : ''}${holName(hol) ? ', ' + holName(hol) : ''}${cakes.map(c => ', ' + c.x).join('')}${busy ? ', busy' : ''}`,
             () => {
               closePanel();
-              go(d, true);
+              if (page.dataset.view === 'month') {
+                mvMonth = { y, m };
+                selDay = d;
+                paintMonthView();
+              } else go(d, true);
             },
-            dateMark(i + 1, ring, cakes.length)
+            dateMark(i + 1, rank, cakes.length),
+            showOffTag ? el('span', 'hol-tag off', '\u4f11') : hol?.type === 'work' ? el('span', 'hol-tag work', '\u73ed') : null
           );
         b.disabled = d < FROM || d > TO;
-        g.append(b);
+        g.append(standsFor(b, rank || cakes.length ? [...highOn(d), ...cakes] : []));
       }
-      const step = n => () => {
-        const t = date(dayOf(y, m + n, 1));
-        mm = { y: t.y, m: t.m, held: true };
-        if (panel) openPanel('month', null, true);
-        paintRail();
-      };
-      return [
+      const step = n => () => stepMiniMonth(n);
+      const box = el(
+        'div',
+        `cal-mm-box${!closer && miniHover ? ' is-hover' : ''}`,
         el(
           'div',
           'cal-ph',
           el('h2', '', `${MONTHS[m]}${closer || y !== date(T).y ? ` ${y}` : ''}`),
+          !closer ? attr(el('span', 'cal-mm-kbd', 'A / D'), { title: 'Hover mini-calendar and press A or D to change month' }) : null,
           closer
             ? btn(
                 'txt',
@@ -2544,8 +3208,13 @@
           btn('', 'Later month', step(1), icon(I.right, 17)),
           closer
         ),
-        g,
-      ];
+        g
+      );
+      if (!closer) {
+        box.addEventListener('pointerenter', () => setMiniHover(true));
+        box.addEventListener('pointerleave', () => setMiniHover(false));
+      }
+      return [box];
     }
     // A list that is drawn again keeps its place and the focus.
     function redraw(run) {
@@ -2572,9 +3241,14 @@
       attr(n, { role: 'dialog', 'aria-label': kind === 'month' ? 'Month' : 'Errands' });
       n.addEventListener('keydown', lines);
       if (kind === 'month' && !wide()) {
-        const options = preferences();
-        options.append('Calendar shortcuts');
-        n.append(options);
+        const setRow = btn('cal-settings-row', null, () => { closePanel(); openSettings(); }, icon(I.gear, 18, 1.7), 'Calendar settings');
+        setRow.dataset.cal = 'settings';
+        n.append(setRow);
+        if (opts.shortcuts) {
+          const options = preferences();
+          options.append('Calendar shortcuts');
+          n.append(options);
+        }
       }
       if (again && panel) {
         const at = panel.n.scrollTop;
@@ -2613,6 +3287,7 @@
       const at = rail.scrollTop;
       redraw(() =>
         rail.replaceChildren(
+          ...monthOf(),
           ...errandsOf(
             railDay,
             railDay === T
@@ -2627,7 +3302,6 @@
                   'Today'
                 )
           ),
-          ...monthOf(),
           comingUp()
         )
       );
@@ -2638,12 +3312,9 @@
       else mm = null;
       if (panel && panel.kind === 'month') openPanel('month', null, true);
       else if (rail.childNodes.length) {
-        const old = rail.querySelector('.cal-mm'),
-          [h, g] = monthOf();
-        redraw(() => {
-          old.previousElementSibling.replaceWith(h);
-          old.replaceWith(g);
-        });
+        const old = rail.querySelector('.cal-mm-box'),
+          [box] = monthOf();
+        if (old) redraw(() => old.replaceWith(box));
       }
     }
 
@@ -2857,7 +3528,7 @@
     });
     page.addEventListener('keydown', e => {
       if (e.key !== 'Escape' || write || composing(e)) return;
-      if (closeSlip() || closePanel()) {
+      if (closeSettings() || closeSlip() || closePanel()) {
         e.preventDefault();
         e.stopPropagation();
       } else if (rail.contains(e.target)) {
@@ -2865,6 +3536,26 @@
         focusOn(sections.get(railDay).head);
       }
     });
+    // Desktop hover-scoped mini-calendar A / D month-turn shortcuts (Item #4)
+    const onMiniKey = e => {
+      if (!miniHover || stopped || !hasRail() || write || slip || asking || setPop || panel) return;
+      if (e.defaultPrevented || composing(e) || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (editableEl(e.target) || editableEl(document.activeElement)) return;
+      if (document.querySelector('dialog[open]:not(.calendar), .select-menu, [role="alertdialog"]')) return;
+      if (matchMedia('(hover: none)').matches) return;
+      const k = e.key.toLowerCase();
+      if (k !== 'a' && k !== 'd') return;
+      e.preventDefault();
+      e.stopPropagation();
+      stepMiniMonth(k === 'a' ? -1 : 1);
+    };
+    const onWinBlur = () => setMiniHover(false);
+    const onPageMove = e => {
+      if (miniHover && !e.target.closest?.('.cal-mm-box')) setMiniHover(false);
+    };
+    page.addEventListener('pointermove', onPageMove);
+    document.addEventListener('keydown', onMiniKey, true);
+    addEventListener('blur', onWinBlur);
 
     // === 10. Start ===
     grid.style.setProperty('--now', now.h);
@@ -2879,6 +3570,7 @@
       if (!document.hidden) {
         tick();
         store.invalidate();
+        syncReminders();
       }
     };
     document.addEventListener('visibilitychange', resume);
@@ -2890,12 +3582,14 @@
     return {
       say,
       sync: refresh,
+      refreshSlip() { if (slip) fill(slip); },
+      writing: () => !!write,
       leave,
       // Escape with the focus outside the page: one step back, or false when only the days are left
       escape() {
         if (asking) asking.stay();
         else if (write) leave();
-        else return closeSlip() || closePanel();
+        else return closeSettings() || closeSlip() || closePanel();
         return true;
       },
       busy,
@@ -2906,25 +3600,28 @@
         if (!open && panel?.kind === 'month') closePanel();
         return panel?.n;
       },
-      async goto({ day, entry, current = () => true }) {
+      async goto({ day, entry, current = () => true, allowPrivate = false }) {
         let d = Date.parse(day) / 864e5;
         if (!Number.isInteger(d) || stopped || !current() || write || store.loading) return null;
+        const resolve = (id, dd) => (allowPrivate ? store.find(id, dd) : sharedItem(id, dd));
         if (entry) {
           // The grid can draw a stored event in a different time zone, or an old errand today.
           const item = store.find(entry, d) || store.find(entry);
-          if (!item || sharedDay(item) !== day || !sharedItem(entry, item.d)) return null;
+          if (!item || (!allowPrivate && sharedDay(item) !== day) || !resolve(entry, item.d)) return null;
           d = item.d;
         }
         if (d < FROM || d > TO) return null;
+        closeSettings();
         closePanel();
         closeSlip();
+        if (page.dataset.view === 'month') setView(wide() ? 7 : 3);
         go(d);
         // The grid scroll and resize observer can dismiss a slip opened too early.
         await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
         if (stopped || !current() || write || store.loading) return null;
         if (!entry) return sections.get(d)?.head;
-        const item = sharedItem(entry, d);
-        if (!item || sharedDay(item) !== day) return null;
+        const item = resolve(entry, d);
+        if (!item || (!allowPrivate && sharedDay(item) !== day)) return null;
         if (item.row.kind === 'event') {
           // The part has its own slip, but the grid block belongs to its meeting.
           await show({ item });
@@ -2937,7 +3634,7 @@
           at().scrollIntoView({ block: 'nearest' });
           await show({ item, at, over: true });
         }
-        if (stopped || !current() || slip?.item.id !== item.id || !sharedItem(entry, d)) return null;
+        if (stopped || !current() || slip?.item.id !== item.id || !resolve(entry, d)) return null;
         return blockOf(slip) || slip.at?.() || slip.n;
       },
       page() {
@@ -2968,7 +3665,10 @@
         clearTimeout(rest);
         clearTimeout(thaw);
         clearInterval(clockTimer);
+        closeSettings();
         dropToast();
+        document.removeEventListener('keydown', onMiniKey, true);
+        removeEventListener('blur', onWinBlur);
         document.removeEventListener('visibilitychange', resume);
         removeEventListener('beforeunload', unsaved);
       },
@@ -2976,9 +3676,28 @@
   }
   // The board keeps Calendar data in this dialog's memory only. One edit
   // always carries the version that the Owner actually saw.
-  const path = '/api/v1/calendar';
-  const entries = path + '/entries';
+  const API = {
+    list: '/api/v1/calendar',
+    entries: '/api/v1/calendar/entries',
+    prefs: '/api/v1/calendar/preferences',
+    reminders: '/api/v1/calendar/reminders?passive=1',
+    ack: id => `/api/v1/calendar/reminders/${encodeURIComponent(id)}/ack`,
+  };
+  const path = API.list;
+  const entries = API.entries;
   const files = '/api/v1/attachments';
+  const REM_PREF_PREFIX = 'lyra.cal.notify.';
+  function remPref(key, fallback) {
+    try {
+      const v = localStorage.getItem(REM_PREF_PREFIX + key);
+      return v == null ? fallback : v === '1';
+    } catch {
+      return fallback;
+    }
+  }
+  function setRemPref(key, on) {
+    try { localStorage.setItem(REM_PREF_PREFIX + key, on ? '1' : '0'); } catch {}
+  }
   const localDay = t => dayOf(t.getFullYear(), t.getMonth(), t.getDate());
   const fromDate = value => Date.parse(value + 'T00:00:00Z') / 864e5;
   const wallHour = t => t.getHours() + t.getMinutes() / 60;
@@ -3007,12 +3726,11 @@
     };
     if (row.kind === 'birthday') return [{ ...common, d: fromDate(row.day_date) }];
     if (row.kind === 'errand') {
-      // An older errand stands in today's list, as the server has it. Ticked today
-      // it stays there, so that a slip of the finger can be taken back.
+      // Date-only errands carry over to today. Errands with an explicit due_minute keep their own day.
       const done = row.status === 'done',
         day = fromDate(row.day_date),
         from = row.origin_day ? fromDate(row.origin_day) : day,
-        d = Math.max(day, localDay(done ? new Date(row.done_at * 1000) : new Date())),
+        d = row.due_minute != null ? day : Math.max(day, localDay(done ? new Date(row.done_at * 1000) : new Date())),
         t = date(from);
       const since = d - from < 7 ? DAYS[t.w] : t.d + ' ' + MONTHS[t.m].slice(0, 3);
       return [{ ...common, d, done, since: from < d ? 'since ' + since : '' }];
@@ -3044,12 +3762,14 @@
     const days = new Map(),
       chores = new Map(),
       cakes = new Map(),
-      nested = new Map();
+      nested = new Map(),
+      holidays = new Map();
     const tables = [days, nested, chores, cakes];
     // A part stands inside its meeting. One that stayed behind when its meeting moved stands in the day by itself.
     const tableFor = row =>
       row.kind === 'birthday' ? cakes : row.kind !== 'event' ? chores : row.parent_id && !row.parent_review ? nested : days;
-    let review = [];
+    let review = [],
+      showCnHolidays = true;
     let read,
       saving = false,
       timer,
@@ -3060,8 +3780,12 @@
       older = (p, q) => born(p) < born(q) || (born(p) === born(q) && p.id < q.id);
     let ticking = Promise.resolve(),
       lost = false;
-    function index(rows) {
+    function index(rows, hols) {
       tables.forEach(table => table.clear());
+      holidays.clear();
+      for (const h of hols || []) {
+        if (h?.day_date) holidays.set(fromDate(h.day_date), h);
+      }
       for (const row of rows) {
         if (row.status === 'cancelled') continue;
         const table = tableFor(row);
@@ -3081,9 +3805,16 @@
         const data = await host.api('GET', path + '?' + query, undefined, {}, { signal: request.signal });
         if (!alive() || request !== read || request.signal.aborted) return;
         review = data.review_parts || [];
-        const stamp = [data.timezone, data.today, ...review, ...data.entries.map(r => r.id + ':' + r.version)].join(',');
+        if (typeof data.show_cn_holidays === 'boolean') showCnHolidays = data.show_cn_holidays;
+        const hols = data.holidays || [];
+        const stamp = [
+          data.timezone, data.today, Number(showCnHolidays),
+          ...review,
+          ...hols.map(h => h.day_date + ':' + h.type + ':' + (h.name_en || h.name || '')),
+          ...data.entries.map(r => r.id + ':' + r.version),
+        ].join(',');
         if (stamp !== fingerprint) {
-          index(data.entries);
+          index(data.entries, hols);
           fingerprint = stamp;
           v.ui.sync();
         }
@@ -3095,6 +3826,22 @@
         if (!alive() || request.signal.aborted || err.name === 'AbortError') return;
         lost = true;
         v.ui.say(v.content.inert ? 'Your calendar could not be loaded.' : 'Calendar could not refresh.', load, 'Retry');
+      }
+    }
+    async function setShowHolidays(on) {
+      const prev = showCnHolidays;
+      showCnHolidays = !!on;
+      v.ui.sync();
+      try {
+        await host.api('PATCH', API.prefs, { show_cn_holidays: showCnHolidays });
+        fingerprint = null;
+        return true;
+      } catch (err) {
+        if (!alive()) return false;
+        showCnHolidays = prev;
+        v.ui.sync();
+        v.ui.say(err.message || 'Could not save holiday preference.');
+        return false;
       }
     }
     function invalidate() {
@@ -3235,7 +3982,20 @@
     function save(w) {
       const { row, was, full, kind } = w,
         ids = w.files.map(f => f.id),
-        data = { title: w.x, scope: group(w.k), locked: Number(w.lock), notes: w.notes, important: Number(w.important) };
+        imp = w.importance || (w.important ? 'important' : 'normal'),
+        loc = (w.location || '').trim(),
+        rem = w.reminder_minutes ?? null,
+        due = kind === 'errand' ? (w.due_minute ?? null) : null,
+        data = {
+          title: w.x,
+          scope: group(w.k),
+          locked: Number(w.lock),
+          notes: w.notes,
+          importance: imp,
+          location: loc,
+          reminder_minutes: rem,
+        };
+      if (kind === 'errand') data.due_minute = due;
       let day = iso(full ? full.d : w.d),
         time = null;
       if (kind === 'birthday' && row) {
@@ -3248,13 +4008,28 @@
           ? { start_minute: minutes(full.a), end_minute: minutes(full.z) }
           : { start_minute: minutes(w.a), end_minute: minutes(w.z) };
       if (!row) {
-        for (const k of ['notes', 'important']) if (!data[k]) delete data[k];
+        if (!data.notes) delete data.notes;
+        if (data.importance === 'normal') delete data.importance;
+        if (!data.location) delete data.location;
+        if (data.reminder_minutes == null) delete data.reminder_minutes;
+        if (data.due_minute == null) delete data.due_minute;
         Object.assign(data, { kind, day_date: day, timezone: w.parent ? w.parent.row.timezone : zone() }, time);
         if (w.parent) data.parent_id = w.parent.row.id;
         if (ids.length) data.attachment_ids = ids;
         return mutate({}, data);
       }
-      for (const k of Object.keys(data)) if (data[k] === (row[k] ?? (k === 'notes' ? '' : 0))) delete data[k];
+      const prev = {
+        title: row.title,
+        scope: row.scope,
+        locked: Number(!!row.locked),
+        notes: row.notes || '',
+        importance: impOf(row),
+        location: (row.location || '').trim(),
+        reminder_minutes: row.reminder_minutes ?? null,
+        due_minute: row.due_minute ?? null,
+      };
+      if (!('reminder_minutes' in row) && data.reminder_minutes == null) delete data.reminder_minutes;
+      for (const k of Object.keys(data)) if (data[k] === prev[k]) delete data[k];
       if (w.base && ids.join() !== w.base.files) data.attachment_ids = ids;
       if (full) {
         const { day_date, start_minute, end_minute } = row;
@@ -3325,8 +4100,12 @@
         clearTimeout(timer);
         read?.abort();
         tables.forEach(table => table.clear());
+        holidays.clear();
       },
       find,
+      holiday: day => holidays.get(day) || null,
+      showHolidays: () => showCnHolidays,
+      setShowHolidays,
       items: day => days.get(day) || [],
       inner: day => nested.get(day) || [],
       parts: (day, id) => (nested.get(day) || []).filter(i => i.row.parent_id === id).sort((p, q) => p.a - q.a || p.z - q.z),
@@ -3360,7 +4139,7 @@
       remove: item => mutate(item, { action: 'cancel' }),
       putBack: item => mutate(item, {}, true),
       message({ row }) {
-        if (!host.container) reset(); // on its own page the calendar stays: Lyra may open in another window
+        if (!host.container) closeView(); // on its own page the calendar stays; keep active reminder banners intact
         return host.jump(row.source_conversation_id, row.source_message_id);
       },
       // Undo is a compensating versioned write to exactly one entry. Never
@@ -3387,39 +4166,331 @@
     AHEAD = 330, // the server reads up to 366 days at once
     MOST = 8; // files in one entry, as in a message
   let view = null;
-  function reset() {
+  // === Reminder Client: Atomic claim-before-display + in-app banner + generic OS notifications ===
+  const REM_CH_NAME = 'lyra.calendar.reminders';
+  const REM_LS_KEY = 'lyra.cal.rem.v1';
+  const REM_NOTIF_KEY = 'lyra.cal.rem.notified';
+  let remHost = null,
+    remStack = null,
+    remAbort = null,
+    remCh = null,
+    remRun = 0,
+    remSyncRun = 0,
+    remAgain = false;
+  const remActive = new Map(), // delivery id -> { id, item, card, notif }
+    remAcked = new Set(),
+    remClaiming = new Set(),
+    remNotified = new Set(),
+    remLive = rec => !!rec && remActive.get(rec.id) === rec;
+  function readNotified() {
+    try {
+      const savedNotif = JSON.parse(localStorage.getItem(REM_NOTIF_KEY) || '[]');
+      if (Array.isArray(savedNotif)) for (const k of savedNotif) remNotified.add(String(k));
+    } catch {}
+  }
+  readNotified();
+  function markRemNotified(key) {
+    remNotified.add(key);
+    try { localStorage.setItem(REM_NOTIF_KEY, JSON.stringify([...remNotified].slice(-40))); } catch {}
+  }
+  function remHostFor(host) {
+    if (host?.api) remHost = host;
+    return remHost || view?.host || null;
+  }
+  function remBroadcast(msg) {
+    const payload = { ...msg, at: Date.now() };
+    try { remCh?.postMessage(payload); } catch {}
+    try { localStorage.setItem(REM_LS_KEY, JSON.stringify(payload)); } catch {}
+  }
+  function handleRemSignal(msg) {
+    if (!msg || !msg.id) return;
+    const id = String(msg.id);
+    if (msg.type === 'dismiss') {
+      remAcked.add(id);
+      dropRemCard(id);
+    } else if (msg.type === 'notified') {
+      markRemNotified(id);
+    }
+  }
+  function ensureRemBus() {
+    if (remCh) return;
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        remCh = new BroadcastChannel(REM_CH_NAME);
+        remCh.onmessage = e => handleRemSignal(e.data);
+      } catch { remCh = null; }
+    }
+  }
+  addEventListener('storage', e => {
+    if (e.key === 'lyra.auth.epoch' || e.key === null || e.key === 'lyra.audio.purge.v1') {
+      reset();
+      return;
+    }
+    if (e.key !== REM_LS_KEY || !e.newValue || (!remHost && !view)) return;
+    try { handleRemSignal(JSON.parse(e.newValue)); } catch {}
+  });
+  function remMountParent() {
+    return view?.dialog?.open ? view.dialog : document.body;
+  }
+  function ensureRemStack() {
+    const parent = remMountParent();
+    if (!remStack) {
+      remStack = attr(el('div', 'cal-rem-stack'), { role: 'region', 'aria-label': 'Calendar reminders' });
+    }
+    if (remStack.parentNode !== parent) parent.append(remStack);
+    return remStack;
+  }
+  function dropRemCard(id) {
+    const rec = remActive.get(String(id));
+    if (!rec) return;
+    remActive.delete(String(id));
+    rec.card?.remove();
+    if (rec.notif) {
+      try {
+        rec.notif.onclick = null;
+        rec.notif.close();
+      } catch {}
+    }
+    if (remStack && !remActive.size) {
+      remStack.remove();
+      remStack = null;
+    }
+  }
+  function clearReminders() {
+    remRun += 1;
+    remSyncRun = 0;
+    remAbort?.abort();
+    remAbort = null;
+    remAgain = false;
+    for (const id of [...remActive.keys()]) dropRemCard(id);
+    remStack?.remove();
+    remStack = null;
+    remAcked.clear();
+    remClaiming.clear();
+    remNotified.clear();
+    try { localStorage.removeItem(REM_NOTIF_KEY); } catch {}
+    remHost = null;
+    try { remCh?.close(); } catch {}
+    remCh = null;
+  }
+  function dismissReminder(id, rec) {
+    const key = String(id);
+    if (rec && !remLive(rec)) return;
+    remAcked.add(key);
+    dropRemCard(key);
+    remBroadcast({ type: 'dismiss', id: key });
+  }
+  function ensureRemCard(rec, host) {
+    if (!remLive(rec)) return null;
+    if (rec.card?.isConnected) {
+      ensureRemStack();
+      return rec;
+    }
+    const r = rec.item,
+      id = rec.id,
+      imp = impOf(r),
+      leadMin = r.reminder_minutes != null
+        ? r.reminder_minutes
+        : r.occurrence_at != null && r.fire_at != null
+          ? Math.max(0, Math.round((r.occurrence_at - r.fire_at) / 60))
+          : null,
+      occDate = r.occurrence_at != null ? new Date(r.occurrence_at * 1000) : null,
+      tm = occDate
+        ? `${iso(localDay(occDate))} \u00b7 ${clock(wallHour(occDate))}`
+        : r.start_minute != null
+          ? `${clock(r.start_minute / 60)}${r.end_minute != null ? '\u2013' + clock(r.end_minute / 60) : ''}`
+          : r.due_minute != null
+            ? `due ${clock(r.due_minute / 60)}`
+            : r.day_date || '',
+      loc = parseLocation(r.location),
+      kicker = leadMin != null ? `Reminder \u00b7 ${remText(leadMin)}` : 'Calendar reminder',
+      sub = [tm, loc?.display].filter(Boolean).join(' \u00b7 '),
+      card = attr(
+        el(
+          'div',
+          `cal-rem-card${imp === 'critical' ? ' is-crit' : ''}`,
+          el('div', 'cal-rem-ic', icon(I.bell, 17, 1.8)),
+          el(
+            'div',
+            'cal-rem-body',
+            el('div', 'cal-rem-kicker', kicker),
+            el('div', 'cal-rem-title', r.title || 'Calendar entry'),
+            sub ? el('div', 'cal-rem-sub', sub) : null,
+            el(
+              'div',
+              'cal-rem-acts',
+              btn('cal-rem-open', null, () => openRemEntry(rec, host), 'Open'),
+              btn('cal-rem-dismiss', null, () => dismissReminder(id, rec), 'Dismiss')
+            )
+          )
+        ),
+        { role: 'alert' }
+      );
+    card.dataset.reminderId = id;
+    rec.card = card;
+    ensureRemStack().append(card);
+    return rec;
+  }
+  async function openRemEntry(rec, host) {
+    if (!remLive(rec)) return;
+    const r = rec.item;
+    const h = remHost || view?.host || host || null;
+    if (view?.ui.writing?.()) {
+      ensureRemCard(rec, h);
+      view.ui.leave(() => {
+        if (remLive(rec)) openRemEntry(rec, h);
+      });
+      return;
+    }
+    if (!view && h?.open) {
+      try { await h.open(); } catch {}
+      if (!remLive(rec)) return;
+    }
+    if (!view || !r.entry_id) {
+      ensureRemCard(rec, h);
+      return;
+    }
+    const occDate = r.occurrence_at != null ? new Date(r.occurrence_at * 1000) : null;
+    const day = occDate ? iso(localDay(occDate)) : r.day_date;
+    if (!day) return;
+    let landed = false;
+    try {
+      landed = !!(await view.ui.goto({ day, entry: String(r.entry_id), allowPrivate: true }));
+    } catch {}
+    if (!remLive(rec)) return;
+    if (landed) dismissReminder(rec.id, rec);
+    else ensureRemCard(rec, h);
+  }
+  function renderRemCard(r, host) {
+    const id = String(r.id);
+    if (remAcked.has(id) || remActive.has(id)) return;
+    const rec = { id, item: r, card: null, notif: null };
+    remActive.set(id, rec);
+    if (remPref('inapp', true)) ensureRemCard(rec, host);
+    const dedupKey = `${id}:${r.fire_at ?? r.occurrence_at ?? ''}`;
+    readNotified();
+    if (
+      remPref('browser', false) &&
+      !remNotified.has(dedupKey) &&
+      typeof Notification !== 'undefined' &&
+      Notification.permission === 'granted'
+    ) {
+      markRemNotified(dedupKey);
+      remBroadcast({ type: 'notified', id: dedupKey });
+      try {
+        // Generic lock-screen-safe copy: never expose private titles/locations on OS lock screens.
+        const notif = new Notification('Lyra Calendar', {
+          body: 'You have an upcoming calendar reminder',
+          tag: 'lyra-cal-rem-' + dedupKey,
+          icon: '/static/favicon.svg',
+        });
+        notif.onclick = () => {
+          window.focus();
+          notif.close();
+          if (remLive(rec)) openRemEntry(rec, host);
+        };
+        if (remLive(rec)) rec.notif = notif;
+        else notif.close();
+      } catch {}
+    }
+  }
+  async function syncReminders(host) {
+    const h = remHostFor(host);
+    if (!h?.api) return;
+    const canShow =
+      remPref('inapp', true) ||
+      (remPref('browser', false) && typeof Notification !== 'undefined' && Notification.permission === 'granted');
+    if (!canShow) return;
+    ensureRemBus();
+    if (remSyncRun) {
+      remAgain = true;
+      return;
+    }
+    const run = (remSyncRun = ++remRun);
+    try {
+      // Drain full batches (up to 100 per page); claim each delivery atomically before displaying.
+      for (let batch = 0; batch < 10; batch++) {
+        const ctrl = (remAbort = new AbortController());
+        const data = await h.api('GET', API.reminders, undefined, {}, { signal: ctrl.signal });
+        if (run !== remRun || ctrl !== remAbort || ctrl.signal.aborted) return;
+        const list = Array.isArray(data) ? data : data?.reminders || [];
+        let claimedAny = false;
+        for (const r of list) {
+          if (run !== remRun || ctrl !== remAbort || ctrl.signal.aborted) return;
+          if (r?.id == null) continue;
+          const id = String(r.id);
+          if (remAcked.has(id) || remActive.has(id) || remClaiming.has(id)) continue;
+          remClaiming.add(id);
+          try {
+            const res = await h.api('POST', API.ack(id), {}, {}, { signal: ctrl.signal });
+            if (run !== remRun || ctrl !== remAbort || ctrl.signal.aborted) return;
+            if (res?.claimed) {
+              claimedAny = true;
+              renderRemCard(r, h);
+            } else {
+              remAcked.add(id);
+            }
+          } catch {
+            if (run !== remRun || ctrl !== remAbort || ctrl.signal.aborted) return;
+          }
+          finally { if (run === remRun) remClaiming.delete(id); }
+        }
+        if (list.length < 100 || !claimedAny) break;
+      }
+    } catch {}
+    finally {
+      if (remSyncRun === run) {
+        remSyncRun = 0;
+        if (remAgain && remHost) {
+          remAgain = false;
+          syncReminders();
+        }
+      }
+    }
+  }
+
+  function closeView() {
     if (!view) return;
+    if (remStack && remActive.size) document.body.append(remStack);
     const old = view;
     view = null;
     document.removeEventListener('keydown', old.keys, true);
     old.store.destroy();
     old.ui.destroy();
-    old.dialog.close();
+    if (old.dialog.open) old.dialog.close();
     old.dialog.remove();
+  }
+  function reset() {
+    clearReminders();
+    closeView();
   }
 
   function open(host) {
-    if (view && !view.dialog.open) reset();
+    if (view && !view.dialog.open) closeView();
     if (view) return view.store.invalidate();
+    remHost = host;
     const dialog = attr(el('dialog', 'calendar'), { 'aria-label': 'Calendar', 'aria-busy': 'true' });
     const stage = el('div');
     dialog.append(stage);
     (host.container || document.body).append(dialog);
     if (host.container) dialog.show();
     else dialog.showModal();
+    if (remStack && remActive.size) dialog.append(remStack);
     const v = (view = { host, dialog });
     v.store = calendarStore(v);
     v.ui = mount(stage, v.store, host);
     v.content = stage.querySelector('.cal-body');
     v.content.inert = true;
     dialog.addEventListener('close', () => {
-      if (view === v) reset();
+      if (view === v) closeView();
     });
     // the back gesture of a phone: what is not saved is asked for first
     dialog.addEventListener('cancel', e => {
       if (!v.ui.busy()) return;
       e.preventDefault();
-      v.ui.leave(reset);
+      v.ui.leave(() => {
+        if (view === v) v.dialog.close();
+      });
     });
     v.keys = e => {
       const at = document.activeElement,
@@ -3433,6 +4504,7 @@
       v.ui.enter();
     };
     document.addEventListener('keydown', v.keys, true);
+    syncReminders(host);
     return v.store.load();
   }
 
@@ -3442,9 +4514,12 @@
     span: n => view?.ui.setView(n, true),
     sidebar: open => view?.ui.sidebar(open),
     page: () => view?.ui.page(),
+    onReminder: (_ev, host) => syncReminders(host || _ev),
+    syncReminders,
     reset,
-    invalidate() {
+    invalidate(prefs) {
       view?.store.invalidate();
+      if (prefs) view?.ui.refreshSlip?.();
     },
   };
 })();

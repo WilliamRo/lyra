@@ -7,9 +7,43 @@ SCHEMA_V75 = 75
 SCHEMA_V76 = 76
 SCHEMA_V77 = 77
 SCHEMA_V78 = 78
+SCHEMA_V79 = 79
+SCHEMA_V80 = 80
+
+
+def as_v79(path):
+  from pathlib import Path
+  import importlib.util
+  spec = importlib.util.spec_from_file_location('downgrade_v79', Path(__file__).resolve().parents[2] / 'scripts' / 'downgrade_v79.py')
+  tool = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(tool)
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != str(SCHEMA_V80):
+      raise AssertionError(f'fixture must be schema {SCHEMA_V80}')
+    c.execute('BEGIN')
+    if any(tool.counts(c).values()):
+      raise AssertionError('unexpected v80 Calendar data')
+    tool.revert(c)
+
+
+def as_v78(path):
+  as_v79(path)
+  from pathlib import Path
+  import importlib.util
+  spec = importlib.util.spec_from_file_location('downgrade_v78', Path(__file__).resolve().parents[2] / 'scripts' / 'downgrade_v78.py')
+  tool = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(tool)
+  with closing(sqlite3.connect(path)) as c, c:
+    if c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] != str(SCHEMA_V79):
+      raise AssertionError(f'fixture must be schema {SCHEMA_V79}')
+    c.execute('BEGIN')
+    if any(tool.counts(c).values()):
+      raise AssertionError('unexpected v79 lease data')
+    tool.revert(c)
 
 
 def as_v77(path):
+  as_v78(path)
   from pathlib import Path
   import importlib.util
   spec = importlib.util.spec_from_file_location('downgrade_v77', Path(__file__).resolve().parents[2] / 'scripts' / 'downgrade_v77.py')

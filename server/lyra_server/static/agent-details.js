@@ -29,7 +29,7 @@
 
   function agentDetails(a, id) {
     const p = a.presence || {};
-    const mcp = p.connector === 'mcp';
+    const mcp = onDemand(p);
     const st = p.status || {};
     const kv = h('dl', { class: 'kv' });
     const add = rowAdder(kv);
@@ -79,10 +79,14 @@
     const lg = a.legatus;
     if (lg) add('Legatus', [lg.text, lg.pill && ' ', lg.pill && h('span', { class: 'pill ' + lg.tone, 'data-tip': lg.tip, text: lg.pill })]);
 
+    const queueTip = mcp ? 'Inspect or clear pending messages' : 'Inspect live work and waiting queue';
+    const queueSub = mcp
+      ? ` · ${a.waiting || 0} pending`
+      : ` · ${a.waiting || 0} waiting${a.unconfirmed ? `, ${a.unconfirmed} unconfirmed` : ''}`;
     const links = h('div', { class: 'agent-links' },
-      mcp ? null : h('button', { type: 'button', class: 'work-link', 'data-act': 'work-inspector', 'data-tip': 'Inspect live work and waiting queue',
+      h('button', { type: 'button', class: 'work-link', 'data-act': 'work-inspector', 'data-tip': queueTip,
         onclick: (ev) => openWorkInspector(a.id, ev.currentTarget) },
-      'Queue', h('span', { class: 'muted', text: ` · ${a.waiting || 0} waiting${a.unconfirmed ? `, ${a.unconfirmed} unconfirmed` : ''}` })),
+      mcp ? 'Pending' : 'Queue', h('span', { class: 'muted', text: queueSub })),
       h('button', { type: 'button', class: 'work-link', 'data-act': 'agent-memory', 'data-tip': 'Inspect agent knowledge and private diary',
         onclick: (ev) => openAgentMemoryDrawer(a.id, ev.currentTarget) }, 'Memory & diary'));
 

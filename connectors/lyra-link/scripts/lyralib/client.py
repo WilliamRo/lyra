@@ -1376,6 +1376,9 @@ class Client:
     path = f'/api/v1/atrium/icons/{icon_id}' + ('?force=1' if force else '')
     return self.request('DELETE', path, retries=0)
 
+  def screen(self, payload):
+    return self.request('POST', '/api/v1/screen/tool', payload, retries=0)
+
   # --- Shared calendar -----------------------------------------------------
 
   def calendar_list(self, *, start=None, end=None, tz=None, free_busy=False):

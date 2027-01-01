@@ -45,6 +45,7 @@
         var low = B.quotaLevels(pool).some(function (level) { return level.group === b.group && level.remaining < 10; });
         section = h('span', { class: 'qbar-section' + (low ? ' is-low' : '') },
           h('span', { class: 'qbar-group' + (low ? ' is-low' : ''), text: b.group }));
+        section._k = 'qsec:' + b.group;
         children.push(section);
       }
       var zero = Math.round(b.remaining) === 0;
@@ -64,6 +65,7 @@
         h('span', { class: 'qbar-val tnum', text: Math.round(b.remaining) + '%' }),
         zero && sec > 0 ? h('span', { class: 'qbar-reset tnum', text: 'resets ' + uptime(sec) }) : null);
       paceTick(bar, b.pace, b.remaining, b.win);
+      bar._k = 'qbar:' + (b.group || '') + ':' + b.label;
       if (grouped && section && b.group) section.append(bar); else children.push(bar);
     }
     return h('span', { class: 'quota-bars' + (grouped ? ' is-grouped' : '') }, children);
@@ -80,6 +82,7 @@
       cap = h('span', { class: 'qbar cap-bar' + (cls === 'bad' ? ' is-low' : ''), 'data-tip': text },
         h('span', { class: 'qbar-label', text: 'Cap' }), h('span', { class: 'track', role: 'img', 'aria-label': text }, fill),
         h('span', { class: 'qbar-val tnum', text: Math.round(m.used_pct) + '%' }));
+      cap._k = 'cap';
     }
     return h('span', { class: 'spend tnum' }, s.text, s.chip ? h('span', { class: 'rail-sub', text: s.chip }) : null,
       s.warning ? h('span', { class: 'spend-warn', text: s.warning }) : null, cap);
@@ -110,11 +113,13 @@
     var tipParts = local
       ? [displayName, 'Local · Unlimited', localModelText(li), li.engine, localHardwareText(li), localSpeedText(li)]
       : [displayName, runtimeSummary, pool.subscription, isApi && pool.spend && pool.spend.text, isApi && pool.spend && pool.spend.warning].concat(low ? ['Quota low'] : []);
+    var cardData = { id: pool.id, isApi: isApi };
     var card = h('button', { type: 'button', class: 'rail-card pool-card' + (low ? ' is-low' : '') + (local ? ' is-local' : ''),
       'aria-expanded': !isApi && String(expanded), 'aria-controls': !isApi && detailsId, 'aria-haspopup': isApi && 'dialog',
       'data-pool-id': pool.id, 'data-focus': 'pool-' + pool.id, 'data-tip': tipParts.filter(Boolean)
         .filter(function (v, i, arr) { return arr.findIndex(function (x) { return norm(x) === norm(v); }) === i; }).join(', '),
-      onclick: function (ev) { return isApi ? openSpend({ pool: pool.id }, ev.currentTarget) : (toggleIn(S.view.expandedPoolIds, pool.id), renderAgents()); } },
+      _d: cardData,
+      onclick: function (ev) { return cardData.isApi ? openSpend({ pool: cardData.id }, ev.currentTarget) : (toggleIn(S.view.expandedPoolIds, cardData.id), renderAgents()); } },
       h('span', { class: 'rail-title' }, rosterGrip(),
         opts && opts.singlePool ? h('span', { class: 'pool-prov-ico', 'aria-hidden': 'true' }, prov(pool.provider, 16)) : null,
         h('span', { class: 'rail-name', text: displayName }),
@@ -124,6 +129,7 @@
         : (plan ? h('span', { class: 'pill info', text: plan }) : null),
       local ? (localSummary ? h('span', { class: 'rail-sub local-summary tnum', text: localSummary }) : null)
         : isApi ? spendNode(pool) : quotaBars(pool));
+    card._patch = true;
     var details = expanded && !isApi ? lazySidebarDetails(function (M) { return M.renderPoolDetails(pool, li, local, runtimeSummary, detailsId); }, detailsId) : null;
     var pScope = 'pool:' + pool.id;
     var rail = railGroup(card, agents, details, !agents.some(function (a) { return a.presence.online; }), {
@@ -172,14 +178,17 @@
           return (a.pool ? group.pools.some(function (p) { return p.id === a.pool.id; }) : group.unpooled.includes(a))
             && a.presence.online && !onDemand(a.presence);
         }).length;
+        var headData = { key: key };
+        var head = h('button', { type: 'button', class: 'provider-head quiet', 'data-focus': 'provider:' + key, 'aria-expanded': String(!isCollapsed),
+          _d: headData,
+          onclick: function () { toggleIn(S.view.expandedProviderIds, headData.key); renderAgents(); } },
+          h('span', { class: 'ph-name' }, rosterGrip(), prov(key, 18), providerName(key)),
+          isCollapsed && group.pools.some(function (p) { var info = B.quotaLowInfo(p); return info && info.remaining < 10; })
+            ? h('span', { class: 'pill bad', text: 'Quota low' }) : null,
+          h('span', { class: 'muted tnum', text: B.providerPoolCountText(group.pools, activeCount, mcpCount) }));
+        head._patch = true;
         var section = h('section', { class: 'provider-section' + (singlePool ? ' is-single-pool' : ''), 'data-provider': key,
-          'data-reorder-scope': 'provider', 'data-reorder-key': key },
-          h('button', { type: 'button', class: 'provider-head quiet', 'data-focus': 'provider:' + key, 'aria-expanded': String(!isCollapsed),
-            onclick: function () { toggleIn(S.view.expandedProviderIds, key); renderAgents(); } },
-            h('span', { class: 'ph-name' }, rosterGrip(), prov(key, 18), providerName(key)),
-            isCollapsed && group.pools.some(function (p) { var info = B.quotaLowInfo(p); return info && info.remaining < 10; })
-              ? h('span', { class: 'pill bad', text: 'Quota low' }) : null,
-            h('span', { class: 'muted tnum', text: B.providerPoolCountText(group.pools, activeCount, mcpCount) })));
+          'data-reorder-scope': 'provider', 'data-reorder-key': key }, head);
         if (!isCollapsed) {
           var poolItems = providerRosterItems(key, group.pools, group.unpooled, admitted);
           var pagedPools = B.paginate(poolItems, S.agentPages.pools[key] || 1, B.LIST_PAGE_SIZE);

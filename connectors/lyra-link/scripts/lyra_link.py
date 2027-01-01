@@ -2101,11 +2101,11 @@ def widget_inspect_command(a):
     out_path = Path(a.out)
     if res.get('image_base64'):
       raw = base64.b64decode(res['image_base64'])
-      store.atomic_write_bytes(out_path, raw)
+      store.atomic_write_bytes(out_path, raw, private_acl=True)
       res = {k: v for k, v in res.items() if k != 'image_base64'}
       res['written_to'] = str(out_path)
     elif res.get('svg') is not None:
-      store.atomic_write_bytes(out_path, str(res['svg']).encode('utf-8'))
+      store.atomic_write_bytes(out_path, str(res['svg']).encode('utf-8'), private_acl=True)
       res = {k: v for k, v in res.items() if k != 'svg'}
       res['written_to'] = str(out_path)
   return res
@@ -2271,6 +2271,74 @@ def _calendar_minute(raw, *, end=False):
   return int(raw[:2]) * 60 + int(raw[3:])
 
 
+def _screen_target(value):
+  return value if value in ('board', 'widget') else json.loads(value)
+
+
+def screen_commands(sub):
+  p = sub.add_parser('screen', help='discover controls or guide one Owner-approved Lyra window')
+  p.add_argument('action', choices=('discover', 'ask', 'look', 'run', 'stop', 'go', 'show', 'point', 'arrange',
+                                    'find', 'composer_read', 'composer_edit', 'widget_nav', 'draw', 'clear_mark', 'clear_all',
+                                    'window', 'key', 'question_draft'))
+  _add_handle_args(p)
+  p.add_argument('--op', help='operation to discover or run')
+  p.add_argument('--run-id', help='unique ID for this sequence in the current lease')
+  p.add_argument('--steps', type=json.loads, help='JSON array of up to 20 typed steps')
+  p.add_argument('--widget', type=json.loads, help='bound widget frame or navigation object')
+  p.add_argument('--verb')
+  p.add_argument('--rect', type=json.loads, help='normalized [x, y, width, height]')
+  p.add_argument('--key', help='one allowlisted key without modifiers')
+  p.add_argument('--message-id', type=int)
+  p.add_argument('--card-index', type=int)
+  p.add_argument('--selections', type=json.loads, help='JSON array of question_index and picks')
+  p.add_argument('--note', help='Additional Notes (or use --stdin)')
+  p.add_argument('--mark', type=json.loads, help='normalized vector object')
+  p.add_argument('--mark-id')
+  p.add_argument('--expected-rev', type=int)
+  p.add_argument('--reason', help='brief plain-text request to the Owner')
+  p.add_argument('--target', type=_screen_target, help='board/widget for key or typed JSON object for navigation')
+  for option in ('panel', 'state', 'surface', 'query'):
+    p.add_argument('--' + option)
+  p.add_argument('--conversation-id', type=int)
+  p.add_argument('--rev', type=int)
+  p.add_argument('--format', choices=('json', 'image', 'both'),
+                 help='for look: a picture of the window, alone or with the JSON (default json)')
+  p.add_argument('--no-chalk', dest='include_chalk', action='store_false', default=None,
+                 help='leave the chalk out of the picture')
+  p.add_argument('--out', type=Path, metavar='PATH', help='write the picture to this file, its bytes are never printed')
+  p.add_argument('--stdin', action='store_true',
+                 help='read additional JSON fields such as old_text and new_text from stdin')
+
+
+def screen_command(a):
+  body = {'action': a.action}
+  for field in ('op', 'reason', 'target', 'panel', 'state', 'surface', 'query', 'conversation_id', 'rev',
+                'run_id', 'steps', 'widget', 'mark', 'mark_id', 'expected_rev',
+                'verb', 'rect', 'key', 'message_id', 'card_index', 'selections', 'note', 'format', 'include_chalk'):
+    value = getattr(a, field)
+    if value is not None:
+      body[field] = value
+  if a.stdin:
+    fields = json.load(sys.stdin)
+    if not isinstance(fields, dict) or fields.keys() & body.keys():
+      raise ValueError('supply a JSON object without repeating command-line fields')
+    body.update(fields)
+  steps = body.get('steps')
+  look = steps[-1] if a.action == 'run' and isinstance(steps, list) and steps else body
+  picture = isinstance(look, dict) and look.get('format', 'json') != 'json'
+  # Ask for the file first: a picture counts against the limit even if nobody can keep it.
+  if picture != (a.out is not None):
+    raise ValueError('a picture needs --out PATH' if picture else '--out needs a look with --format image or both')
+  if picture and not a.out.absolute().parent.is_dir():
+    raise ValueError(f'no such folder: {a.out.parent}')
+  res = _client(_resolve(a.handle)).screen(body)
+  if isinstance(res.get('image'), dict):
+    image = dict(res['image'])
+    store.atomic_write_bytes(a.out, base64.b64decode(image.pop('data_base64')), private_acl=True)
+    res = dict(res, image=dict(image, written_to=str(a.out)))
+  out(res)
+
+
 def calendar_commands(sub):
   root = sub.add_parser('calendar', help='view and schedule events and errands (Senators and Consuls)')
   _add_handle_option(root, dest='parent_handle_opt')
@@ -2305,7 +2373,14 @@ def calendar_commands(sub):
     if op in ('create', 'update'):
       p.add_argument('--title', required=op == 'create')
       p.add_argument('--notes')
-      p.add_argument('--important', action=argparse.BooleanOptionalAction, default=None)
+      priority = p.add_mutually_exclusive_group()
+      priority.add_argument('--important', action=argparse.BooleanOptionalAction, default=None)
+      priority.add_argument('--importance', choices=('normal', 'important', 'critical'))
+      p.add_argument('--location', help='place or HTTP(S) URL, empty to clear')
+      due = p.add_mutually_exclusive_group()
+      due.add_argument('--due', metavar='HH:MM', help='errand deadline in the entry timezone')
+      due.add_argument('--due-minute', type=int, choices=range(1440), metavar='0..1439')
+      due.add_argument('--no-due', action='store_true', help='clear the errand deadline')
       parent = p.add_mutually_exclusive_group()
       parent.add_argument('--parent-id', type=int)
       parent.add_argument('--no-parent', action='store_true')
@@ -2338,7 +2413,12 @@ def _calendar_brief(result):
       if row.get('kind') == 'birthday':
         bits.append('(birthday)')
       if row.get('important'):
-        bits.append('(important)')
+        bits.append('(' + row.get('importance', 'important') + ')')
+      if row.get('due_minute') is not None:
+        m = row['due_minute']
+        bits.append(f'due {m // 60:02}:{m % 60:02}')
+      if row.get('location'):
+        bits.append(row['location'])
       if 'id' in row:
         bits.append(f"#{row['id']}")
       if 'version' in row:
@@ -2350,6 +2430,7 @@ def _calendar_brief(result):
     return ' '.join(bits)
   entries = [result['entry']] if 'entry' in result else result.get('entries', [])
   lines = [line(r) for r in entries]
+  lines.extend(f"{h['day_date']} {h['name']} ({h['type']})" for h in result.get('holidays', ()))
   lines.extend('Conflict: ' + line(r) for r in result.get('conflicts', ()))
   return '\n'.join(lines) or ('No conflicts.' if 'conflicts' in result else 'No entries.')
 
@@ -2361,10 +2442,15 @@ def calendar_command(a):
   elif a.action in ('get', 'history'):
     result = client.calendar_get(a.entry_id, history=a.action == 'history')
   else:
-    fields = ('kind', 'title', 'notes', 'important', 'parent_id', 'attachment_ids',
+    fields = ('kind', 'title', 'notes', 'important', 'importance', 'location', 'due_minute',
+              'parent_id', 'attachment_ids',
               'day_date', 'timezone', 'reason', 'expected_version',
               'source_conversation_id', 'source_message_id', 'source_task_id')
     payload = {k: getattr(a, k) for k in fields if getattr(a, k, None) is not None}
+    if getattr(a, 'due', None) is not None:
+      payload['due_minute'] = _calendar_minute(a.due)
+    elif getattr(a, 'no_due', False):
+      payload['due_minute'] = None
     if getattr(a, 'no_parent', False):
       payload['parent_id'] = None
     for key in ('start', 'end'):
@@ -3188,6 +3274,7 @@ def main(argv=None):
   ci.add_argument('tokens', nargs='*', metavar='[handle] [task_id]')
   _add_handle_option(ci)
 
+  screen_commands(sub)
   calendar_commands(sub)
   wakeup_commands(sub)
 
@@ -3368,6 +3455,8 @@ def main(argv=None):
         out(data)
       else:
         print(ci_summary(data, checks=a.checks))
+    elif a.cmd == 'screen':
+      screen_command(a)
     elif a.cmd == 'calendar':
       calendar_command(a)
     elif a.cmd == 'wakeup':

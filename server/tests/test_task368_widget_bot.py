@@ -116,7 +116,7 @@ class WidgetBotTests(_GuestFederationBase):
 
   # 1. Schema v51 -> v52 upgrade, backup round-trip, fail-closed downgrade_v51 & re-upgrade
   def test_schema_v52_upgrade_backup_and_downgrade(self):
-    self.assertEqual(SCHEMA_VERSION, 78)
+    self.assertEqual(SCHEMA_VERSION, 80)
     script = load_script('downgrade_v51')
     with tempfile.TemporaryDirectory() as tmp:
       d = Path(tmp)
@@ -126,8 +126,8 @@ class WidgetBotTests(_GuestFederationBase):
         pass
       as_v51(v51_db)
       with closing(Database(v51_db)) as upgraded:
-        self.assertEqual(upgraded._version(), 78)
-        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 78)
+        self.assertEqual(upgraded._version(), 80)
+        self.assertEqual(upgraded.one('PRAGMA user_version')[0], 80)
         self.assertEqual(upgraded.all('PRAGMA foreign_key_check'), [])
 
       # Populate all 4 v52 tables, a pending bot action, a waiting wake, bot chat, and bot audit.
@@ -175,6 +175,8 @@ class WidgetBotTests(_GuestFederationBase):
 
       # Step down v54 -> v53 -> v52 first before verifying v52 -> v51 downgrade.
       v61_exp = d / 'v61_export.json'
+      self.assertEqual(load_script('downgrade_v79').main([str(copy), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v78').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v77').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v76').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v75').main([str(copy), '--yes']), 0)
@@ -271,8 +273,8 @@ class WidgetBotTests(_GuestFederationBase):
       # Re-upgrade 51 -> 53 cleanly preserves retained attribution!
       for _ in range(2):
         with closing(Database(copy)) as reopened:
-          self.assertEqual(reopened._version(), 78)
-          self.assertEqual(reopened.one('PRAGMA user_version')[0], 78)
+          self.assertEqual(reopened._version(), 80)
+          self.assertEqual(reopened.one('PRAGMA user_version')[0], 80)
           self.assertEqual(reopened.all('PRAGMA foreign_key_check'), [])
           a_row = reopened.one(
             "SELECT actor_kind, bot_label FROM widget_state_audit WHERE message_id=? AND actor_kind='bot'",
@@ -947,6 +949,8 @@ class WidgetBotTests(_GuestFederationBase):
       backup.backup(self.settings.db_path, snap)
       backup.restore(snap, copy)
       v61_exp = Path(tmp) / 'v61_export.json'
+      self.assertEqual(load_script('downgrade_v79').main([str(copy), '--yes']), 0)
+      self.assertEqual(load_script('downgrade_v78').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v77').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v76').main([str(copy), '--yes']), 0)
       self.assertEqual(load_script('downgrade_v75').main([str(copy), '--yes']), 0)

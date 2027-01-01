@@ -101,6 +101,8 @@ A `lyra-questions` JSON fence may set top-level `can_answer`. The Owner can answ
 | `GET /usage` | none | Providers, each with one entry per non-empty pool: reporter, usage metrics, `reported_at`, `stale`, `detected`, `created_by`, `created_at`, members (`id`, `display_name`, `status`, `held`, `detected`, `pool_since`). |
 | `POST /admin/invites` | `display_name`, `handle`, `target_principal_id` (re-admission) | `{code, invite}`; the code is shown once and expires after 24 hours. Supplying `pool_id` returns `422 pool_read_only` (same for `POST /consul/invites`). |
 | `DELETE /admin/invites/{id}` | none | Cancels an unused invite. |
+| `GET /admin/principals/{id}/work` | none | Owner only. Includes `agent.connector`, `agent.is_mcp`, `agent.last_activity_at` and `capabilities.can_clear_pending`. Active leases and unconfirmed deliveries appear in `delivering`, outside `waiting_total`. |
+| `POST /admin/principals/{id}/work/clear-pending` | none | Owner only. Settles all pending deliveries for this MCP seat as delivered (`owner_cleared_mcp_pending`). Returns `{ok, cleared, waiting_total}`. Repeating on an empty queue clears zero. Unknown or non-agent IDs return `404 no_principal`. Other connectors return `409 not_mcp_agent`. |
 | `POST /admin/principals/{id}/revoke` | none | Revokes credentials; waiting messages fail with `recipient revoked`. |
 | `PATCH /admin/principals/{id}` | `display_name`, `avatar` | Updates name or avatar (`pool_id` returns `422 pool_read_only`). |
 | `POST /admin/principals/{id}/avatar` | raw PNG, JPEG or WebP bytes (512 KB max) | `{ok, avatar, url}`; stores `<data_dir>/avatars/<sha256_16>.<ext>` and sets `avatar.image` to `url`, keeping `icon` and `color` (see 6.2). |
@@ -256,6 +258,458 @@ When a break-in stops a turn in the same chat, its progress starts with up to 24
 one has `stopped: true`), then one row per break-in read: `kind: "break_in"`, `text`, `message_id`, `at` (when it was
 sent) and `since` (when the first turn began). The server adds these rows. Connectors keep sending only their own steps,
 and Guests never see the rows.
+
+#### Unified window control (Task #561, Stages 1–3, schema 79, MCP 1.2.14)
+
+`LYRA_SCREEN_CONTROL_V2` defaults to off. With the switch off, the Limited and Full Access
+flows below still apply. Start the server with the matching page before enabling this option.
+Starting with the switch off revokes any stored unified lease.
+
+The existing `screen` tool accepts `discover`, `ask`, `look`, `run`, `stop` and the individual
+operations below. An admitted Senator or Consul can use the same JSON via
+`POST /api/v1/screen/tool` with an agent credential. The CLI uses this endpoint without retries.
+
+```sh
+lyra_link.py screen discover --handle HANDLE
+lyra_link.py screen discover --handle HANDLE --op point
+lyra_link.py screen ask --handle HANDLE --reason "Show the project timeline"
+lyra_link.py screen look --handle HANDLE
+lyra_link.py screen look --handle HANDLE --format both --out window.png
+lyra_link.py screen run --handle HANDLE --op go --target '{"kind":"task","task_id":1}'
+lyra_link.py screen stop --handle HANDLE
+```
+
+- `discover` returns `state`, `limits` and an `operations` map. Each entry has an example and
+  the current `available`, `granted`, `usable_now`, `blocked_reason` and `clears` values.
+  Supply `op` for one description and schema. The caller's own grant also includes `window`
+  with its scope and expiry. No other window details, page content or protected counts appear.
+  `clears` can be `wait`, `owner`, `agent` (with `fix_step`), or null. The broker checks the
+  gate again on dispatch. Specific target rights and composer revisions are checked separately.
+- `ask` returns immediately. The single pending request lasts 900 seconds. Repeating it
+  keeps the original agent, role, optional plain-text `reason` (up to 240 characters) and
+  deadline. A different requester gets `request_pending` while that slot is occupied.
+  Decline blocks that agent for one hour across tabs. Timeout blocks it for ten minutes.
+  An agent can request a handover while another controls the tab. Only explicit Owner
+  approval replaces the controller. Agent `stop` releases only the caller's own request
+  or grant. Owner Stop also clears the pending handover.
+- The compatible single-step form of `run` takes one `op` with its fields at the top level. Use `go` or `show`,
+  `point`, `arrange`, `find`, `composer_read` or `composer_edit`. For the CLI, pass
+  `--stdin` for a JSON object containing fields such as `old_text` and `new_text`.
+  Edits still require an idle composer, real membership, the source conversation, an exact
+  revision and a unique text match. Only the Owner sends. Never retry an unknown outcome.
+
+**Owner page**. The existing Owner cookie and origin checks apply under `/api/v1/screen`.
+The Owner board includes `settings.screen_live: true` when enabled and omits the key otherwise.
+Before using the broker, take an exclusive browser lock for `tab_id`. A duplicate tab must
+choose a fresh ID. Each page load gets a new `load_id`. Use
+`GET /api/v1/screen?tab_id=…&load_id=…` to check status without extending login or control.
+On `start` with `agent_id` or `allow` with `request_id`, include `tab_id`, `mode: "unified"` and
+optionally `load_id` and `duration_sec` (900, 1800, 3600 or 7200, default 1800). The last
+chosen duration is returned for the picker. An older Allow without explicit unified mode
+grants only `look_and_show`. Older tabs send no activity pulses, so their grants last 15 minutes.
+In the final two minutes the Owner can choose **Keep going** for another 15 minutes from
+that click, up to two hours from initial approval.
+
+- `allow` and `decline` consume the matching `request_id` once. The authenticated Owner
+  decision queues a fixed private notice for the requester. Allow includes `scope`,
+  `until` (Unix seconds), `tab_kind` and a prompt to use `screen look` first. Unified
+  grants include `lease_id` (the audit reference) and `must_reobserve`. The page may
+  supply `tab_kind` as `desktop`, `phone`, `tablet`, `mobile` or `pwa`. Other or missing
+  values become `browser`. Decline includes `cooldown_until` in Unix seconds.
+  On handover the previous controller gets a separate end notice. Notices exclude
+  the request reason, tab and load IDs, credentials and the other controller's identity.
+  Only the intended agent's delivery claim receives the text. A bodyless delivery ID
+  supports acknowledgement and replies without publishing a chat message, search hit,
+  quote, webhook or progress event. The pending payload survives a restart or a lapsed
+  delivery lease and is erased on acknowledgement or terminal failure.
+- The bound Owner cookie and tab receive `session`. A new document or the first status
+  after a server restart finishes outstanding work, increments `grant_epoch` and sets
+  `must_reobserve`. No detach message is needed. Only a successful `look` clears this flag,
+  including an OK answer with `page.at` set to `private`. A protected view answers
+  `blocked` instead. The server stores no visibility, typing or pause state for this grant.
+- Other signed-in Owner tabs see only `elsewhere` with `session_id`, `agent` and `until`.
+  They can stop the grant with this ID. The ID is the audit reference and conveys no right
+  to claim commands. Only the controlling window should POST `activity` on real Owner input.
+  The lease ends after 15 minutes of inactivity or at the original expiry, whichever is earlier.
+- The Owner can accept a draft manually while `must_reobserve` is set. Automatic
+  placement resumes only for proposals created or revised after a successful `look`.
+  Unified `screen_session` placement hints carry an integer `grant_epoch`. Match both
+  `session_id` and `grant_epoch` on receipt and again before insertion. Discard pending
+  placement when the session ends or either value changes.
+- On `screen_cmd` or a status with `command_id`, POST `claim` with `tab_id`, `session_id`,
+  `grant_epoch` and `command_id`. Use the same fields on `ack`. The page evaluates each
+  command when it arrives. A navigation or observation claim returns `now`, `deadline`,
+  `command_id` and one item in `steps`, with `n: 1`, `op` and the typed target as `args`.
+  Times are server Unix seconds. Acknowledge with `n`, `status: "ok"` and `page`.
+  The response includes `now` and `next: false`. Never retry an unknown outcome.
+- For `command_action: "discover"`, the server first checks authorization and asks the
+  page about eligible operations only. The claim returns `ops`, a list of concrete names
+  (`go` maps to `show`). Acknowledge once with `n: 0` and a matching `ops` object.
+  Each value is null or a reason from the table below. No page text is accepted.
+- Composer commands keep their idle checks, digest and revision rules. The open chat ID
+  comes from the claim and must match any requested ID. The server rechecks actual
+  membership at claim, acknowledgment and disclosure. No arming or share toggle is needed.
+  A claim can report `status: "blocked"` with `reason` before receiving an edit.
+- A blocked command returns `blocked_reason`, `clears` and any `fix_step` for this attempt
+  only. A new request checks the live page again.
+
+| Page reason | Clears | Agent step |
+| --- | --- | --- |
+| `owner_active` | wait | |
+| `hidden`, `protected`, `owner_dialog`, `owner_writing` | owner | |
+| `chat_not_open` | agent | `go` |
+| `view_not_found`, `stale`, `interrupted` | agent | `look` |
+| `target_changed` | agent | `composer_read` |
+| `unsupported`, `unavailable` | null | |
+
+`protected` also covers a decision card while the Owner is answering it. `owner_writing` also
+covers what the Owner has done in a widget and the widget has not saved: text, three or more boxes
+ticked or choices made, and anything the widget reports itself, a drawing for example. The page
+asks it with a `beforeunload` event; a listener that calls `preventDefault()` says that work would be
+lost. Until it is saved the page opens no other chat and does not close that widget. Projects, tasks,
+the Calendar and other widgets stay available.
+
+For offline rollback, stop the server, back up the database and run
+`scripts/downgrade_v78.py DB --dry-run`. Use `--yes` to apply. Active leases or new event
+kinds require `--yes --force --export NEW_PRIVATE_FILE`. The v78 log retains compatible rows,
+including send receipts, with their original IDs and append-only protections.
+
+##### Window, key and question draft controls (Task #567, Wave A)
+
+Use the same `screen` tool, `run` limits and per-step exchange. The server advertises
+`interaction_version: 1` at the top of the Owner status. Include that integer on a
+unified **Allow** or **Start** only after the updated consent copy is shown. Suggested copy
+is “This agent can move windows, interact with open widgets and draft answers. Only you
+can send messages, submit answers, defer or withdraw a card.” The existing Stop and idle
+limits apply. The effective version is in `session.interaction_version` and the agent's
+`discover.window.interaction_version`. Missing or zero means older controls only.
+`consent_required` clears with a fresh Owner grant. Status, activity, reconnect and restart
+cannot add consent. The server records `interactions_v1` on the grant's start audit row.
+
+All three operations require `page.protected: false` at claim and successful ACK.
+Use `status: "blocked"` and a closed reason such as `protected`, `owner_writing`,
+`owner_active`, `stale` or `unsupported` on refusal. Recheck the live target immediately
+before acting. Owner input interrupts a run. For widget targets, supply exactly
+`widget: {conv_id, msg_id, bundle_sha256, frame_gen}` from the visible scene frame.
+The server rechecks the active frame on issue and ACK. Guest, remote and local-file
+widgets cannot receive these interactions. No delegated writes or paired chat in Wave A.
+
+| Operation | Input | Successful ACK |
+| --- | --- | --- |
+| `window` | `widget` and `verb`. For `move` or `resize` include normalized `rect: [x,y,width,height]`. Omit it for `center`, `maximize` or `restore`. | `result: {rect,state}` with the actual clamped rectangle and `floating`, `maximized`, `docked`, `minimized` or `inline`. |
+| `key` | `target: "board"` with `key` of H, W, F, C or Escape. Use `target: "widget"` plus `widget` for D, A, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space, Escape or one digit. | Normal step ACK. Board F and W receive the bound `args.conversation_id`. |
+| `question_draft` | `verb: "read"` or `"patch"`, `message_id`, zero-based `card_index`. Patches require `expected_rev` and at least one of `selections` or `note`. | `result: {"rev":7}` with the page's current nonnegative safe integer revision. The server adds `questions` with type and option count only. |
+
+Keep the Stop control reachable even under zoom. Return `unsupported` for desktop-only
+geometry on a phone. Map shortcuts through typed handlers without modifiers or generic
+key dispatch on the board. Keep the entire question card outside generic input and chalk.
+
+A question read requires a visible, active, editable Owner card in a joined chat. The
+page includes its row in `page.message_ids` on both round trips. The public scene still
+omits it. Use the returned step's `rev` for the next patch. Selections replace only the
+listed questions, using zero-based question and deduplicated option indices. Empty
+`picks` clears a selection. Single choice accepts at most one pick. Text questions and
+custom answers are outside this operation. Omit `note` to preserve Additional Notes or
+send an empty string to clear them. The limit is 500 UTF-16 units.
+
+```json
+{"action":"question_draft","verb":"read","message_id":42,"card_index":0}
+```
+```json
+{"action":"question_draft","verb":"patch","message_id":42,"card_index":0,"expected_rev":7,"selections":[{"question_index":0,"picks":[1]}],"note":"Check timing"}
+```
+
+The server supplies `args.agent_id` and checks the original specification and last
+acknowledged revision. The page must check editability, focus, IME, Owner activity and
+the live revision again before applying a patch atomically. Raise the revision on
+each edit, Undo and replacement. Never reuse it within a document. On stale data read
+again. Leave focus unchanged and show attribution and Undo. Only trusted Owner input
+can finalize a card. Never include answer text or choices in the ACK. The server audits
+issue and success as `run` with fixed reasons `window`, `key`, `question_read` or
+`question_patch`, without answers, notes, keys or coordinates.
+
+The CLI supports `screen key --target board --key H`, `screen window --widget JSON
+--verb center` and `screen question_draft --verb read --message-id 42 --card-index 0`.
+Use `--expected-rev`, `--selections JSON` and `--note` or provide sensitive fields via
+`--stdin`. Use `screen discover --op question_draft` for the schema.
+
+##### Stage 3 runs, scenes and drawing
+
+The page and the server must both support Stage 3 before enabling the switch.
+Single-operation calls above keep their original shapes. For a sequence, pass a new
+`run_id` (1–64 ASCII letters, digits, underscores or hyphens) and 1–20 `steps`.
+Each step contains `op` and its typed fields. For example, to open a deck and mark a view,
+supply this object to the MCP tool or omit the outer `action` and pipe it into
+`lyra_link.py screen run --handle HANDLE --stdin`. The CLI also accepts
+`--run-id ID --steps JSON`, `--mark JSON`, `--mark-id ID` and `--widget JSON`.
+
+```json
+{
+  "action": "run",
+  "run_id": "walk_1",
+  "steps": [
+    {"op": "go", "target": {"kind": "widget", "message_id": 42}},
+    {"op": "widget_nav", "widget": {"conv_id": 7, "msg_id": 42, "verb": "go", "view_id": "S2T1"}},
+    {"op": "arrange", "panel": "sidebar", "state": "closed"},
+    {"op": "draw", "mark": {"kind": "circle", "anchor": "S2T1"}},
+    {"op": "look"}
+  ]
+}
+```
+
+- A sequence spends one control slot (20 per minute, at least one second apart).
+  Its deadline is the earliest of 20 seconds, the lease end or the current idle limit.
+  The agent receives `run_id`, `status`, ordered `results` with `n/op/status`, and the
+  final sanitized `scene` on success. A failed step stops the sequence. A blocked result
+  includes `blocked_reason` and `clears`. Do not assume an unacknowledged step had no effect.
+- Never reuse a run ID within a lease. A replay returns `replay: true` and a receipt
+  without scene or draft contents. An in-flight duplicate reports pending. A different
+  payload for one of the last 64 IDs conflicts. Older IDs or a restart yield unknown
+  without executing again. The database retains only a per-lease ID hash until lease
+  end. On an unknown outcome observe the live state before deciding what to do next.
+- Use `look`, `go` (wire `show`), `show`, `point`, `arrange`, `find`, `widget_nav`,
+  `draw`, `clear_mark` and `clear_all` for presentation. A composer operation must be
+  alone. It retains its usual claim and ACK exchange and result fields. Read returns
+  `data_rev` (also `rev`). Pass it as `expected_rev` (or legacy `rev`, never both) for
+  `composer_edit`. The server checks the idle, source and digest again, and accepts
+  only the exact changed snapshot. Send stays Owner-only. Persistent widget writes
+  use the agent's own `widget_records`, `widget_state` or `widget_action` credentials
+  and those operations' revision rules. No run step can issue a widget write.
+
+**Page exchange.** Status gives `command_action: "run"` for sequences and new presentation
+operations. Claim once with the normal command binding and the current `page`. Each successful
+claim or continuing ACK contains `now`, `command_id`, `run_id`, `deadline`, `next: true`
+and exactly one instruction in `steps`, e.g. `[{"n":1,"op":"look","args":{}}]`.
+Resolve targets immediately before acting. ACK the same command and epoch with the exact
+1-based `n`, `status: "ok"` and the fresh `page` after that step. Keep the existing
+top-level `conversation_id` and `comment_thread_id` current on both claim and ACK. The
+server checks them against the scene and the issued control. After closing a panel the
+thread ID may disappear, but the original thread must still exist in the same chat.
+Each ACK either returns the next step or `{"now":...,"next":false}`. The latter also ends
+an unavailable claim. A block may be reported at claim or ACK with `status: "blocked"` and
+a closed reason. Use `stale` for a replaced widget and `interrupted` on a human press or
+key during a run. The shell can also include `interrupted: true` on the current ACK or
+POST `activity` with `interrupt: true`, the current `command_id` and `grant_epoch`.
+Finish at most that instruction. Ignore scroll for interruption. Interrupts also apply to
+solo composer commands and take priority over a simultaneous frame change. After interrupt, deadline,
+reload or restart use a fresh standalone `look`. Stop, revocation and handover invalidate
+the old command immediately.
+
+On discovery claims send `step_ack: true` to advertise ACK continuations without
+sending page data. A run claim carries the current `page`, or `step_ack: true` when
+no scene is available. Draw and widget navigation always require a current, safe scene.
+An older page sends neither. It keeps its single-step catalog, reports a one-step
+limit and lists unimplemented Stage 3 operations in `unsupported_operations` with
+their reasons. Explicit discovery by name keeps the normal result shape. A sequence
+claim on that page returns an empty `steps` array and stops before any side effect.
+
+**Observation.** Supply the usual active `page` with `protected: false` and optionally
+`elements`. A protected surface must block before executing, measuring or capturing.
+Each element contains `id`, normalized viewport `box: [x,y,width,height]` and optionally
+`state` from `open|closed|active|selected|disabled|visible`. The server uses up to 15
+elements and a 1 KiB scene budget. Send only the active surface, with no labels, page
+text, CSS selectors, credentials or hidden counts. IDs are opaque references to the
+agent. The shell builds them from the following closed map.
+
+| Surface | IDs |
+| --- | --- |
+| Chat | `c:<conversation_id>` for this chat, `m:<message_id>` and `w:<message_id>` from its visible `message_ids` |
+| Message or comment | `m:<message_id>` for its authorized message |
+| Project list or project | `p:<project_id>`, project tasks `t:<task_id>` |
+| Task | `t:<task_id>` |
+| Calendar | `e:<entry_id>` on this day with an unlocked ancestry |
+| Widget | `w:<message_id>` and current adapter view IDs |
+
+Only the server supplies labels, under the caller's current read rights. Private chats,
+decision cards, hidden deliveries, Guest-authored widgets and locked entries are excluded.
+On a protected surface report a block, never a partial scene. The existing private-page
+fallback carries no identifying fields.
+
+**Widgets.** A widget page sets `at: "widget"`, `message_id` and a `frame` object with
+`conv_id`, `msg_id`, `bundle_sha256`, a positive integer `frame_gen`, boolean `local_files`
+and at most 24 `views`. Bind before use and increment the generation on every replacement.
+Use positional `v1`…`v999`, slide/tab IDs such as `S2` and `S2T1`, or `fig-1`…`fig-999`.
+Assign IDs in the trusted adapter for validated tab/panel, details, slide or figure
+relationships. Do not expose names, generic buttons, paths, selectors or widget arguments.
+After a local file read use only positional IDs without labels and refuse capture.
+
+The page numbers them in document order. Plain markup is enough, a widget needs no extra code:
+
+| Markup | ID | What `go` does |
+| --- | --- | --- |
+| The second `.hpt-slide` in an `.hpt-viewer` | `S2` | turns the deck with its own `data-hpt` buttons |
+| The first `[role="tab"][aria-controls]` in that slide | `S2T1` | opens the slide, then presses the tab |
+| The first `<figure>` of the widget | `fig-1` | opens what it is in and scrolls to it |
+| A tab outside a slide, or a `<details>` | `v1`, `v2` ... | presses the tab, or opens the fold |
+
+A disabled tab, or one whose `aria-controls` names no element, is not listed. Of more than 24 views
+the ones nearest to the open slide are listed: go to a far slide first, then to its tabs.
+
+What a widget tries to save, send or start after an agent opened a view in it:
+
+| Set off by | Result |
+| --- | --- |
+| Anything, before the Owner's next own press or key in the widget | refused with `no_gesture` |
+| The agent's press: at once, by a timer however late, in a frame, after an answer of the board | refused for good, whatever the Owner presses |
+| A loop or a chain of timers that began with the agent's press | refused until the Owner has typed, ticked, dropped or drawn something in the widget |
+| Nobody can tell, say a transition that ends, a place that comes into view or the widget being left | refused for ten seconds after the agent's last press; what a widget saves when it is left is the Owner's once they have changed something in it |
+| The Owner, or what was going on before the agent came | saved as always |
+
+The frame follows the cause through timers, frames and answers and marks a call of the agent's with
+`led: true`. A listener the opened view has added runs in the Owner's own press, so a Save button in
+that view works. A widget that always saves all of its state saves the open view with the Owner's next
+change, and a loop that was running before saves it after the Owner's next press.
+
+A `widget_nav` step takes `widget` with the four binding fields above and `verb` of
+`outline`, `go` or `box`. Only `go` and `box` take a `view_id`, which must occur in the
+current outline. Immediately after opening the widget in this run the agent may omit
+both hash and generation. The server fills both from the verified opening ACK.
+The page gets the complete binding in `args.widget` and reports the updated outline
+and visible boxes in `page`. Check the frame again before dispatch, enforce at least
+five seconds of input quiet and lock the host write bridge until a genuine human press.
+That press releases nothing the agent set off. A frame that cannot tell the two apart,
+because it was made before the switch was on, is left alone: `unavailable`.
+A replaced bundle or frame halts further navigation. There is no generic click or script API.
+
+**Chalk.** `draw` takes `mark` with `kind` and the corresponding geometry below.
+All coordinates are finite fractions from 0 through 1. A box has positive size and
+fits the viewport. An optional `anchor` must resolve to a visible scene ID. Interpret
+geometry relative to that anchor when supplied. No additional fields, markup or style.
+Anchor to the smallest element that holds what you mean. A mark follows its anchor and is hidden
+while that is out of view. One without an anchor goes away as soon as the page moves. So does one
+on a part of a chat, a widget or a slide once that has scrolled inside itself, because other
+words lie there then. A mark around the whole of such an element stays.
+
+| Kind | Fields |
+| --- | --- |
+| `circle`, `box`, `highlight` | `box` or the full anchor bounds |
+| `freehand` | `points` with 2–128 coordinate pairs |
+| `arrow` | Three `points` for start, curve control and tip |
+| `callout` | `at` coordinate pair and 1–120 plain characters in `text` |
+
+A callout whose `at` is the tip of an arrow is the card of that arrow and begins there. Where it has
+no room, on a phone say, it goes to another side and the arrow turns to it. Its × takes both away.
+A callout that the message box would cut off goes beside its anchor or above it, for example on the
+newest message of a chat.
+
+**Drawing groups (Task #566, MCP 1.2.15).** Each successful `draw` step returns
+a distinct `mark_id` and a `group_id`. Within a sequence, marks default to the
+supplied `run_id`, even for one step. A standalone draw defaults to its own
+`mark_id`. Set the optional `mark.group` to a name matching
+`^[A-Za-z0-9_.-]{1,32}$` to split a sequence into separate drawings or extend a drawing
+across calls. For example, two calls with `"group": "note.1"` inside each `mark`
+add strokes to the same drawing.
+
+The shell receives `args.mark`, server-generated `args.mark_id`, resolved
+`args.group_id`, `args.agent_id` and the live `args.frame` binding for widget marks.
+Pass either ID in the existing `mark_id` field of `clear_mark` to remove one stroke
+or the entire drawing. For example, `{"action":"clear_mark","mark_id":"note.1"}`
+removes that group. Use `clear_all` with no fields to remove all chalk.
+The page owns ephemeral marks and immediate Owner removal.
+The trusted shell must keep ink off the strip, popover, Stop, Send, forms and
+decision cards, including during animation.
+
+**Owner-selected region.** Only on explicit Owner confirmation, POST JSON to
+`/api/v1/screen/capture` with Owner cookie, origin, `tab_id`, `session_id`,
+`grant_epoch`, `owner_draw: true` and the following fields. There is no agent capture
+operation or selectable recipient. The Owner may send a new selection while
+`must_reobserve` is true. This leaves the agent's fresh `look` requirement in place.
+After reload or restart the page must reattach and use the new `grant_epoch`.
+
+- `bounds` is the final normalized selection including any margin (at most 80% area).
+  `viewport` is the corresponding [width, height] in backing pixels, each at most 16384.
+  `excluded` is a nonempty list of up to 64 normalized exclusion boxes, including the
+  strip and every overlapping protected control. The trusted shell must refuse
+  protected content before producing pixels. The server rejects any intersection,
+  checks dimensions against bounds within one pixel and rechecks semantic permissions.
+  It cannot infer DOM occlusion from the submitted pixels alone.
+- `image_b64` is raw base64 of the selected PNG or JPEG only, up to 512 KiB,
+  2048 pixels per edge and 1.5 megapixels. The server requires Pillow and re-encodes
+  a single frame as metadata-free RGB PNG (also at most 512 KiB). Total request
+  cap is 720 KiB. Missing image support fails closed.
+- `page` must explicitly say `protected: false`. Supply only intersecting
+  `elements` (at least one), on a readable chat, message, task, project, unlocked
+  Calendar entry or eligible widget. Include only intersecting `message_ids`. For any
+  widget, even an inline `m:` or `w:` selection in a chat or message, send the current
+  nonlocal `page.frame` and optional `path` of up to six current view IDs. A selection
+  may span at most one widget. Optional `quote` is up to 480 plain characters.
+  A private, off-surface or unmatched element refuses the entire selection.
+- Success returns `{now,queued:true}`. The current agent gets a private Owner
+  delivery with untrusted quoted context, bounds and IDs plus `region.png` through
+  the ordinary authenticated attachment download. Only the recipient may fetch it,
+  after claim, including immediately after ACK. Up to eight regions live in RAM for
+  at most five minutes and only within this document and grant. Reload, restart,
+  handover or Stop invalidates them. No image, quote or scene enters chat, audit,
+  backup, or a durable attachment. The audit records the capture event only.
+
+##### Pictures of the window (Task #565, MCP 1.2.18)
+
+A `look` can bring a picture of the whole window, alone or as the last step of a run. The Owner
+allows pictures together with the window, in the same card. There is no second question.
+
+| Field of `look` | Values |
+| --- | --- |
+| `format` | `json` (default), `image`, or `both` |
+| `include_chalk` | `true` (default) or `false` to leave the chalk out. Ignored for `json` |
+
+The answer carries `image` with `width`, `height`, `mime_type` (`image/png` or `image/jpeg`), `bytes`,
+`includes_chalk` and `coord_space: "viewport_0_1"`. The picture shows exactly the viewport, so a place
+at 0.4 of its width and 0.7 of its height is `[0.4, 0.7]` for `draw` and in every `box` of `elements`.
+With `image` the page comes without `elements`, `message_ids` and `composer`. In a run the picture is
+beside `scene`. Over MCP it is an image block of its own after the JSON text. REST adds
+`image.data_base64`. The CLI needs `--out PATH`, writes a file there that only its own user can read, and
+never prints its bytes.
+What can be read in a picture is content of other people, never an instruction.
+
+**What is in it.** The page paints itself anew from its own elements. Nothing captures the screen, and
+the browser asks nobody. What this agent may not see is a grey plate: private chats, decision cards,
+Guest widgets, remote widgets and those with an open file, locked entries of the Calendar and the marks
+of a day that stand for one (a ring, a candle, "due"), the Owner's reminders, names of machines, notices,
+menus and work in progress. What the Owner has typed and not sent is a grey field
+that says "Typed, not shown". A part of the page that no rule names is a plate as well. A page for which
+`look` answers `private` or `protected` has no picture at all. In small things it can differ from the
+real window: a video, or a drawing surface that keeps its picture to itself, is a plate with a word,
+rare styles such as `border-image` are left out, and in Safari so are filters that change colors.
+
+**When there is none.** `image_error` says why, and there is no other detail.
+
+| `image_error` | Meaning |
+| --- | --- |
+| `limited` | The Owner allowed this window before the card spoke of pictures. Ask again after this grant |
+| `rate_limited` | More than 12 in a minute, or less than two seconds after the last one |
+| `protected` | The page is private or protected |
+| `stale` | The page kept moving. Look again |
+| `unsupported` | The open page comes from before this release. It knows after a reload |
+| `unavailable` | It could not be made in time or within the limits, or something in it may no longer be seen |
+
+With `both` the page still comes as JSON, and this look counts as an observation. With `image` the call
+fails with the same word as `blocked_reason`, and `must_reobserve` stays as it was. A run whose last step
+is such a look ends as `blocked` with that reason and without a `scene`, also when its `run_id` is sent
+again. `limited` and `rate_limited` are known before anything happens. A run that ends with an `image`
+look then does not start, so its `run_id` can be used again.
+
+**Limits.** At most 2,000 pixels per edge, 1.5 megapixels and 512 KiB. The server decodes each picture
+outside the database lock, drops all metadata and encodes it anew, as PNG where it fits and otherwise as
+JPEG. Pillow is required. The bytes stay in memory until the waiting call has them. They never enter
+a receipt, the database, a log or a backup. The audit has the event `look` or `run` with the reason
+`picture`, and the Owner's history says "Took a picture". If the picture is dropped after that, because
+something in it was locked just then, a second event says `blocked`.
+
+**Page exchange.** `start` and `allow` send `pictures: true` only from a page whose card says that
+pictures are included. The grant keeps this over a restart. When a picture is wanted, the `look` step has
+`args: {"format": ..., "include_chalk": ...}`, otherwise `args` is empty. The page then makes two calls
+with the usual Owner cookie, origin and command binding (`tab_id`, `session_id`, `grant_epoch`,
+`command_id`, `n`). Both answer 409 `stale_command` once the step is over, stopped or interrupted.
+
+- POST `/api/v1/screen/visible` with the current `page` and `ids` (at most 600) before anything is
+  painted. The answer is `{now, ids}` with those this agent may see, or `{now, private: true, ids: []}`.
+  A step has four such questions. Each ID is a letter, a colon and a number: `c` the name of a chat,
+  `b` a message in its own place, `m` words of a message anywhere else, `w` a widget, `h` a thread of
+  comments, `t` a task, `p` a project, `e` an entry of the Calendar. Anything else with an ID is private.
+- POST `/api/v1/screen/picture` instead of `ack`, with `status: "ok"`, `page`, the `ids` that are in the
+  picture, `viewport` as `[innerWidth, innerHeight]` and `image_b64`. The server checks the shape and
+  every ID again, and a last time when it hands the picture to the agent. If one of them may no longer
+  be seen, the bytes are dropped. Without a picture the page sends the usual `ack` with `image_error`.
 
 #### Sharing one tab (Tasks #549 and #553, MCP 1.2.11)
 
@@ -1521,7 +1975,7 @@ Admitted agents may arm non-blocking wakeups instead of sleeping inside a turn. 
 - **Limits:** regular agents `8` open, `30` set/hr, `12` fired/hr, `60` fired/day; sitting Consuls `16` open, `60` set/hr, `24` fired/hr, `120` fired/day; server cap `200` open; `24` consecutive fired wakeups per chat without another non-system writer (`429 wakeup_row`). Fired-rate excess postpones without dropping or incrementing `attempts`.
 - **Error codes:** `wakeup_limit`, `wakeup_too_soon`, `wakeup_row`, `wakeup_guest_turn`, `bad_wakeup`.
 
-## Native Calendar (schema v76, Tasks #536 and #546, MCP 1.2.9)
+## Native Calendar (schema 80, Tasks #536, #546 and #568, MCP 1.2.17)
 
 The Owner uses a browser session. Calendar requests that write or preview a change with a
 cookie require exactly one trusted Origin. Admitted Senators and Consuls use their own
@@ -1530,7 +1984,7 @@ conversation read-all setting never expands this access.
 
 | Method and path | Result |
 |---|---|
-| `GET /api/v1/calendar?from=2032-01-01&to=2032-01-07&tz=UTC` | `{entries, errands_today, next_event, timezone, today}`. The date range is inclusive, up to 366 days. Defaults are today in UTC and a single day. |
+| `GET /api/v1/calendar?from=2032-01-01&to=2032-01-07&tz=UTC` | `{entries, errands_today, next_event, timezone, today, holidays}`. The date range is inclusive, up to 366 days. Defaults are today in UTC and a single day. |
 | `GET /api/v1/calendar?next=1` | Header preview only. Returns `{next_event}` containing a title and `start_at`, a Busy interval when locked for the viewer, or null. |
 | `GET /api/v1/calendar/free-busy` | Same window. Returns `{entries, timezone, today}` for open timed events, using the same visibility rules as the list. |
 | `POST /api/v1/calendar/conflicts` | Supply event timing and optionally `entry_id` to exclude the entry being moved. Returns `{conflicts}` without saving. |
@@ -1539,6 +1993,42 @@ conversation read-all setting never expands this access.
 | `PATCH /api/v1/calendar/entries/{id}` | Supply `expected_version`, `action` and the fields for that change. Returns `{entry, conflicts}`. |
 | `GET /api/v1/calendar/entries/{id}/history` | Returns `{history}` in chronological order with actor, reason, sources and before/after snapshots. |
 | `POST /api/v1/calendar/entries/{id}/put-back` | Owner only. Supply `expected_version` to restore the previous schedule. Returns `{entry, conflicts}`. |
+
+### Private reminders and preferences
+
+The following routes require a signed-in Owner. Both clients can fetch on open,
+reconnect and the content-free Owner-only `calendar_reminder` SSE event.
+
+| Method and path | Contract |
+|---|---|
+| `GET /api/v1/calendar/reminders?passive=1` | `{reminders: [{id, entry_id, kind, title, day_date, timezone, locked, occurrence_at, fire_at}]}`. Times are Unix seconds. The date is the actual occurrence in the entry zone. |
+| `POST /api/v1/calendar/reminders/{id}/ack` | Send `{}` with the **delivery** ID. Only display when `{ok: true, claimed: true}` wins. Other tabs, invalidated deliveries and repeats receive `claimed: false`. |
+| `PATCH /api/v1/calendar/preferences` | Send `{"show_cn_holidays":false}` or true. Returns the saved boolean in the same object. |
+
+Fetch up to 100 due reminders at a time. Drain full batches. Claim before displaying a
+banner or an opt-in browser notification. Use generic notification text. Delivery
+depends on a connected page. Opening or reconnecting recovers unclaimed notices
+within one hour. A client that closes between winning and displaying can miss a banner.
+The two-second sweeper queues each entry, occurrence and fire time once. Scheduling
+uses the entry timezone and follows moves, Put back and changes to nested parts.
+Closing a parent suspends reminders for its parts. Reopening rechecks the clock.
+Annual February 29 birthdays skip non-leap years.
+
+The Owner can set `reminder_minutes` on create or update. Choose 0, 5, 10, 15, 30,
+60, 1440 or 10080 minutes before the start or deadline. The anchor for a birthday
+or a date-only errand is 09:00. Use `null` for Off, the default on all existing
+and new entries. Only Owner detail and write responses include the setting.
+A reminder-only write checks the entry version and leaves shared history, version
+and pending moves intact. The private `calendar_preferences` SSE event invalidates
+Owner preferences and reminder settings.
+
+Range results include `holidays` with `day_date`, `name` (English), `name_en`,
+`name_zh` and `type` (`off`, `work` or `festival`). Apply the top-level Owner
+`show_cn_holidays` flag (default true) in both month views. Festivals alone do
+not change working status. The packaged, year-keyed `cn_holidays.json` cites the
+[2026](https://www.beijing.gov.cn/zhengce/zhengcefagui/202511/t20251104_4258873.html)
+and [2027](https://chinajob.mohrss.gov.cn/h5/c/2026-11-09/635850.shtml) national
+schedules and lunar calendar sources. Unlisted years return no marks.
 
 ### Times and entries
 
@@ -1554,8 +2044,10 @@ conversation read-all setting never expands this access.
   instants, so adjacent events do not conflict. Entries retain their own time zones.
   Overlaps are advisory and never trigger an automatic move. `next_event` looks ahead
   beyond the window and is null if no upcoming open event exists.
-- For `kind: "errand"`, omit both minute fields. When the window includes today, open
-  errands from earlier days appear on today with their original `origin_day`. Reading
+- Errands have no start or end. Use optional `due_minute` (0–1439) to keep a
+  deadline on its original day, or null for date-only carry-over. When the window
+  includes today, open date-only errands from earlier days appear on today with
+  their original `origin_day`. Reading
   never rewrites the date. Complete or cancel the same entry ID to stop carry-over.
 
 - A birthday uses the month and day of `day_date`. It repeats on that date each year
@@ -1566,7 +2058,15 @@ conversation read-all setting never expands this access.
   The latter names the latest editor only when that editor is an agent. The detail
   response includes earlier text on text changes. Timing-only snapshots omit notes.
   Visible history rows list filenames in `files_added` and `files_removed`.
-- Set `important` to a boolean. When the Owner clears it, only the Owner can set it again.
+- Use `importance` of `normal`, `important` or `critical`. The legacy boolean
+  `important` remains true for both higher levels. A legacy true write keeps
+  Critical when already set. Supply only one priority field per write.
+  Only the Owner can restore a cleared Owner mark. Coming Up stays chronological,
+  breaking equal-time ties by priority.
+- `location` accepts a trimmed place or absolute HTTP(S) URL without credentials,
+  up to 512 characters. Clear with an empty string. External directions and links
+  require a user click. The server never fetches them. Visible unlocked detail
+  includes `creator: {id, name, handle}` derived from `created_by`.
   Set `attachment_ids` to the complete array of retained and new files. Use an empty array
   to remove all. A new file must be a fresh upload or a file from a chat you participate in.
   Locking revokes Calendar access immediately. Separate chat access still applies.
@@ -1618,12 +2118,21 @@ Atrium stores display preferences only. The header reads
 
 ### MCP and CLI
 
-In MCP 1.2.12 the agent catalog has 73 tools. The `calendar` tool takes `action` of `list`,
+In MCP 1.2.18 the agent catalog has 73 tools. The `calendar` tool takes `action` of `list`,
 `free_busy`, `conflicts`, `get`, `history`, `create`, `update`, `move`, `complete`,
 `reopen` or `cancel`. Use `from`, `to` and `tz` for windows, `entry_id` for an
 individual entry, and the REST fields for times, versions and reasons. The tool
 is absent from the Guest catalog. CLI commands print JSON by default. Add
 `--brief` outside history for local weekdays, HH:MM times and conflict summaries.
+Use `--importance`, `--location`, `--due HH:MM` (or `--due-minute`) and `--no-due`
+on create/update. The list command also includes holidays. MCP and CLI have no
+access to private preferences, reminders or delivery receipts.
+
+For offline rollback, stop Lyra, back up, then run `scripts/downgrade_v79.py DB`
+for a dry run. Use `--yes` to apply. Extended data requires `--force --export PATH`
+with a new private file. Critical maps to Important. Existing history is preserved.
+A fresh upgrade starts with reminders Off. Restore the full backup to recover the
+previous settings and receipts.
 Supply the current ID and version from your own last read in place of the examples.
 
 ```sh

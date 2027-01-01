@@ -835,10 +835,6 @@
     return keys.map(function (id) { return byId[id]; });
   }
 
-  function loadedIds(msgs) {
-    return (msgs || []).map(idOf).filter(function (id) { return id != null; });
-  }
-
   // At the live tail: re-read the last `keep` loaded messages (receipts, progress and deliveries
   // change there) plus everything newer, without touching older pages the reader loaded.
   function tailQuery(msgs, opts) {

@@ -20,7 +20,7 @@ from lyra_server import backup  # noqa: E402
 from lyra_server import db as lyra_db  # noqa: E402
 from lyra_server import widget_shares  # noqa: E402
 from lyra_server.db import Database, SCHEMA_VERSION  # noqa: E402
-from schema_fixtures import as_v77  # noqa: E402
+from schema_fixtures import as_v77, as_v78  # noqa: E402
 from test_billing import load_script  # noqa: E402
 from test_server import Client, ServerCase  # noqa: E402
 from test_task365_guest_matrix import PASSWORD as GUEST_PASSWORD, TRUSTED_HOME, _signup_grants  # noqa: E402
@@ -791,7 +791,7 @@ class WidgetShareGcAndLifecycleTests(_ShareBase):
 
 class WidgetShareMigrationBackupDowngradeTests(_ShareBase):
   def test_schema_v78_backup_restore_and_downgrade_v77(self):
-    self.assertEqual(SCHEMA_VERSION, 78)
+    self.assertEqual(SCHEMA_VERSION, 80)
     self.assertIn('widget_shares', backup.TABLES)
     self.assertIn('widget_share_media', backup.TABLES)
     secret = self.app.db.one("SELECT value FROM meta WHERE key='widget_share_secret'")[0]
@@ -822,6 +822,7 @@ class WidgetShareMigrationBackupDowngradeTests(_ShareBase):
       self.assertEqual(r_res['rows']['widget_shares'], 1)
       self.assertEqual(r_res['rows']['widget_share_media'], 1)
 
+      as_v78(restored)
       # Inject a legacy dangling task_history row (must be tolerated by downgrade_v77 and _migrate_v78!).
       with closing(sqlite3.connect(restored)) as c, c:
         c.execute('PRAGMA foreign_keys=OFF')
@@ -914,8 +915,8 @@ class WidgetShareMigrationBackupDowngradeTests(_ShareBase):
 
       for _ in range(2):
         with closing(Database(restored)) as upgraded:
-          self.assertEqual(upgraded._version(), 78)
-          self.assertEqual(upgraded.one('PRAGMA user_version')[0], 78)
+          self.assertEqual(upgraded._version(), 80)
+          self.assertEqual(upgraded.one('PRAGMA user_version')[0], 80)
           self.assertEqual(len(upgraded.one("SELECT value FROM meta WHERE key='widget_share_secret'")[0]), 64)
           self.assertEqual(upgraded.one('SELECT COUNT(*) FROM widget_shares')[0], 0)
           self.assertEqual(upgraded.one('SELECT COUNT(*) FROM widget_share_media')[0], 0)
@@ -926,12 +927,12 @@ class WidgetShareMigrationBackupDowngradeTests(_ShareBase):
       # 7. Clean v78 empty fixture roundtrip via schema_fixtures.as_v77.
       empty_db = d / 'empty.sqlite'
       with closing(Database(empty_db)) as fresh:
-        self.assertEqual(fresh._version(), 78)
+        self.assertEqual(fresh._version(), 80)
       as_v77(empty_db)
       with closing(sqlite3.connect(empty_db)) as c:
         self.assertEqual(c.execute('PRAGMA user_version').fetchone()[0], 77)
       with closing(Database(empty_db)) as fresh2:
-        self.assertEqual(fresh2._version(), 78)
+        self.assertEqual(fresh2._version(), 80)
 
       # 8. Missing meta.widget_share_secret on v78 startup regenerates cleanly.
       with closing(sqlite3.connect(empty_db)) as c, c:

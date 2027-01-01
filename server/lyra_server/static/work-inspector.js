@@ -63,10 +63,16 @@
     return sender.display_name || (sender.handle ? '@' + sender.handle : 'Agent');
   }
 
+  function isMcpAgent(agent) {
+    return !!(agent && (agent.is_mcp === true || agent.connector === 'mcp' || agent.effective_status === 'on-demand'));
+  }
+
   function eventInvolvesAgent(type, d, agentId) {
     if (!d || typeof d !== 'object') return false;
     var aid = Number(agentId);
-    if (type === 'presence' || type === 'principal') return Number(d.id) === aid;
+    if (type === 'presence' || type === 'principal' || type === 'agent') {
+      return Number(d.id != null ? d.id : d.principal_id) === aid;
+    }
     if (type === 'queue_reordered') {
       return Number(d.principal_id) === aid || Number(d.recipient_id) === aid || Number(d.id) === aid;
     }
@@ -273,12 +279,29 @@
       headTitle.textContent = agent.display_name || agent.handle || 'Agent';
       clear(headStatus);
       if (deps.renderStatusPill) headStatus.appendChild(deps.renderStatusPill(agent));
+      if (closeBtn) {
+        closeBtn.setAttribute('aria-label', isMcpAgent(agent) ? 'Close pending queue' : 'Close work and queue');
+      }
     }
 
     function renderNowEmpty(data) {
       var agent = data.agent || {};
       var eff = agent.effective_status || 'offline';
       var box = el(doc, 'div', 'wi-empty');
+      if (isMcpAgent(agent)) {
+        box.appendChild(doc.createTextNode('On-demand · '));
+        var lastAt = typeof agent.last_activity_at === 'number' && isFinite(agent.last_activity_at)
+          ? agent.last_activity_at : null;
+        if (lastAt != null) {
+          box.appendChild(doc.createTextNode('last call '));
+          var callAge = el(doc, 'span', 'wi-last-age', longAge(lastAt, serverNow()));
+          callAge.setAttribute('data-at', String(lastAt));
+          box.appendChild(callAge);
+        } else {
+          box.appendChild(doc.createTextNode('no calls yet'));
+        }
+        return box;
+      }
       if (WORKING_STATUSES[eff]) {
         box.textContent = 'Working outside a board message';
         return box;
@@ -423,17 +446,22 @@
       if (!sec) {
         sec = el(doc, 'section', 'wi-section wi-now');
         sec.setAttribute('aria-label', 'Now');
-        sec.appendChild(el(doc, 'h3', 'wi-section-title', 'Now'));
+        s.nowTitle = el(doc, 'h3', 'wi-section-title', 'Now');
+        sec.appendChild(s.nowTitle);
         s.nowContent = el(doc, 'div', 'wi-now-content');
         sec.appendChild(s.nowContent);
         s.nowSection = sec;
       }
       var eff = data.agent ? data.agent.effective_status : 'offline';
+      var mcp = isMcpAgent(data.agent);
       var nowWork = data.now;
       var extWork = !nowWork && (data.external_work || (WORKING_STATUSES[eff] ? {
         kind: 'unknown_external', summary: 'Working outside a board message', bullets: [],
         started_at: null, telemetry_available: false, telemetry: null,
       } : null));
+      var headingText = mcp && !nowWork && !extWork ? 'Status' : 'Now';
+      sec.setAttribute('aria-label', headingText);
+      if (s.nowTitle) s.nowTitle.textContent = headingText;
 
       if (!nowWork && !extWork) {
         freezeNowPopovers(s);
@@ -631,6 +659,62 @@
       }
     }
 
+    function syncClearBtn(s) {
+      if (!s || !s.clearBtn) return;
+      var data = s.data || {};
+      var caps = data.capabilities || {};
+      var total = typeof data.waiting_total === 'number'
+        ? data.waiting_total
+        : (Array.isArray(data.waiting) ? data.waiting.length : 0);
+      var show = !!(caps.can_clear_pending && !(deps.isGuest && deps.isGuest()));
+      s.clearBtn.hidden = !show;
+      s.clearBtn.disabled = !show || total === 0 || !!s.clearing;
+      s.clearBtn.textContent = s.clearing ? 'Clearing…' : 'Clear all';
+      if (s.clearing) s.clearBtn.setAttribute('aria-busy', 'true');
+      else s.clearBtn.removeAttribute('aria-busy');
+    }
+
+    function clearPending(s) {
+      if (state !== s || !dialog.open || s.clearing) return;
+      var data = s.data || {};
+      var caps = data.capabilities || {};
+      var total = typeof data.waiting_total === 'number'
+        ? data.waiting_total
+        : (Array.isArray(data.waiting) ? data.waiting.length : 0);
+      if (!caps.can_clear_pending || total <= 0) return;
+      s.clearing = true;
+      if (s.clearErrorEl) {
+        s.clearErrorEl.textContent = '';
+        s.clearErrorEl.hidden = true;
+      }
+      syncClearBtn(s);
+      deps.api('POST', '/api/v1/admin/principals/' + s.agentId + '/work/clear-pending', {})
+        .then(function (res) {
+          var hidden = deps.isHidden && deps.isHidden();
+          if (!hidden && deps.onPendingCleared) deps.onPendingCleared(s.agentId, res);
+          if (state !== s) return;
+          s.clearing = false;
+          var cleared = res && typeof res.cleared === 'number' ? res.cleared : 0;
+          if (liveSr) {
+            liveSr.textContent = cleared > 0
+              ? ('Cleared ' + cleared + (cleared === 1 ? ' pending message.' : ' pending messages.'))
+              : 'No pending messages to clear.';
+          }
+          if (dialog.open) fetchSnapshot(s);
+          else syncClearBtn(s);
+        })
+        .catch(function (err) {
+          if (state !== s) return;
+          s.clearing = false;
+          syncClearBtn(s);
+          if (s.clearErrorEl) {
+            s.clearErrorEl.textContent = (err && err.message) || 'Could not clear pending messages.';
+            s.clearErrorEl.hidden = false;
+          }
+          if (liveSr) liveSr.textContent = 'Could not clear pending messages.';
+        });
+    }
+
     function renderQueueSection(s, data) {
       if (!s.queueSection) {
         var sec = el(doc, 'section', 'wi-section wi-queue');
@@ -638,9 +722,20 @@
         var head = el(doc, 'div', 'wi-queue-head');
         s.queueTitle = el(doc, 'h3', 'wi-section-title', 'Waiting (0)');
         s.queueCaption = el(doc, 'span', 'wi-queue-caption muted', 'next first');
+        s.clearBtn = el(doc, 'button', 'ghost ctl-face wi-clear-btn', 'Clear all');
+        s.clearBtn.type = 'button';
+        s.clearBtn.hidden = true;
+        s.clearBtn.disabled = true;
+        s.clearBtn.setAttribute('data-act', 'clear-pending');
+        s.clearBtn.addEventListener('click', function () { clearPending(s); });
         head.appendChild(s.queueTitle);
         head.appendChild(s.queueCaption);
+        head.appendChild(s.clearBtn);
         sec.appendChild(head);
+        s.clearErrorEl = el(doc, 'p', 'wi-error wi-clear-error');
+        s.clearErrorEl.setAttribute('role', 'alert');
+        s.clearErrorEl.hidden = true;
+        sec.appendChild(s.clearErrorEl);
         s.nextBatchEl = el(doc, 'div', 'wi-next-batch');
         s.nextBatchEl.hidden = true;
         sec.appendChild(s.nextBatchEl);
@@ -655,13 +750,21 @@
         s.queueSection = sec;
         s.rowMap = new Map();
       }
+      var mcp = isMcpAgent(data && data.agent);
       var delivering = Array.isArray(data.delivering) ? data.delivering : [];
       var waiting = Array.isArray(data.waiting) ? data.waiting : [];
       var total = typeof data.waiting_total === 'number' ? data.waiting_total : waiting.length;
       var caps = data.capabilities || {};
       var nowSec = serverNow();
 
-      s.queueTitle.textContent = 'Waiting (' + total + ')';
+      s.queueSection.setAttribute('aria-label', mcp ? 'Pending queue' : 'Waiting queue');
+      s.queueTitle.textContent = (mcp ? 'Pending (' : 'Waiting (') + total + ')';
+      if (s.queueCaption) s.queueCaption.hidden = mcp;
+      if (total === 0 && s.clearErrorEl) {
+        s.clearErrorEl.textContent = '';
+        s.clearErrorEl.hidden = true;
+      }
+      syncClearBtn(s);
 
       if (s.nextBatchEl) {
         clear(s.nextBatchEl);
@@ -705,7 +808,7 @@
       if (!pageItems.length) {
         s.rowMap.clear();
         clear(s.queueList);
-        s.queueList.appendChild(el(doc, 'div', 'wi-empty', 'No messages waiting'));
+        s.queueList.appendChild(el(doc, 'div', 'wi-empty', mcp ? 'No pending messages' : 'No messages waiting'));
       } else {
         var keepKeys = new Set();
         var orderedNodes = [];
@@ -746,7 +849,7 @@
             pages: paged.pages,
             total: combined.length,
             pageSize: per,
-            label: 'Waiting queue pages',
+            label: mcp ? 'Pending queue pages' : 'Waiting queue pages',
             compact: true,
             fallback: fallbackEl,
             onPage: function (nextPage, dir) {
@@ -762,7 +865,7 @@
       }
 
       if (total > waiting.length) {
-        s.queueMore.textContent = 'Showing first ' + waiting.length + ' of ' + total + ' waiting messages';
+        s.queueMore.textContent = 'Showing first ' + waiting.length + ' of ' + total + (mcp ? ' pending messages' : ' waiting messages');
         s.queueMore.hidden = false;
       } else {
         s.queueMore.textContent = '';
@@ -821,12 +924,15 @@
           }
           if (!s.data) {
             if (!s.errorEl) {
-              s.errorEl = el(doc, 'p', 'wi-error', 'Could not load work and queue.');
+              s.errorEl = el(doc, 'p', 'wi-error',
+                s.initialMcp ? 'Could not load pending queue.' : 'Could not load work and queue.');
               s.errorEl.setAttribute('role', 'alert');
               bodyEl.appendChild(s.errorEl);
             }
           } else if (liveSr) {
-            liveSr.textContent = 'Could not refresh work and queue.';
+            liveSr.textContent = isMcpAgent(s.data.agent)
+              ? 'Could not refresh pending queue.'
+              : 'Could not refresh work and queue.';
           }
         });
     }
@@ -853,10 +959,14 @@
       if (liveSr) liveSr.textContent = '';
 
       var cached = deps.getAgent ? deps.getAgent(aid) : null;
+      var cachedPresence = cached && cached.presence ? cached.presence : null;
+      var cachedMcp = isMcpAgent(cachedPresence);
       var s = {
         agentId: aid,
         trigger: trigger || null,
         navigating: false,
+        initialMcp: cachedMcp,
+        clearing: false,
         seq: 0,
         abort: null,
         debounceTimer: null,
@@ -874,16 +984,19 @@
         extCardEl: null,
         liveEl: null,
         nowSection: null,
+        nowTitle: null,
         nowContent: null,
         holdEl: null,
         queueSection: null,
         queueTitle: null,
         queueCaption: null,
+        clearBtn: null,
+        clearErrorEl: null,
         nextBatchEl: null,
         queueList: null,
         queueMore: null,
         rowMap: null,
-        loadingEl: el(doc, 'p', 'wi-loading muted', 'Loading work and queue…'),
+        loadingEl: el(doc, 'p', 'wi-loading muted', cachedMcp ? 'Loading pending queue…' : 'Loading work and queue…'),
         errorEl: null,
       };
       state = s;
@@ -894,13 +1007,17 @@
           handle: cached.handle,
           display_name: cached.display_name,
           avatar: cached.avatar,
-          effective_status: cached.presence ? cached.presence.effective_status : 'offline',
-          online: cached.presence ? !!cached.presence.online : false,
+          effective_status: cachedPresence ? cachedPresence.effective_status : 'offline',
+          online: cachedPresence ? !!cachedPresence.online : false,
+          connector: cachedPresence ? cachedPresence.connector : null,
+          is_mcp: cachedMcp,
+          last_activity_at: cachedPresence ? cachedPresence.last_activity_at : null,
         });
       } else {
         clear(headAvatar);
         headTitle.textContent = 'Work and queue';
         clear(headStatus);
+        if (closeBtn) closeBtn.setAttribute('aria-label', 'Close work and queue');
       }
       bodyEl.appendChild(s.loadingEl);
 
@@ -967,6 +1084,7 @@
       clear(headAvatar);
       if (headTitle) headTitle.textContent = 'Work and queue';
       clear(headStatus);
+      if (closeBtn) closeBtn.setAttribute('aria-label', 'Close work and queue');
       clear(bodyEl);
       if (liveSr) liveSr.textContent = '';
       if (s && deps.onStateChange) deps.onStateChange(s.agentId, false);
@@ -1311,6 +1429,7 @@
     shortAge: shortAge,
     longAge: longAge,
     targetLabel: targetLabel,
+    isMcpAgent: isMcpAgent,
     eventInvolvesAgent: eventInvolvesAgent,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

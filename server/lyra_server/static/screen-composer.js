@@ -3,7 +3,19 @@
 'use strict';
 window.LyraLiveComposer = function ({ session, control, protect, resting, note }) {
   const box = $('compose-body'), form = $('composer');
-  const drafts = new Map(), edits = new Map();
+  const always = !control;  // Task #561: one grant covers the draft too, so there is no switch.
+  const drafts = new Map(), edits = new Map(), KEPT = 'lyra.screen.edits';
+  // That grant outlives a reload. So do the Owner's text, saved as usual, and the credit for an agent's edit. The
+  // credit stays in this tab, because all tabs share the saved drafts.
+  if (always) {
+    try { for (const [id, list] of JSON.parse(sessionStorage.getItem(KEPT)) || []) edits.set(id, list); } catch (_) { /* unreadable */ }
+    sessionStorage.removeItem(KEPT);
+    window.addEventListener('pagehide', () => {
+      rollback();  // What is not settled goes, and what the Owner has typed meanwhile is saved.
+      if (edits.size) sessionStorage.setItem(KEPT, JSON.stringify([...edits], (k, value) => k === 'review' ? undefined : value));
+      else sessionStorage.removeItem(KEPT);
+    });
+  }
   let requested, sharing, snapshot, revision = 0, selection, tentative, hold = 0, timer, drawn;
   const share = h('button', { type: 'button', role: 'switch', class: 'fa-switch',
     'aria-checked': 'false', 'aria-describedby': 'share-status', onclick: toggle },
@@ -24,7 +36,7 @@ window.LyraLiveComposer = function ({ session, control, protect, resting, note }
       ['task', 'project'].includes(c.kind) && groupInfo().members.some(m => m.id === s.agent.id)) return s;
     return null;
   };
-  const armed = () => !!requested && requested === cid() && active()?.armed_conversation_id === requested;
+  const armed = () => always ? !!active() : !!requested && requested === cid() && active()?.armed_conversation_id === requested;
 
   function stop() {
     requested = sharing = snapshot = null;
@@ -65,10 +77,10 @@ window.LyraLiveComposer = function ({ session, control, protect, resting, note }
     if (stamp === drawn) return;
     drawn = stamp;
     keepMessagesAtEnd(() => {
-      row.hidden = !s;
+      row.hidden = always || !s;
       share.disabled = !!sharing;
       share.setAttribute('aria-checked', String(on));
-      form.classList.toggle('fa-armed', on);
+      form.classList.toggle('fa-armed', on && !always);
       status.className = count ? 'fa-caution' : on ? 'fa-live' : '';
       if (count) status.replaceChildren(icon('warn', 16), guests.textContent + ' can read sent messages');
       else if (on) status.replaceChildren(h('i'), 'Live with ' + label);
@@ -87,6 +99,7 @@ window.LyraLiveComposer = function ({ session, control, protect, resting, note }
           change.append(h('span', { class: 'fa-wakes', title: names.join(' ') }, icon('bell', 14),
             'Also wakes ' + names[0] + (names.length > 1 ? ' +' + (names.length - 1) : '')));
         }
+        if (always && count) change.append(h('span', { class: 'fa-guests' }, icon('warn', 14), guests.textContent + ' can read sent messages'));
         change.append(undo);
       }
       autoGrow();
@@ -116,6 +129,13 @@ window.LyraLiveComposer = function ({ session, control, protect, resting, note }
       edit.start = at >= 0 && at === value.lastIndexOf(old) ? start + at : -1;
     }
     edit.last = value;
+  }
+  // The saved text may be another one by now: sent, cleared or rewritten in another tab. The credit goes with its text.
+  function verify(text) {
+    const edit = last();
+    if (!edit || text === edit.last) return;
+    if (edit.last && text.includes(edit.last)) track(edit, text);
+    else edits.delete(cid());
   }
   box.addEventListener('input', () => {
     revision++;
@@ -308,10 +328,12 @@ window.LyraLiveComposer = function ({ session, control, protect, resting, note }
     }
   }
 
+  if (always) verify(box.value);  // The first chat was opened before this file was loaded.
+
   // Keep shared draft changes in this tab across chat switches, including after Stop.
   // Receipts are separate from ordinary proposal data and never serialized in a draft.
   return {
-    sync, stop, leave, blocked, exchange,
+    sync, stop, leave, blocked, exchange, ready: () => !!active(),
     reset() {
       if (drafts.has(draftKey()) || last() || armed()) {
         clearTimeout(TY.draft);
@@ -324,8 +346,12 @@ window.LyraLiveComposer = function ({ session, control, protect, resting, note }
       hold = 0;
       sync();
     },
-    load: key => drafts.get(key),
+    load(key) {
+      if (always) verify(store.drafts.load(key)?.text || '');
+      return drafts.get(key);
+    },
     save(key, draft) {
+      if (always) return !!tentative;  // An edit that may still be taken back is not saved.
       if (!armed() && !tentative && !last() && !drafts.has(key)) return false;
       if (!tentative) drafts.set(key, draft);
       $('draft-hint').textContent = 'This tab only';
